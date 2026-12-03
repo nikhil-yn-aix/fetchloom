@@ -1,6 +1,7 @@
 use super::*;
 use crate::net::DriveAnswered;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::test_support::block_on;
 
 const ROOT: &str = "1LabRawFolderOfTheTestAbCdEfGhIjK";
 const SUB: &str = "1ScansSubfolderOfTheTestAbCdEfGhI";
@@ -365,14 +366,16 @@ fn live_private_drive() {
         .ok()
         .filter(|id| is_id(id))
     else {
-        eprintln!(
-            "skipped: set FETCHLOOM_TEST_LIVE_DRIVE_FOLDER to the id of a private drive folder"
+        return crate::test_skips::skip(
+            "drive-folder",
+            "set FETCHLOOM_TEST_LIVE_DRIVE_FOLDER to the id of a private drive folder",
         );
-        return;
     };
     if !matches!(crate::auth::google::find(&crate::machine::env), Ok(Some(_))) {
-        eprintln!("skipped: no google application default credentials on this machine");
-        return;
+        return crate::test_skips::skip(
+            "google-key",
+            "no google application default credentials on this machine",
+        );
     }
     let google = crate::net::Google::new(Vec::new(), std::sync::Arc::new(crate::machine::env))
         .with_drive(vec![DriveId::new(&id).unwrap()]);

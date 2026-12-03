@@ -1,11 +1,9 @@
-use std::io::{Read, Write as _};
-use std::net::TcpListener;
 use std::path::Path;
 
 use super::*;
-use crate::net::scripted::reply;
+use crate::net::scripted::{answering, reply};
 use crate::net::{Offline, Options, Splitting};
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 /// one request a test server took: its request line and head in lowercase, and its body.
 #[derive(Clone, Debug)]
@@ -30,42 +28,14 @@ impl Asked {
 pub(super) fn server(
     answer: impl Fn(&Asked, usize) -> Vec<u8> + Send + 'static,
 ) -> (Url, Arc<Mutex<Vec<Asked>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let seen = asked.clone();
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|length| length.trim().parse().ok())
-                .unwrap_or(0);
-            let mut body = vec![0; length];
-            let _ = stream.read_exact(&mut body);
-            let request = Asked {
-                line: head.lines().next().unwrap_or_default().to_owned(),
-                head: head.clone(),
-                body: String::from_utf8_lossy(&body).into_owned(),
-            };
-            let count = {
-                let mut seen = seen.lock().unwrap();
-                seen.push(request.clone());
-                seen.len() - 1
-            };
-            let _ = stream.write_all(&answer(&request, count));
-        }
-    });
-    (url, asked)
+    answering(
+        |head, body| Asked {
+            line: head.lines().next().unwrap_or_default().to_owned(),
+            head,
+            body,
+        },
+        answer,
+    )
 }
 
 /// a token endpoint that gives `token-0`, `token-1` and so on, each for an hour.

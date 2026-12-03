@@ -1097,8 +1097,9 @@ mod tests {
 
     use crate::error::Kind;
 
-    use super::super::tests::{cache, fat, hold, seal, store};
+    use super::super::tests::{cache, fat};
     use super::*;
+    use crate::test_support::{hold, seal, store};
 
     impl Cache {
         pub(crate) fn projects(&self) -> Vec<PathBuf> {

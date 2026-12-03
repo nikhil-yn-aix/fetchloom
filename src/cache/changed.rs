@@ -473,8 +473,9 @@ const COARSE: u64 = 2_000_000_000;
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{cache, rewrite, seal, store};
+    use super::super::tests::cache;
     use super::*;
+    use crate::test_support::{rewrite, seal, store};
 
     #[test]
     fn marking_a_changed_object_never_writes_through_a_link() {
@@ -683,7 +684,7 @@ mod tests {
             let object = cache.object_path(&stored.digest);
             fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
             fs::write(&object, b"evil").unwrap();
-            super::super::tests::seal(&object);
+            crate::test_support::seal(&object);
             assert!(!cache.verify(&stored.digest).unwrap());
             let folder = cache.changed_folder();
             let path = if mode.is_some() {
@@ -716,15 +717,15 @@ mod tests {
     #[test]
     fn a_mark_remembers_the_changed_copy_through_its_repair() {
         let (dir, cache) = cache();
-        if !super::super::tests::hardlinks(dir.path()) {
+        if !crate::test_support::hardlinks(dir.path()) {
             return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
         }
         let stored = store(&cache, b"good");
         let object = cache.object_path(&stored.digest);
         let placed = dir.path().join("placed");
         fs::hard_link(&object, &placed).unwrap();
-        super::super::tests::rewrite(&object, b"evil, and longer");
-        super::super::tests::seal(&object);
+        crate::test_support::rewrite(&object, b"evil, and longer");
+        crate::test_support::seal(&object);
         let damaged = Identity::of(&placed).unwrap();
         assert!(!cache.verify(&stored.digest).unwrap());
         assert_eq!(cache.marks().unwrap()[&stored.digest].copies, [damaged]);

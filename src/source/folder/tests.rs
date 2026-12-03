@@ -1,5 +1,6 @@
 use super::*;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, fixture_bytes, paths};
+use crate::test_support::block_on;
 
 const DATA: &str = "https://example.org/data/";
 
@@ -43,14 +44,6 @@ fn read_at(html: &str, folder: &str) -> Result<Index, Unread> {
 
 fn folder(link: &str) -> Folder {
     Folder::from_link(&url(link)).unwrap()
-}
-
-fn paths(listing: &Listing) -> Vec<&str> {
-    listing
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect()
 }
 
 /// the folder at [`DATA`] with iris.csv in it and tips.csv in its folder sub, as nginx lists it.

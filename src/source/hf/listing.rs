@@ -97,8 +97,9 @@ mod tests {
     use crate::digest::Sha256;
     use crate::error::Kind;
     use crate::source::hf::revision::is_commit;
-    use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+    use crate::source::recorded::{Recorded, asked, fixture_bytes};
     use crate::source::{Access, Remote};
+    use crate::test_support::block_on;
 
     const IMDB: &str = "e6281661ce1c48d982bc483cf8a173c1bbeb5d31";
     const FLEURS: &str = "70bb2e84b976b7e960aa89f1c648e09c59f894dd";

@@ -264,7 +264,8 @@ impl Dataset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+    use crate::source::recorded::{Recorded, asked, fixture_bytes};
+    use crate::test_support::block_on;
 
     const API: &str = "https://api.kaggle.com/v1/datasets";
 

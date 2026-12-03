@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use super::args::Remove;
 use super::project::{Outcome, Report, committed, dry_run_done, find, hold, known_with_rest};
 use super::sync::disk::{Folders, Survey};
-use super::sync::{Scope, place};
+use super::sync::{Scope, arrange};
 use super::{Context, open_cache, peek_cache};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
@@ -73,7 +73,7 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
     let survey = Survey::read(&project, &folders, context.threads, stop)?;
     let unrecorded = unrecorded(&survey, &gone, &names);
     let mut placing =
-        place::Placing::new(&project, &kept, &lock, &cache, false, &Scope::All, survey)?;
+        arrange::Placing::new(&project, &kept, &lock, &cache, false, &Scope::All, survey)?;
     placing.unmark_removed(unlisted_outputs(&gone, &folders));
     placing.removing_datasets();
     if dry_run {
@@ -176,17 +176,17 @@ fn read_again(
 /// what the removal of `listed` would change, told as the removal tells it.
 fn previewed(
     context: &Context,
-    placing: &place::Placing<'_>,
+    placing: &arrange::Placing<'_>,
     manifest: &Manifest,
     listed: &str,
     unrecorded: &[(String, Vec<String>)],
-) -> Outcome<place::Preview> {
+) -> Outcome<arrange::Preview> {
     let preview = placing.preview_removal();
     context.output.step(
         "Would remove",
         &format!("{listed} from data.toml and data.lock"),
     );
-    place::tell_preview(&context.output, manifest, &Scope::All, &preview);
+    arrange::tell_preview(&context.output, manifest, &Scope::All, &preview);
     tell_unrecorded(&context.output, unrecorded, true);
     Outcome {
         lock_changed: true,

@@ -3,8 +3,9 @@ use std::time::Instant;
 use super::*;
 use crate::digest::{Md5, Sha256};
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
 use crate::source::{Reference, Remote};
+use crate::test_support::block_on;
 
 const ID: &str = "dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP";
 const DATASET: &str = "https://dataverse.harvard.edu/api/datasets/:persistentId/?persistentId=doi%3A10.7910%2FDVN%2FTJCLKP";

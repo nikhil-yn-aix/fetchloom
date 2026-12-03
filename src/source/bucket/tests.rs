@@ -5,8 +5,9 @@ use std::time::Instant;
 use super::*;
 use crate::digest::Md5;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
 use crate::source::{Reference, Remote};
+use crate::test_support::block_on;
 
 const OPENNEURO: &str =
     "https://s3.amazonaws.com/openneuro.org/?list-type=2&prefix=ds000001%2F&encoding-type=url";

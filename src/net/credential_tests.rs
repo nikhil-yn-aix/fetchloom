@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use super::scripted::{reply, serve};
 use super::*;
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 const OWNERS: [(&str, &str); 8] = [
     ("zenodo.org", "Bearer zenodo-test"),

@@ -447,9 +447,9 @@ pub(super) fn within(folder: &Path, path: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::tests::store;
     use crate::output::{Level, Output, Style};
     use crate::project::lock::LockedFile;
+    use crate::test_support::store;
 
     #[test]
     fn a_filled_folder_lists_its_top_level_largest_first() {
@@ -772,7 +772,7 @@ mod tests {
         for named in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let cache = Cache::open(dir.path().join("cache")).unwrap();
-            let stored = crate::cache::tests::store(&cache, b"pinned");
+            let stored = crate::test_support::store(&cache, b"pinned");
             let outside = dir.path().join("outside");
             fs::create_dir(&outside).unwrap();
             let folder = dir.path().join("result");

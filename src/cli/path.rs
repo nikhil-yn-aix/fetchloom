@@ -9,8 +9,8 @@ use serde::Serialize;
 
 use super::args;
 use super::project::{Run, Waited, find, hold_until, known_with_rest, locked, sync_all};
+use super::sync::arrange::Seen;
 use super::sync::disk::{Folders, Survey, is_inside};
-use super::sync::place::Seen;
 use super::sync::{Loop, Scope};
 use super::{Context, open_cache, peek_cache};
 use crate::cache::Cache;

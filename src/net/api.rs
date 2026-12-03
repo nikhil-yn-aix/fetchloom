@@ -897,7 +897,7 @@ mod tests {
     use super::*;
     use crate::net::scripted::{reply, serve};
     use crate::net::{Notice, Offline, Options, Splitting};
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
 
     fn net(url: &Url) -> Net {
         let net = Net::new(

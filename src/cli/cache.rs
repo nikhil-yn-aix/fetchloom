@@ -1395,9 +1395,9 @@ fn add_stated(needed: &mut Needed, cache: &Cache, lock: &Lock, stop: &Stop) -> R
 mod tests {
     use super::*;
     use crate::cache::Member;
-    use crate::cache::tests::store;
     use crate::output::{Level, Style};
     use crate::project::lock::{Locked, LockedFile};
+    use crate::test_support::store;
 
     #[test]
     fn a_reminder_nobody_would_see_reads_nothing() {

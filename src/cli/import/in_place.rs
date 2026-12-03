@@ -10,11 +10,11 @@ use super::super::add::{AS, AddProject, free_name, from_here, render_add, sync_a
 use super::super::args::Add;
 use super::super::diff::{self, Change, Pinned};
 use super::super::project::{Outcome, Report, dry_run_done};
-use super::super::sync::disk;
-use super::super::sync::place::{
+use super::super::sync::arrange::{
     ChangedOutput, Placement, git_tracked, is_marker_form, mirror_reach, note_lost, output_targets,
     placed_here, tell_marked,
 };
+use super::super::sync::disk;
 use super::super::sync::{Given, Loop};
 use super::super::{Context, open_cache, peek_cache};
 use super::{
@@ -642,7 +642,7 @@ impl Changes {
 
     /// how the folder differs from the pin, as status and sync say it of an output.
     pub(super) fn summary(&self) -> String {
-        super::super::sync::place::changes_said(
+        super::super::sync::arrange::changes_said(
             self.changed.len() as u64,
             self.added.len() as u64,
             self.removed.len() as u64,

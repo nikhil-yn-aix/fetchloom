@@ -16,7 +16,7 @@ use crate::cache::{Cache, decompressed_key};
 use crate::cli::args::Get;
 use crate::cli::fetch::{self, Job};
 use crate::cli::project::dry_run_done;
-use crate::cli::sync::place::{Changes, Download};
+use crate::cli::sync::arrange::{Changes, Download};
 use crate::cli::{Context, search};
 use crate::digest::Sha256;
 use crate::error::Error;

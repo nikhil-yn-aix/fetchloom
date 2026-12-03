@@ -400,6 +400,21 @@ pub(crate) type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 /// thread.
 pub(crate) type Environment = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
 
+/// a [`Var`] answering from `pairs` alone, as a test gives a run its environment.
+#[cfg(test)]
+pub(crate) fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
+    let pairs: Vec<(String, OsString)> = pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+        .collect();
+    move |name| {
+        pairs
+            .iter()
+            .find(|(set, _)| set == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
 /// the environment of this process, the one `Var` most callers want.
 pub(crate) fn env(name: &str) -> Option<OsString> {
     std::env::var_os(name)

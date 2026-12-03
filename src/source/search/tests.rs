@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, fixture_bytes};
+use crate::test_support::block_on;
 
 const HF: &str = "https://huggingface.co/api/datasets?search=iris&limit=3&sort=downloads&direction=-1&expand%5B%5D=downloads&expand%5B%5D=mainSize&expand%5B%5D=gated&expand%5B%5D=private";
 const KAGGLE: &str = "https://api.kaggle.com/v1/datasets/list?search=iris&page=1";

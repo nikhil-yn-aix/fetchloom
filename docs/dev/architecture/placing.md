@@ -1,6 +1,6 @@
 # placing
 
-placement protects existing files while turning locked data and cached archive trees into checked filesystem operations. `plan` expands destinations and rejects clashes before placement. `cli/sync/place` chooses actions from a disk survey; `Placer` implements links, copies, directory checks and removal without deciding whether a user's edit may be replaced. the [code map](codemap.md#plan-place-and-volume) lists its files; the actions are in `src/cli/sync/place.rs` and its children under [cli/sync](codemap.md#clisync), and `get`'s own destinations in `src/cli/get/folder.rs` and `src/cli/get/file.rs` under [cli](codemap.md#cli).
+placement protects existing files while turning locked data and cached archive trees into checked filesystem operations. `plan` expands destinations and rejects clashes before placement. `cli/sync/arrange` chooses actions from a disk survey; `Placer` implements links, copies, directory checks and removal without deciding whether a user's edit may be replaced. the [code map](codemap.md#plan-place-and-volume) lists its files; the actions are in `src/cli/sync/arrange.rs` and its children under [cli/sync](codemap.md#clisync), and `get`'s own destinations in `src/cli/get/folder.rs` and `src/cli/get/file.rs` under [cli](codemap.md#cli).
 
 ## invariants and traps
 
@@ -14,7 +14,7 @@ placement protects existing files while turning locked data and cached archive t
 - read each placed file's size and time immediately after placement, not after the whole batch.
 - `get -o` makes the folders of its file through the placer, as a copy would, before it moves a one-off out of the cache. a rename into a folder that is not there fails, and the copy it would fall back to holds the bytes twice until the cache drops its own.
 - another run of the same link can write the `-o` file, or move the bytes out of the cache for its own file, between `settle`'s look at the path and its write. a write refused because the name is taken, or the cache's copy gone, makes it look again: a file holding the wanted bytes is kept as a rerun keeps it, and anything else stays and fails the run as before.
-- a run of `get -o` about to download takes the link's download claim first, waiting while another run holds it, and decides again once it waited. a run whose own download may leave the cache takes the claim again after downloading and holds it until its file has the bytes. a waiting run therefore finds them in the file or in the cache, never between the two; the claim is never held while calling the downloader, which takes it too.
+- an online run of `get -o` takes the link's download claim before it looks at the path, waiting while another run holds it, and decides what to do once, under the claim. it holds the claim until its file is settled and lends it to the downloader through `Fetch::claimed`, which goes by it instead of claiming the link a second time. a run decides therefore only after any run before it has settled, and finds the bytes in the file or in the cache, never between the two. a link whose download is claimed by its pinned hash has its own claim, which the downloader takes beside this one. an offline run claims nothing, and a run the cache gives no claim, as a read-only or full cache does not, decides without it (`after_claim`): a file that already holds the bytes is kept, and anything that needs the cache ends with the claim's own error, so no download or cache write follows a lost claim.
 
 ## tests
 
@@ -23,7 +23,7 @@ placement-order tests pause at the first metadata observation before later names
 | files | cargo filter |
 |---|---|
 | `src/plan/tests.rs`, `src/place/tests.rs`, `src/volume.rs` | `cargo test --locked --lib plan::`; `cargo test --locked --lib place::`; `cargo test --locked --lib volume::` |
-| `src/cli/sync/place.rs`, `src/cli/sync/place/put.rs` | `cargo test --locked --lib cli::sync::place::` |
+| `src/cli/sync/arrange.rs`, `src/cli/sync/arrange/put.rs` | `cargo test --locked --lib cli::sync::arrange::` |
 | `tests/cli/placing.rs`, `tests/cli/layout.rs`, `tests/cli/recovery.rs`, `tests/cli/moved.rs` | `cargo test --locked --test cli placing::`; `cargo test --locked --test cli layout::`; `cargo test --locked --test cli recovery::`; `cargo test --locked --test cli moved::` |
 
 ## how it works

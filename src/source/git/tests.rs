@@ -1,6 +1,7 @@
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, block_on};
+use crate::source::recorded::{Recorded, paths};
+use crate::test_support::block_on;
 
 const COMMIT: &str = "71e2436a092d714350de0fc409ca8a8714e7e78f";
 const API: &str = "https://api.github.com/repos/lab/survey";
@@ -23,14 +24,6 @@ fn blob(path: &str, size: u64) -> serde_json::Value {
 
 fn subtree(path: &str, id: &str) -> serde_json::Value {
     serde_json::json!({"path": path, "mode": "040000", "type": "tree", "sha": id})
-}
-
-fn paths(listing: &Listing) -> Vec<&str> {
-    listing
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect()
 }
 
 /// a folder's link reads back as written, in one form: https, without `www.`, a closing `/`,

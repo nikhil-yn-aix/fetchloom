@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use super::Scope;
-use super::place::{is_marker_form, local, marker_of, passed_over};
+use super::arrange::{is_marker_form, local, marker_of, passed_over};
 use crate::cache::{self, Cache};
 use crate::digest::{Block, Sha256};
 use crate::error::Error;

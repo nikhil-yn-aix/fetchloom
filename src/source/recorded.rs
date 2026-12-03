@@ -367,6 +367,15 @@ async fn held(
     answer
 }
 
+/// the paths of `listing`'s files, in its order.
+pub(crate) fn paths(listing: &super::Listing) -> Vec<&str> {
+    listing
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect()
+}
+
 /// the bytes of a file under `tests/fixtures/sources`.
 pub(crate) fn fixture_bytes(name: &str) -> Vec<u8> {
     let path = crate::test_paths::workspace()
@@ -375,14 +384,6 @@ pub(crate) fn fixture_bytes(name: &str) -> Vec<u8> {
         .join("sources")
         .join(name);
     std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
-}
-
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(future)
 }
 
 /// the real network for a `live_` test, with counters of its own and the `credentials` it

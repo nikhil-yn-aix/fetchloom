@@ -5,7 +5,9 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::support::{Part, Result, Routes, Sandbox, file, hex, json, ok, reply, sha256_hex, text};
+use crate::support::{
+    Part, Result, Routes, Sandbox, file, hex, json, json_reply, ok, reply, sha256_hex, text,
+};
 
 const FIRST: &str = "0bda0ce801be0fa2f464ff845a9d5ceae99aad7d";
 const SECOND: &str = "71e2436a092d714350de0fc409ca8a8714e7e78f";
@@ -72,14 +74,6 @@ fn folders(paths: &[&str]) -> Vec<String> {
         }
     }
     folders
-}
-
-fn answer(value: &serde_json::Value) -> Result<Vec<Part>> {
-    Ok(reply(
-        "200 OK",
-        &[("Content-Type", "application/json")],
-        &serde_json::to_vec(value)?,
-    ))
 }
 
 /// a redirect to `location`.
@@ -183,12 +177,12 @@ fn on_github(
             .collect();
         routes.push((
             format!("{api}/git/trees/{commit}:{}?recursive=1", encoded(&folder)),
-            answer(&serde_json::json!({"sha": folder, "tree": inside, "truncated": false}))?,
+            json_reply(&serde_json::json!({"sha": folder, "tree": inside, "truncated": false}))?,
         ));
     }
     routes.push((
         format!("{api}/git/trees/{commit}?recursive=1"),
-        answer(&serde_json::json!({
+        json_reply(&serde_json::json!({
             "sha": commit,
             "url": format!("https://api.github.com/repos/{name}/git/trees/{commit}"),
             "tree": tree,
@@ -641,7 +635,7 @@ fn secret_at(commit: &str, held: &[(&str, Held)]) -> Result<Vec<(String, Vec<Par
     }
     routes.push((
         SECRET_API.to_owned(),
-        answer(
+        json_reply(
             &serde_json::json!({"full_name": "lab/secret", "private": true, "visibility": "private"}),
         )?,
     ));
@@ -655,7 +649,7 @@ fn secret_at(commit: &str, held: &[(&str, Held)]) -> Result<Vec<(String, Vec<Par
     ));
     routes.push((
         format!("{SECRET_API}/git/trees/{commit}?recursive=1"),
-        answer(&serde_json::json!({"sha": commit, "tree": tree, "truncated": false}))?,
+        json_reply(&serde_json::json!({"sha": commit, "tree": tree, "truncated": false}))?,
     ));
     Ok(routes)
 }
@@ -1008,11 +1002,11 @@ fn a_private_release_downloads_through_the_api_and_its_redirect_carries_no_key()
     let routes = Routes::start(vec![
         (
             SECRET_API.to_owned(),
-            answer(&serde_json::json!({"full_name": "lab/secret", "private": true}))?,
+            json_reply(&serde_json::json!({"full_name": "lab/secret", "private": true}))?,
         ),
         (
             format!("{SECRET_API}/releases/tags/v1"),
-            answer(&serde_json::json!({
+            json_reply(&serde_json::json!({
                 "tag_name": "v1",
                 "name": "v1",
                 "assets": [{
@@ -1182,7 +1176,7 @@ fn a_public_repository_keeps_its_raw_links_with_a_key() -> Result {
     )?;
     served.push((
         GITHUB_API.to_owned(),
-        answer(&serde_json::json!({"full_name": "lab/survey", "private": false}))?,
+        json_reply(&serde_json::json!({"full_name": "lab/survey", "private": false}))?,
     ));
     let routes = Routes::start(served)?;
     let output = sandbox
@@ -1243,7 +1237,7 @@ fn gitlab_at(
     let mut routes = vec![
         (
             format!("{api}/repository/commits/main"),
-            answer(
+            json_reply(
                 &serde_json::json!({"id": commit, "short_id": &commit[..8], "title": "add the survey"}),
             )?,
         ),
@@ -1251,7 +1245,7 @@ fn gitlab_at(
             format!(
                 "{api}/repository/tree?path=data&ref={commit}&recursive=true&per_page=100&pagination=keyset"
             ),
-            answer(&serde_json::Value::from(listed))?,
+            json_reply(&serde_json::Value::from(listed))?,
         ),
     ];
     for (path, bytes) in files {
@@ -1346,7 +1340,7 @@ fn a_commit_links_404_never_says_it_moved() -> Result {
     routes.change(vec![
         (
             format!("{api}/repository/commits/{FIRST}"),
-            answer(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8], "title": "add the survey"}))?,
+            json_reply(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8], "title": "add the survey"}))?,
         ),
         gone(FIRST, "lfs_object.iso"),
     ]);
@@ -1432,11 +1426,11 @@ fn a_listings_next_page_on_another_origin_stops_the_add() -> Result {
     let mut served = vec![
         (
             format!("/{api}/repository/commits/main"),
-            answer(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8]}))?,
+            json_reply(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8]}))?,
         ),
         (
             second.clone(),
-            answer(&serde_json::json!([entry("data/2020/notes.txt", NOTES)]))?,
+            json_reply(&serde_json::json!([entry("data/2020/notes.txt", NOTES)]))?,
         ),
     ];
     for (path, bytes) in [("data/rows.csv", ROWS), ("data/2020/notes.txt", NOTES)] {
@@ -1801,13 +1795,13 @@ fn a_bare_gitlab_link_pins_its_default_branch() -> Result {
     let routes = Routes::start(vec![
         (
             format!("{api}/repository/commits/HEAD"),
-            answer(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8]}))?,
+            json_reply(&serde_json::json!({"id": FIRST, "short_id": &FIRST[..8]}))?,
         ),
         (
             format!(
                 "{api}/repository/tree?ref={FIRST}&recursive=true&per_page=100&pagination=keyset"
             ),
-            answer(&serde_json::json!([entry("rows.csv")]))?,
+            json_reply(&serde_json::json!([entry("rows.csv")]))?,
         ),
         (
             format!("/gitlab.com/lab/group/survey/-/raw/{FIRST}/rows.csv"),

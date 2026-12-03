@@ -3,8 +3,8 @@
 use std::fs;
 use std::io::Write;
 
-use super::tests::hardlinks;
 use super::{Cache, Claim, Validators};
+use crate::test_support::hardlinks;
 
 /// the name every file of the download of `url` shares in `partial/`.
 fn key(url: &str) -> String {
@@ -456,7 +456,7 @@ fn a_staging_folder_reached_through_a_swapped_tmp_keeps_its_files() {
 fn verifying_never_hashes_an_object_swapped_for_a_symlink() {
     for bytes in [b"good", b"evil"] {
         let (dir, cache) = super::tests::cache();
-        let stored = super::tests::store(&cache, b"good");
+        let stored = crate::test_support::store(&cache, b"good");
         let object = cache.object_path(&stored.digest);
         let outside = dir.path().join("outside");
         fs::write(&outside, bytes).unwrap();
@@ -478,12 +478,12 @@ fn verifying_never_hashes_an_object_swapped_for_a_symlink() {
 fn finding_never_hashes_an_object_swapped_for_a_symlink() {
     for readonly in [false, true] {
         let (dir, cache) = super::tests::cache();
-        let stored = super::tests::store(&cache, b"good");
+        let stored = crate::test_support::store(&cache, b"good");
         let object = cache.object_path(&stored.digest);
         let outside = dir.path().join("outside");
         fs::write(&outside, b"good").unwrap();
         if readonly {
-            super::tests::seal(&outside);
+            crate::test_support::seal(&outside);
         }
         fs::rename(&object, dir.path().join("original")).unwrap();
         std::os::unix::fs::symlink(&outside, &object).unwrap();
@@ -502,7 +502,7 @@ fn finding_never_hashes_an_object_swapped_for_a_symlink() {
 #[test]
 fn trusting_never_hashes_an_object_swapped_for_a_symlink() {
     let (dir, cache) = super::tests::cache();
-    let stored = super::tests::store(&cache, b"good");
+    let stored = crate::test_support::store(&cache, b"good");
     let object = cache.object_path(&stored.digest);
     let outside = dir.path().join("outside");
     fs::write(&outside, b"good").unwrap();
@@ -520,14 +520,14 @@ fn trusting_never_hashes_an_object_swapped_for_a_symlink() {
 #[test]
 fn publishing_replaces_an_object_swapped_for_a_symlink() {
     let (dir, cache) = super::tests::cache();
-    let stored = super::tests::store(&cache, b"good");
+    let stored = crate::test_support::store(&cache, b"good");
     let object = cache.object_path(&stored.digest);
     let outside = dir.path().join("outside");
     fs::write(&outside, b"good").unwrap();
     fs::rename(&object, dir.path().join("original")).unwrap();
     std::os::unix::fs::symlink(&outside, &object).unwrap();
 
-    let replacement = super::tests::store(&cache, b"good");
+    let replacement = crate::test_support::store(&cache, b"good");
 
     assert!(replacement.new);
     assert!(fs::symlink_metadata(&object).unwrap().is_file());

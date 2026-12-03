@@ -1626,9 +1626,10 @@ mod tests {
         let url = "https://zenodo.org/api/records/7793716";
         let many = || recorded::Recorded::default().fixture(url, "zenodo/many.json");
         let reference = Reference::parse("zenodo:7793716").unwrap().reference;
-        let listed = recorded::block_on(reference.resolve(&many().most(1123))).unwrap();
+        let listed = crate::test_support::block_on(reference.resolve(&many().most(1123))).unwrap();
         assert_eq!(listed.files.len(), 1123);
-        let error = recorded::block_on(reference.resolve(&many().most(1122))).unwrap_err();
+        let error =
+            crate::test_support::block_on(reference.resolve(&many().most(1122))).unwrap_err();
         assert_eq!(error.kind, Kind::SourceInvalid);
         assert!(
             error.message.contains("lists more than 1,122 files"),
@@ -1893,7 +1894,7 @@ mod tests {
         assert_eq!(parsed.reference, Reference::Local);
         assert_eq!(parsed.reference.to_string(), "local");
         let api = recorded::Recorded::default();
-        let error = recorded::block_on(parsed.reference.resolve(&api)).unwrap_err();
+        let error = crate::test_support::block_on(parsed.reference.resolve(&api)).unwrap_err();
         assert_eq!(error.kind, Kind::ReferenceUnresolved);
         assert_eq!(
             error.help.as_deref(),

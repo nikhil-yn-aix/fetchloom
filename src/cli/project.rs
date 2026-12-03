@@ -15,8 +15,8 @@ use serde::Serialize;
 use tracing::Instrument as _;
 
 use super::args;
+use super::sync::arrange::{self, Changes, Download, Placement, Preview, Seen};
 use super::sync::disk::{self, Folders, Survey};
-use super::sync::place::{self, Changes, Download, Placement, Preview, Seen};
 use super::sync::{self as engine, Given, Loop, Scope, Upgrade};
 use super::{Context, open_cache, peek_cache};
 use crate::digest;
@@ -522,13 +522,13 @@ fn settled_named(
     drop(reading);
     survey.check_doubted(&project.root, &work.cache)?;
     disk::audit(project, &survey, &work.cache)?;
-    let Some(placement) = place::untouched(project, manifest, &survey, &seen, true, scope)?
+    let Some(placement) = arrange::untouched(project, manifest, &survey, &seen, true, scope)?
         .filter(|_| !survey.needs_writing)
     else {
         return Ok(None);
     };
     // a sync of named datasets reads only their records, so it notes nothing in the state
-    if place::links_copies(project, manifest, &mut survey, &work.cache, scope, false) {
+    if arrange::links_copies(project, manifest, &mut survey, &work.cache, scope, false) {
         return Ok(None);
     }
     context
@@ -605,7 +605,7 @@ fn settled_unheld(
     if args.verify {
         survey.verify(&project.root, &scope, Some(&context.output))?;
     }
-    let Some(placement) = place::untouched(project, &manifest, &survey, &seen, false, &scope)?
+    let Some(placement) = arrange::untouched(project, &manifest, &survey, &seen, false, &scope)?
     else {
         return Ok(None);
     };
@@ -696,7 +696,7 @@ fn closing(
     let warned = placement
         .kept
         .iter()
-        .any(|kept| !kept.told && !place::edited_copy(manifest, kept))
+        .any(|kept| !kept.told && !arrange::edited_copy(manifest, kept))
         || !placement.tracked.is_empty()
         || placement
             .changed_outputs
@@ -712,7 +712,7 @@ fn closing(
     let edits = placement
         .kept
         .iter()
-        .filter(|kept| place::edited_copy(manifest, kept))
+        .filter(|kept| arrange::edited_copy(manifest, kept))
         .count();
     let kept = (
         placement.kept.len() - edits + usize::try_from(extra).unwrap_or(usize::MAX),
@@ -1444,14 +1444,14 @@ fn mispinned_in(
         let Some(placed) = state.files.get(&path) else {
             continue;
         };
-        if let Some(actual) = place::placed_other_size(
+        if let Some(actual) = arrange::placed_other_size(
             &native(&project.root, &path),
             placed,
             &file.sha256,
             file.size,
         ) {
             let label = format!("{}/{}", locked.name, file.path);
-            return Some(place::mispinned(&label, file.size, actual));
+            return Some(arrange::mispinned(&label, file.size, actual));
         }
     }
     None
@@ -1474,14 +1474,14 @@ fn mispinned_beside(
         if placed.sha256 != file.sha256 || placed.look.size == file.size {
             continue;
         }
-        if let Some(actual) = place::placed_other_size(
+        if let Some(actual) = arrange::placed_other_size(
             &native(&project.root, record),
             placed,
             &file.sha256,
             file.size,
         ) {
             let label = format!("{}/{}", locked.name, file.path);
-            return Some(place::mispinned(&label, file.size, actual));
+            return Some(arrange::mispinned(&label, file.size, actual));
         }
     }
     None
@@ -1658,8 +1658,8 @@ fn surveyed(work: &Loop<'_>, folders: &Folders, verify: bool) -> Result<Survey, 
         &work.context.stop,
     )?;
     drop(reading);
-    let restored = place::restore_aside(work.project, &folders.data_dir, &mut survey, false);
-    place::restored_aside(&work.context.output, &restored, false);
+    let restored = arrange::restore_aside(work.project, &folders.data_dir, &mut survey, false);
+    arrange::restored_aside(&work.context.output, &restored, false);
     survey.check_doubted(&work.project.root, &work.cache)?;
     if verify {
         survey.verify(&work.project.root, &work.scope, Some(&work.context.output))?;
@@ -1668,7 +1668,7 @@ fn surveyed(work: &Loop<'_>, folders: &Folders, verify: bool) -> Result<Survey, 
     Ok(survey)
 }
 
-/// a sync with nothing to do, finished: none unless [`place::untouched`] finds it settled and no
+/// a sync with nothing to do, finished: none unless [`arrange::untouched`] finds it settled and no
 /// copy of a cached file waits to be linked to it.
 fn settle(
     work: &Loop<'_>,
@@ -1677,11 +1677,11 @@ fn settle(
     seen: &Seen,
 ) -> Result<Option<Outcome<Placement>>, Error> {
     let Some(placement) =
-        place::untouched(work.project, manifest, survey, seen, true, &work.scope)?
+        arrange::untouched(work.project, manifest, survey, seen, true, &work.scope)?
     else {
         return Ok(None);
     };
-    if place::links_copies(
+    if arrange::links_copies(
         work.project,
         manifest,
         survey,
@@ -1852,8 +1852,8 @@ pub(super) async fn preview_all(
         &work.context.stop,
     )?;
     drop(reading);
-    let restored = place::restore_aside(work.project, &manifest.data_dir, &mut survey, true);
-    place::restored_aside(&work.context.output, &restored, true);
+    let restored = arrange::restore_aside(work.project, &manifest.data_dir, &mut survey, true);
+    arrange::restored_aside(&work.context.output, &restored, true);
     survey.check_doubted(&work.project.root, &work.cache)?;
     if verify {
         survey.verify(&work.project.root, &work.scope, Some(&work.context.output))?;
@@ -1861,7 +1861,7 @@ pub(super) async fn preview_all(
     let damaged = work.damaged_objects(&survey)?;
     if let Some(seen) = seen
         && let Some(placement) =
-            place::untouched(work.project, manifest, &survey, seen, false, &work.scope)?
+            arrange::untouched(work.project, manifest, &survey, seen, false, &work.scope)?
     {
         return Ok(Outcome {
             lock_changed: false,
@@ -1906,7 +1906,7 @@ pub(super) async fn preview_all(
     if !preview.changes.unpack.is_empty() {
         output.hint("an archive's files are known once it is unpacked, so they are not counted");
     }
-    place::tell_preview(output, manifest, &work.scope, &preview);
+    arrange::tell_preview(output, manifest, &work.scope, &preview);
     Ok(Outcome {
         lock_changed: changed,
         pins: engine::repinned(&before, &lock),
@@ -2676,7 +2676,7 @@ pub(crate) mod tests {
     use crate::output::{Level, Output, Style};
     use crate::project::manifest;
     use crate::source::Reference;
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
 
     /// a walk beside a map's keys below a folder finds what a lookup of each name finds: in
     /// order, out of order, again, past many keys between two names, and never a key in a
@@ -3102,7 +3102,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(
-            place::untouched(&project, &manifest, &survey, &seen, false, &Scope::All)
+            arrange::untouched(&project, &manifest, &survey, &seen, false, &Scope::All)
                 .unwrap()
                 .is_some(),
             "the project is not settled"
@@ -3147,7 +3147,7 @@ pub(crate) mod tests {
         let manifest = Manifest::parse(text).unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let bytes = b"5.1,3.5,1.4,0.2\n";
-        crate::cache::tests::store(&cache, bytes);
+        crate::test_support::store(&cache, bytes);
         let iris = pinned(
             "iris",
             lock::spec(&manifest.datasets["iris"].source),
@@ -3173,7 +3173,7 @@ pub(crate) mod tests {
         let synced = sync_all(&work, &manifest, Some(lock), None, Run::planned(&seen));
         super::super::block_on(&first, synced).unwrap();
         let own = Cache::open(dir.path().join("own")).unwrap();
-        crate::cache::tests::store(&own, bytes);
+        crate::test_support::store(&own, bytes);
         super::super::tests::CACHE.set(Some(own.root().to_path_buf()));
         let args = args::Sync {
             names: Vec::new(),

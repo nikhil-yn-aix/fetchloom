@@ -1713,10 +1713,10 @@ mod tests {
             .unwrap();
         assert_eq!(members.keys().collect::<Vec<_>>(), [quoted], "{table}");
     }
-    use crate::cache::tests::store;
     use crate::digest::{self, Md5};
     use crate::project::manifest::Manifest;
     use crate::source::Reference;
+    use crate::test_support::store;
 
     #[test]
     fn an_upgrade_takes_the_tree_this_machine_unpacked() {
@@ -2449,7 +2449,7 @@ mod tests {
         let stored: Vec<crate::cache::Stored> = names
             .iter()
             .map(|name| {
-                let stored = crate::cache::tests::store(cache, name.as_bytes());
+                let stored = crate::test_support::store(cache, name.as_bytes());
                 let stated = crate::cache::Stated {
                     digest: stored.digest,
                     size: stored.size,
@@ -2784,7 +2784,8 @@ mod tests {
 
     #[test]
     fn a_stated_sha256_outweighs_an_md5_hint_without_a_size() {
-        use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+        use crate::source::recorded::{Recorded, fixture_bytes};
+        use crate::test_support::block_on;
 
         let mut body: serde_json::Value =
             serde_json::from_slice(&fixture_bytes("osf/root.json")).unwrap();
@@ -2857,7 +2858,8 @@ mod tests {
 
     #[test]
     fn an_unknown_drive_size_is_pinned_from_downloaded_bytes() {
-        use crate::source::recorded::{Recorded, block_on};
+        use crate::source::recorded::Recorded;
+        use crate::test_support::block_on;
 
         let url =
             "https://drive.google.com/embeddedfolderview?id=1-Z2wzjaaqqB1lBiPXNGfgkICA2Pc9q_U";
@@ -3019,7 +3021,8 @@ mod tests {
     /// titanic listed for an account that accepted its rules, with the sizes of the files
     /// themselves for the bytes these tests use, as kaggle lists them.
     fn titanic() -> Listing {
-        use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+        use crate::source::recorded::{Recorded, fixture_bytes};
+        use crate::test_support::block_on;
 
         let json = |name: &str| -> serde_json::Value {
             serde_json::from_slice(&fixture_bytes(name)).unwrap()
@@ -3185,7 +3188,7 @@ mod tests {
     fn a_listings_etag_never_vouches_for_a_kept_web_page() {
         let folder = tempfile::tempdir().unwrap();
         let cache = Cache::open(folder.path().join("cache")).unwrap();
-        let stored = crate::cache::tests::store(&cache, b"<html>the report</html>");
+        let stored = crate::test_support::store(&cache, b"<html>the report</html>");
         let link = "https://bucket.example.org/report";
         let etag = "\"5d41402abc4b2a76b9719d911017c592-2\"";
         let manifest = Manifest::parse(&format!("[datasets.report]\nref = \"{link}\"\n")).unwrap();

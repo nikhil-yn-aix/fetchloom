@@ -2,7 +2,9 @@
 
 use std::fs;
 
-use crate::support::{Result, Routes, Sandbox, Server, file, json, ok, partial_files, text};
+use crate::support::{
+    Result, Routes, Sandbox, Server, file, json, ok, partial_files, text, writable,
+};
 
 const IRIS: &[u8] =
     b"sepal_length,sepal_width,petal_length,petal_width,species\n5.1,3.5,1.4,0.2,setosa\n";
@@ -564,13 +566,7 @@ fn verify_tells_a_changed_import_apart() -> Result {
     let [object] = objects.as_slice() else {
         return Err(format!("one object, not {objects:?}").into());
     };
-    let mut permissions = fs::metadata(object)?.permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "the test changes a cached object as an edit through a link would"
-    )]
-    permissions.set_readonly(false);
-    fs::set_permissions(object, permissions)?;
+    writable(object)?;
     fs::write(object, b"measured 2\n")?;
 
     let output = sandbox.run(&["--json", "cache", "verify"])?;

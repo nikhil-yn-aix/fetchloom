@@ -17,7 +17,7 @@
 | files | cargo filter |
 |---|---|
 | `src/cli/sync.rs`, `src/cli/sync/draft.rs`, `src/cli/sync/disk/tests.rs`, `src/cli/sync/unpack.rs` | `cargo test --locked --lib cli::sync::` |
-| `tests/cli/project.rs`, `tests/cli/add.rs`, `tests/cli/path.rs`, `tests/cli/remove.rs` | `cargo test --locked --test cli project::`; `cargo test --locked --test cli add::`; `cargo test --locked --test cli path::`; `cargo test --locked --test cli remove::` |
+| `tests/cli/sync.rs`, `tests/cli/lock.rs`, `tests/cli/project.rs`, `tests/cli/add.rs`, `tests/cli/path.rs`, `tests/cli/remove.rs` | `cargo test --locked --test cli sync::`; `cargo test --locked --test cli lock::`; `cargo test --locked --test cli project::`; `cargo test --locked --test cli add::`; `cargo test --locked --test cli path::`; `cargo test --locked --test cli remove::` |
 | `tests/cli/dry_run.rs` | `cargo test --locked --test cli dry_run::` |
 | `tests/cli/placing.rs`, `tests/cli/recovery.rs` | `cargo test --locked --test cli placing::`; `cargo test --locked --test cli recovery::` |
 | `tests/cli/archives.rs` | `cargo test --locked --test cli archives::` |

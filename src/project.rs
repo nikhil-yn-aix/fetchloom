@@ -405,19 +405,10 @@ impl Project {
         let (file, found) = open_own(&self.manifest_path())
             .map_err(|err| self.refusal(manifest::FILE, &err, help))?;
         if found.len() > MANIFEST_MOST {
-            return Err(Error::new(
-                Kind::ProjectInvalid,
-                format!(
-                    "data.toml is {}, more than the {} fetchloom reads of one",
-                    crate::units::size(found.len()),
-                    crate::units::size(MANIFEST_MOST)
-                ),
-            )
-            .help(help));
+            return Err(too_big(manifest::FILE, found.len(), MANIFEST_MOST).help(help));
         }
-        let mut text = String::with_capacity(usize::try_from(found.len()).unwrap_or_default());
-        match file.take(MANIFEST_MOST).read_to_string(&mut text) {
-            Ok(_) => Ok(text),
+        match read_text(file, found.len(), MANIFEST_MOST) {
+            Ok(text) => Ok(text),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(Error::new(
                 Kind::ProjectInvalid,
                 "data.toml is not UTF-8 text",
@@ -537,21 +528,11 @@ impl Project {
             Err(err) => return Err(self.refusal(lock::FILE, &err, &help)),
         };
         if found.len() > LOCK_MOST {
-            return Err(Error::new(
-                Kind::ProjectInvalid,
-                format!(
-                    "data.lock is {}, more than the {} fetchloom reads of one",
-                    crate::units::size(found.len()),
-                    crate::units::size(LOCK_MOST)
-                ),
-            )
-            .help(lock::recovery()));
+            return Err(too_big(lock::FILE, found.len(), LOCK_MOST).help(lock::recovery()));
         }
         lock::fits_file(found.len())?;
-        // sized up front, as fs::read_to_string sizes it, so a big data.lock is copied once
-        let mut text = String::with_capacity(usize::try_from(found.len()).unwrap_or_default());
-        match file.take(LOCK_MOST).read_to_string(&mut text) {
-            Ok(_) => Ok(Some(text)),
+        match read_text(file, found.len(), LOCK_MOST) {
+            Ok(text) => Ok(Some(text)),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(Error::new(
                 Kind::ProjectInvalid,
                 "data.lock cannot be read: it is not UTF-8 text",
@@ -1599,6 +1580,27 @@ fn open_own(path: &Path) -> io::Result<(File, fs::Metadata)> {
     Ok((file, found))
 }
 
+/// the refusal of the project file `name`, `found` bytes long, which is more than the `most`
+/// fetchloom reads of one.
+fn too_big(name: &str, found: u64, most: u64) -> Error {
+    Error::new(
+        Kind::ProjectInvalid,
+        format!(
+            "{name} is {}, more than the {} fetchloom reads of one",
+            crate::units::size(found),
+            crate::units::size(most)
+        ),
+    )
+}
+
+/// the text of `file`, `found` bytes long, up to `most` bytes. it is sized up front, as
+/// `fs::read_to_string` sizes it, so a big file is copied once.
+fn read_text(file: File, found: u64, most: u64) -> io::Result<String> {
+    let mut text = String::with_capacity(usize::try_from(found).unwrap_or_default());
+    file.take(most).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// the file at `path`, a path in the project with `/` between names, below `root` and written with
 /// this system's separators, so a message names it as the person's own tools do.
 pub(crate) fn native(root: &Path, path: &str) -> PathBuf {
@@ -2239,7 +2241,7 @@ mod tests {
     #[test]
     fn claiming_publishes_a_complete_owner_without_temporary_files() {
         let (_dir, project) = project(&[]);
-        if !crate::cache::tests::hardlinks(&project.root) {
+        if !crate::test_support::hardlinks(&project.root) {
             return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
         }
         OWNER_PUBLISHED.set(Some(|path| {

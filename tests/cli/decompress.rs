@@ -7,7 +7,8 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::support::{
-    Result, Routes, Sandbox, Server, file, json, ok, reply, sha256_hex, tar_of, text, tree_of,
+    Part, Result, Routes, Running, Sandbox, Server, file, held_mark, json, ok, reply, sha256_hex,
+    tar_of, text, tree_of, wait_until,
 };
 
 const CSV: &[u8] = b"sepal,petal\n5.1,1.4\n4.9,1.4\n";
@@ -1311,5 +1312,61 @@ fn lock_check_names_a_change_of_decompress() -> Result {
             "{stderr}"
         );
     }
+    Ok(())
+}
+
+/// a run that built its path's name before the first run learned what its link decompresses to
+/// still keeps the file the first wrote, as the name its server gave tells: with `--sha256`
+/// naming the packed bytes it asks nothing, and does not compare the file against them.
+#[cfg(debug_assertions)]
+#[test]
+fn a_run_that_waited_judges_the_file_by_the_name_the_first_learned() -> Result {
+    let sandbox = Sandbox::new()?;
+    let packed = gz(CSV)?;
+    let mut slow = reply(
+        "200 OK",
+        &[
+            ("Content-Length", &packed.len().to_string()),
+            ("ETag", "\"w1\""),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"data.csv.gz\"",
+            ),
+        ],
+        b"",
+    );
+    let (release, held) = std::sync::mpsc::channel();
+    slow.push(Part::Wait(held));
+    slow.push(Part::Bytes(packed.clone()));
+    let server = Server::start("/download", vec![slow])?;
+    let sha256 = sha256_hex(&packed);
+    let args = [
+        "get",
+        &server.url,
+        "--decompress",
+        "--sha256",
+        &sha256,
+        "-o",
+        "data.csv",
+    ];
+    let waiting = sandbox.folder("hold")?.join("waiting");
+    let first = Running::start(&mut sandbox.command(&args))?;
+    server.wait_for_requests(1)?;
+    let second = Running::start(
+        sandbox
+            .command(&args)
+            .env("FETCHLOOM_TEST_HOLD_CLAIMED", &waiting),
+    )?;
+    wait_until("the second run to find the link busy", || {
+        Ok(held_mark(&waiting).exists())
+    })?;
+    drop(release);
+    let first = first.finish()?;
+    fs::write(&waiting, b"")?;
+    let second = second.finish()?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr)?);
+    assert_eq!(server.requests().len(), 1, "the second run asks nothing");
+    assert_eq!(fs::read(sandbox.work().join("data.csv"))?, CSV);
     Ok(())
 }

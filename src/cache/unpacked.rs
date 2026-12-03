@@ -219,7 +219,8 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::cache::tests::{cache, store};
+    use crate::cache::tests::cache;
+    use crate::test_support::store;
 
     fn member(path: &str, bytes: &[u8]) -> Member {
         Member {

@@ -1,5 +1,5 @@
 ---
-source: tests/cli/project.rs
+source: tests/cli/sync.rs
 expression: stderr
 ---
 Downloading iris/iris.csv · 32 B

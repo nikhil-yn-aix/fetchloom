@@ -55,7 +55,7 @@ flowchart TD
     sync --> lower
 ```
 
-`cli/project.rs` orders project mutations for `sync` and `lock`, and `cli/add.rs`, `cli/remove.rs` and `cli/path.rs` for their own commands. `cli/sync/place.rs` uses `plan` to decide what is needed and `place` to do filesystem work. the cache uses `place::real_folder` for directory checks; placement uses `cache::read_unfollowed` when copying an object. `net` calls back into `source` for what a source decides about a request, such as which S3 requests go signed, and `project` uses `net`'s rules for which link keys are secret, masking them in messages. the drawing leaves out `auth`, which `net` and `source` call for keys, `mirror`, which the commands ask for pinned files, and the shared modules [primitives](primitives.md) covers, which every layer calls.
+`cli/project.rs` orders project mutations for `sync` and `lock`, and `cli/add.rs`, `cli/remove.rs` and `cli/path.rs` for their own commands. `cli/sync/arrange.rs` uses `plan` to decide what is needed and `place` to do filesystem work. the cache uses `place::real_folder` for directory checks; placement uses `cache::read_unfollowed` when copying an object. `net` calls back into `source` for what a source decides about a request, such as which S3 requests go signed, and `project` uses `net`'s rules for which link keys are secret, masking them in messages. the drawing leaves out `auth`, which `net` and `source` call for keys, `mirror`, which the commands ask for pinned files, and the shared modules [primitives](primitives.md) covers, which every layer calls.
 
 ## the life of sync
 
@@ -110,7 +110,7 @@ private types keep their contracts beside their code, so changing one adapter do
 | `src/cli/args.rs`, `src/cli.rs` | arguments becoming settings, cancellation and command dispatch |
 | `src/project/manifest.rs`, `src/project/lock.rs`, `src/project/state.rs` | requested data, pinned bytes, and what is known about local files |
 | `src/cli/project.rs`, then `src/cli/sync.rs` | `sync` from the project lock through scanning, resolution and placement |
-| `src/cli/sync/disk.rs`, `src/cli/sync/place.rs` | why an existing file is kept, adopted or replaced, before you change disk behavior |
+| `src/cli/sync/disk.rs`, `src/cli/sync/arrange.rs` | why an existing file is kept, adopted or replaced, before you change disk behavior |
 | `src/cli/search.rs`, `src/source/search.rs`, `src/output/picker.rs`, `src/cli/list.rs` | catalog discovery, the arrow-key choice, explicit selection and the project inventory, apart from downloads |
 | `src/source.rs`, then one adapter | a reference becoming a listing, with source policy kept out of the downloader |
 | `src/net/download.rs`, `src/cache/partial.rs`, `src/cache/partial/hashing.rs`, `src/cache/deferred.rs` | response bytes through the writer and hash worker into the cache, flushed as [batch durability](downloads.md#batch-durability) says |

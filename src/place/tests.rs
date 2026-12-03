@@ -900,7 +900,10 @@ fn a_writable_copy_needs_no_permission_change() {
 #[test]
 fn a_writable_copy_works_where_the_mount_refuses_chmod() {
     let Some(root) = std::env::var_os("FETCHLOOM_TEST_NOOP_CHMOD") else {
-        return;
+        return crate::test_skips::skip(
+            "noop-chmod",
+            "FETCHLOOM_TEST_NOOP_CHMOD names no mount that refuses chmod",
+        );
     };
     let destination_folder = TempDir::new_in(root).unwrap();
     let (_source_folder, object) = cache(true);

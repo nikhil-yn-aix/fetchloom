@@ -319,6 +319,11 @@ pub(crate) fn names(path: &Path, file: &File) -> io::Result<bool> {
 }
 
 impl Partial {
+    /// whether this is the claim of the download of `url` alone, as [`Cache::claim`] makes it.
+    pub(crate) fn is_claimed_by_url(&self, url: &str) -> bool {
+        !self.pinned && &*self.url == url
+    }
+
     /// whether the download is claimed without a lock, on a disk that cannot lock files: its bytes
     /// are then in a file of its own in `tmp/`, which no later run can find.
     pub(crate) fn lockless(&self) -> bool {

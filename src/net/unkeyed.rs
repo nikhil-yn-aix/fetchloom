@@ -101,7 +101,7 @@ impl Drop for First<'_> {
 #[cfg(test)]
 mod tests {
     use std::future::{Future, poll_fn};
-    use std::io::{Read as _, Write as _};
+    use std::io::Write as _;
     use std::net::TcpListener;
     use std::pin::{Pin, pin};
     use std::sync::Arc;
@@ -112,6 +112,7 @@ mod tests {
     use super::*;
     use crate::cache::Cache;
     use crate::error::{Error, Kind};
+    use crate::net::scripted::head;
     use crate::net::{Event, Fetch, Net, Offline, Options, Splitting};
 
     /// `turn`'s answer when it has one at once, none while it waits.
@@ -189,11 +190,7 @@ mod tests {
         let sent = body.clone();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut byte = [0u8; 1];
-            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-                request.push(byte[0]);
-            }
+            head(&mut stream);
             let (first, rest) = sent.split_at(sent.len() / 2);
             let _ = write!(
                 stream,

@@ -1521,7 +1521,7 @@ mod tests {
 
     use super::*;
     use crate::output::{Level, Output, Style};
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
 
     /// kaggle.json pasted at the prompt is kept as kaggle's tools write it; anything else is
     /// refused, saying what kaggle.json needs.

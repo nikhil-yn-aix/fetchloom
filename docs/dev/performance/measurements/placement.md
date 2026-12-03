@@ -315,7 +315,7 @@ heaptrack on a glibc build of the same code with frame pointers put the live hea
 | live at the peak | MB |
 |---|---:|
 | the new state rendered whole into one buffer before it is written, `src/project/state.rs` | 33.5 |
-| the new state's records, one for each placed file, `src/cli/sync/place/put.rs` | 25.6 |
+| the new state's records, one for each placed file, `src/cli/sync/arrange/put.rs` | 25.6 |
 | the plan's targets and their paths, `src/plan.rs` | 17.4 |
 | the dataset's rows from data.lock, `src/project/lock.rs` | 16.2 |
 | the rest | 4.2 |

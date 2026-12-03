@@ -1,4 +1,5 @@
 use super::*;
+use crate::machine::vars;
 
 fn machine(memory: Option<u64>) -> Machine {
     Machine {
@@ -9,21 +10,8 @@ fn machine(memory: Option<u64>) -> Machine {
     }
 }
 
-pub(super) fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
-    let pairs: Vec<(String, OsString)> = pairs
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
-        .collect();
-    move |name| {
-        pairs
-            .iter()
-            .find(|(set, _)| set == name)
-            .map(|(_, value)| value.clone())
-    }
-}
-
 fn read(pairs: &[(&str, &str)], memory: Option<u64>) -> Result<Settings, Error> {
-    Settings::read(&env(pairs), File::default(), machine(memory))
+    Settings::read(&vars(pairs), File::default(), machine(memory))
 }
 
 fn file(text: &str) -> Result<File, Error> {
@@ -42,7 +30,11 @@ fn file(text: &str) -> Result<File, Error> {
 #[test]
 fn the_rate_is_bytes_a_second_or_no_cap() {
     assert_eq!(read(&[], None).unwrap().rate, Set::default(None));
-    let filed = Settings::read(&env(&[]), file("rate = \"500K\"\n").unwrap(), machine(None));
+    let filed = Settings::read(
+        &vars(&[]),
+        file("rate = \"500K\"\n").unwrap(),
+        machine(None),
+    );
     assert_eq!(
         filed.unwrap().rate,
         Set {
@@ -51,7 +43,7 @@ fn the_rate_is_bytes_a_second_or_no_cap() {
         }
     );
     let both = Settings::read(
-        &env(&[("FETCHLOOM_RATE", "2.5M")]),
+        &vars(&[("FETCHLOOM_RATE", "2.5M")]),
         file("rate = \"500K\"\n").unwrap(),
         machine(None),
     );
@@ -264,7 +256,7 @@ fn the_settings_file_sets_what_the_environment_leaves_and_names_its_errors() {
         file.cache(),
         Some(PathBuf::from("/home/ada/.config/fetchloom/cache"))
     );
-    let settings = Settings::read(&env(&[("FETCHLOOM_JOBS", "4")]), file, machine(None)).unwrap();
+    let settings = Settings::read(&vars(&[("FETCHLOOM_JOBS", "4")]), file, machine(None)).unwrap();
     assert_eq!(
         settings.jobs,
         Set {
@@ -281,7 +273,7 @@ fn the_settings_file_sets_what_the_environment_leaves_and_names_its_errors() {
     );
     assert_eq!(settings.timeout.value, Duration::from_secs(120));
     let error =
-        Settings::read(&env(&[]), self::file("jobs = 0\n").unwrap(), machine(None)).unwrap_err();
+        Settings::read(&vars(&[]), self::file("jobs = 0\n").unwrap(), machine(None)).unwrap_err();
     assert_eq!(
         error.message,
         "jobs in the settings file /home/ada/.config/fetchloom/settings.toml is \"0\", which is not a number from 1 to 256"
@@ -312,7 +304,7 @@ fn the_settings_file_sets_what_the_environment_leaves_and_names_its_errors() {
 fn a_settings_file_that_cannot_be_read_is_an_error_not_a_missing_file() {
     let folder = tempfile::tempdir().unwrap();
     let named = folder.path().to_str().unwrap();
-    let Err(error) = File::read(&env(&[("FETCHLOOM_SETTINGS", named)])) else {
+    let Err(error) = File::read(&vars(&[("FETCHLOOM_SETTINGS", named)])) else {
         panic!("a folder was read as the settings file");
     };
     assert_eq!(error.kind, Kind::LocalIo);
@@ -350,7 +342,7 @@ fn only_a_plain_settings_file_of_a_sensible_size_is_read() {
         ));
     }
     for (named, said) in odd {
-        let Err(error) = File::read(&env(&[("FETCHLOOM_SETTINGS", &named)])) else {
+        let Err(error) = File::read(&vars(&[("FETCHLOOM_SETTINGS", &named)])) else {
             panic!("{named} was read as the settings file");
         };
         assert_eq!(
@@ -358,7 +350,7 @@ fn only_a_plain_settings_file_of_a_sensible_size_is_read() {
             format!("could not read the settings file {named}: {said}")
         );
         let Err(error) = edit::set(
-            &env(&[("FETCHLOOM_SETTINGS", &named)]),
+            &vars(&[("FETCHLOOM_SETTINGS", &named)]),
             "jobs",
             &["4".to_owned()],
             None,
@@ -443,7 +435,7 @@ fn a_table_in_the_settings_file_is_told_as_one() {
     let path = folder.path().join("settings.toml");
     std::fs::write(&path, "jobs = 4\n\n[mystuff]\na = 1\n").unwrap();
     let named = path.to_str().unwrap();
-    edit::unset(&env(&[("FETCHLOOM_SETTINGS", named)]), "mystuff", &|_| {
+    edit::unset(&vars(&[("FETCHLOOM_SETTINGS", named)]), "mystuff", &|_| {
         Vec::new()
     })
     .unwrap();
@@ -511,7 +503,7 @@ fn a_mistyped_key_is_told_the_setting_it_is_near() {
 fn the_most_files_a_dataset_lists_follow_the_memory_budget() {
     let gib = 1 << 30;
     let most = |memory: Option<u64>, pairs: &[(&str, &str)]| {
-        Settings::read(&env(pairs), File::default(), machine(memory))
+        Settings::read(&vars(pairs), File::default(), machine(memory))
             .unwrap()
             .most_files
     };
@@ -548,7 +540,7 @@ fn the_most_files_a_dataset_lists_follow_the_memory_budget() {
         }
     );
     let error = Settings::read(
-        &env(&[("FETCHLOOM_MOST_FILES", "0")]),
+        &vars(&[("FETCHLOOM_MOST_FILES", "0")]),
         File::default(),
         machine(None),
     )
@@ -563,7 +555,7 @@ fn the_most_files_a_dataset_lists_follow_the_memory_budget() {
 fn archives_unpack_within_their_settings_and_a_share_of_the_memory() {
     let defaults = crate::archive::Limits::default();
     let limits = |pairs: &[(&str, &str)]| {
-        Settings::read(&env(pairs), File::default(), machine(None))
+        Settings::read(&vars(pairs), File::default(), machine(None))
             .unwrap()
             .archive_limits()
     };
@@ -707,7 +699,7 @@ fn the_help_for_a_bad_value_names_what_undoing_it_gives() {
             "unset FETCHLOOM_JOBS and take the settings file's \"0\" out with `fetchloom settings unset jobs` to use 2 from resources = lean, or set it to a number from 1 to 256",
         ),
     ] {
-        let error = Settings::read(&env(pairs), file(text).unwrap(), machine(None)).unwrap_err();
+        let error = Settings::read(&vars(pairs), file(text).unwrap(), machine(None)).unwrap_err();
         assert_eq!(error.help.as_deref(), Some(help), "{pairs:?} {text}");
     }
 }
@@ -814,7 +806,7 @@ fn allowed_origins_are_exact_origins_from_the_environment_or_the_file() {
     assert_eq!(shown(&set), ["http://lab.local:8080", "https://10.0.0.5"]);
     assert_eq!(set.allowed_origins.origin, Origin::Environment);
     let file = file("allowed_origins = [\"http://lab.local:8080\", \"http://[::1]:9000\"]\n");
-    let set = Settings::read(&env(&[]), file.unwrap(), machine(None)).unwrap();
+    let set = Settings::read(&vars(&[]), file.unwrap(), machine(None)).unwrap();
     assert_eq!(shown(&set), ["http://lab.local:8080", "http://[::1]:9000"]);
     assert_eq!(set.allowed_origins.origin, Origin::File);
     for (entry, said) in [
@@ -881,7 +873,7 @@ fn s3_buckets_name_aws_buckets_or_buckets_at_another_service() {
     );
     assert_eq!(set.s3_buckets.origin, Origin::Environment);
     let file = file("s3_buckets = [\"s3://lab-raw\"]\n").unwrap();
-    let set = Settings::read(&env(&[]), file, machine(None)).unwrap();
+    let set = Settings::read(&vars(&[]), file, machine(None)).unwrap();
     assert_eq!(shown(&set), ["s3://lab-raw"]);
     assert_eq!(set.s3_buckets.origin, Origin::File);
     for (entry, said) in [
@@ -940,7 +932,7 @@ fn mirrors_come_from_the_variable_or_else_the_file_in_their_order() {
     );
     // a folder whose name holds a comma keeps it in the file's list
     let listed = file("mirrors = [\"mirror\", \"/mnt/a,b\"]\nmirrors_only = true\n").unwrap();
-    let set = Settings::read(&env(&[]), listed.clone(), machine(None)).unwrap();
+    let set = Settings::read(&vars(&[]), listed.clone(), machine(None)).unwrap();
     assert_eq!(set.mirrors.origin, Origin::File);
     assert_eq!(
         set.mirrors.value,
@@ -957,7 +949,7 @@ fn mirrors_come_from_the_variable_or_else_the_file_in_their_order() {
         }
     );
     let set = Settings::read(
-        &env(&[
+        &vars(&[
             ("FETCHLOOM_MIRRORS", "/usb"),
             ("FETCHLOOM_MIRRORS_ONLY", "0"),
         ]),
@@ -984,7 +976,7 @@ fn a_mirror_that_is_no_folder_or_web_address_is_a_usage_error() {
         Some("write the folder path itself, or unset FETCHLOOM_MIRRORS to ask no mirror")
     );
     let error = Settings::read(
-        &env(&[]),
+        &vars(&[]),
         file("mirrors = [\"https://ada:hunter2@lab.example/m\"]\n").unwrap(),
         machine(None),
     )
@@ -1023,7 +1015,7 @@ fn an_empty_variable_clears_the_files_mirrors_and_push_folder() {
             .unwrap();
     for empty in ["", " "] {
         let set = Settings::read(
-            &env(&[
+            &vars(&[
                 ("FETCHLOOM_MIRRORS", empty),
                 ("FETCHLOOM_MIRRORS_ONLY", empty),
                 ("FETCHLOOM_PUSH_TO", empty),
@@ -1092,12 +1084,12 @@ fn gcs_buckets_name_cloud_storage_buckets() {
     );
     assert_eq!(set.gcs_buckets.origin, Origin::Environment);
     let filed = file("gcs_buckets = [\"gs://lab-raw\"]\n").unwrap();
-    let set = Settings::read(&env(&[]), filed.clone(), machine(None)).unwrap();
+    let set = Settings::read(&vars(&[]), filed.clone(), machine(None)).unwrap();
     assert_eq!(shown(&set), ["gs://lab-raw"]);
     assert_eq!(set.gcs_buckets.origin, Origin::File);
     // a blank variable clears what the file lists, so no request carries a token for it
     let cleared = Settings::read(
-        &env(&[("FETCHLOOM_GCS_BUCKETS", " ")]),
+        &vars(&[("FETCHLOOM_GCS_BUCKETS", " ")]),
         filed,
         machine(None),
     )
@@ -1169,7 +1161,7 @@ fn azure_containers_name_containers_and_keep_their_sas_unshown() {
         "azure_containers = [\"https://lab.blob.core.windows.net/raw?sv=2022-11-02&sr=c&sp=rl&sig=abc%3D\"]\n",
     )
     .unwrap();
-    let set = Settings::read(&env(&[]), filed.clone(), machine(None)).unwrap();
+    let set = Settings::read(&vars(&[]), filed.clone(), machine(None)).unwrap();
     assert_eq!(shown(&set), ["AzureContainer(azure:lab/raw with a SAS)"]);
     assert_eq!(
         set.azure_containers.value[0]
@@ -1179,7 +1171,7 @@ fn azure_containers_name_containers_and_keep_their_sas_unshown() {
     );
     assert_eq!(set.azure_containers.origin, Origin::File);
     let cleared = Settings::read(
-        &env(&[("FETCHLOOM_AZURE_CONTAINERS", " ")]),
+        &vars(&[("FETCHLOOM_AZURE_CONTAINERS", " ")]),
         filed,
         machine(None),
     )
@@ -1240,12 +1232,12 @@ fn drive_folders_name_drive_ids() {
     assert_eq!(shown(&set), [LAB, SCANS, NOTES]);
     assert_eq!(set.drive_folders.origin, Origin::Environment);
     let filed = file(&format!("drive_folders = [\"drive:folders/{SCANS}\"]\n")).unwrap();
-    let set = Settings::read(&env(&[]), filed.clone(), machine(None)).unwrap();
+    let set = Settings::read(&vars(&[]), filed.clone(), machine(None)).unwrap();
     assert_eq!(shown(&set), [SCANS]);
     assert_eq!(set.drive_folders.origin, Origin::File);
     // a blank variable clears what the file lists, so nothing on drive gets a token
     let cleared = Settings::read(
-        &env(&[("FETCHLOOM_DRIVE_FOLDERS", " ")]),
+        &vars(&[("FETCHLOOM_DRIVE_FOLDERS", " ")]),
         filed,
         machine(None),
     )
@@ -1287,7 +1279,7 @@ fn an_empty_variable_clears_the_files_s3_buckets() {
     let filed = file("s3_buckets = [\"s3://lab-raw\"]\n").unwrap();
     for empty in ["", " "] {
         let set = Settings::read(
-            &env(&[("FETCHLOOM_S3_BUCKETS", empty)]),
+            &vars(&[("FETCHLOOM_S3_BUCKETS", empty)]),
             filed.clone(),
             machine(None),
         )
@@ -1446,7 +1438,7 @@ fn push_to_is_a_folder_or_a_bucket_from_the_variable_or_else_the_file() {
     );
     // a relative folder is taken from the settings file's folder, as mirrors are
     let filed = file("push_to = \"mirror\"\n").unwrap();
-    let set = Settings::read(&env(&[]), filed, machine(None)).unwrap();
+    let set = Settings::read(&vars(&[]), filed, machine(None)).unwrap();
     assert_eq!(
         set.push_to,
         Set {
@@ -1483,7 +1475,7 @@ fn push_to_a_web_address_is_a_usage_error() {
         )
     );
     let error = Settings::read(
-        &env(&[]),
+        &vars(&[]),
         file("push_to = \"file:///mnt/lab\"\n").unwrap(),
         machine(None),
     )
@@ -1541,7 +1533,7 @@ fn a_login_without_a_scheme_shows_masked_in_every_refusal() {
         };
         let refusals = [
             read(&[(variable, entry.as_str())], None),
-            Settings::read(&env(&[]), file(&listed).unwrap(), machine(None)),
+            Settings::read(&vars(&[]), file(&listed).unwrap(), machine(None)),
         ];
         for refused in refusals {
             let Err(error) = refused else {

@@ -1,9 +1,9 @@
-use std::ffi::OsString;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
-use crate::source::recorded::block_on;
+use crate::machine::vars;
+use crate::test_support::block_on;
 
 #[test]
 fn proxy_verdicts_are_cached_and_typed_origins_skip_preflight() {
@@ -146,17 +146,6 @@ fn a_proxy_is_shown_without_its_login() {
     assert!(proxies(&[]).carrier(&url).is_none());
 }
 
-/// the environment a test gives: each variable `pairs` names, and no other.
-fn env(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
-    let pairs = pairs.to_vec();
-    move |name| {
-        pairs
-            .iter()
-            .find(|(set, _)| *set == name)
-            .map(|(_, value)| OsString::from(value))
-    }
-}
-
 /// the matcher would pass such a value over and send requests around the proxy. the refusal names
 /// the variable, never its login.
 #[test]
@@ -169,7 +158,7 @@ fn a_proxy_setting_that_names_no_proxy_is_refused() {
         ("ALL_PROXY", "proxy lab"),
         ("all_proxy", "htp://name:secret@proxy.lab:80"),
     ] {
-        let error = named(&env(&[(variable, value)])).unwrap_err();
+        let error = named(&vars(&[(variable, value)])).unwrap_err();
         assert_eq!(error.kind, crate::error::Kind::Usage, "{variable}={value}");
         assert!(
             error.message.starts_with(&format!("{variable} is \"")),
@@ -194,12 +183,12 @@ fn a_readable_proxy_setting_is_named_by_its_variable() {
         "socks5://proxy.lab:1080",
         "http://name:secret@proxy.lab:8080",
     ] {
-        let found = named(&env(&[("HTTPS_PROXY", value)])).unwrap();
+        let found = named(&vars(&[("HTTPS_PROXY", value)])).unwrap();
         assert_eq!(found.len(), 1, "{value}");
     }
-    assert_eq!(named(&env(&[("HTTPS_PROXY", "")])).unwrap(), Vec::new());
-    assert_eq!(named(&env(&[])).unwrap(), Vec::new());
-    let both = named(&env(&[
+    assert_eq!(named(&vars(&[("HTTPS_PROXY", "")])).unwrap(), Vec::new());
+    assert_eq!(named(&vars(&[])).unwrap(), Vec::new());
+    let both = named(&vars(&[
         ("HTTPS_PROXY", "http://upper.lab:1"),
         ("https_proxy", "htp:/lower"),
     ]))
@@ -224,7 +213,7 @@ fn a_login_in_a_proxy_setting_is_never_shown() {
 
 /// the proxies a test environment sets, chosen by a matcher built from the same variables.
 fn proxies(pairs: &[(&'static str, &'static str)]) -> Proxies {
-    let var = env(pairs);
+    let var = vars(pairs);
     let first = |pair: [&str; 2]| {
         pair.iter()
             .find_map(|name| var(name))
@@ -449,7 +438,7 @@ fn a_star_in_no_proxy_reaches_every_host_directly() {
         (&[("NO_PROXY", "example.org")], false),
         (&[], false),
     ] {
-        let var = env(pairs);
+        let var = vars(pairs);
         assert_eq!(super::reaches_all(&var), direct, "{pairs:?}");
         let proxies = Proxies::read(&var).unwrap();
         assert_eq!(proxies.direct(), direct, "{pairs:?}");

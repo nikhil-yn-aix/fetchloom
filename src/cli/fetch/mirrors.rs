@@ -1056,7 +1056,7 @@ mod tests {
 
     use super::*;
     use crate::output::{Level, Output, Style};
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
 
     /// a web mirror that refuses says how to sign in to its host; another answer points at whoever
     /// keeps the mirror.

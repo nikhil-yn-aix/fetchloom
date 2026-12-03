@@ -1,7 +1,8 @@
 use super::*;
 use crate::error::Kind;
 use crate::net::Api as _;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::test_support::block_on;
 
 #[test]
 fn shared_links_keep_their_keys_and_request_downloads() {

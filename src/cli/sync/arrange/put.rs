@@ -333,8 +333,8 @@ mod tests {
     fn placed_from_cache_counts_objects_the_run_did_not_write() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let held = crate::cache::tests::store(&cache, b"held before the run\n");
-        let written = crate::cache::tests::store(&cache, b"written by the run\n");
+        let held = crate::test_support::store(&cache, b"held before the run\n");
+        let written = crate::test_support::store(&cache, b"written by the run\n");
         // the start of 2000: FAT and exFAT keep no time before 1980
         let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_hours(262_968);
         for digest in [held.digest, written.digest] {
@@ -389,7 +389,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let bytes = b"station,temperature\nlerwick,9.1\n";
-        let stored = crate::cache::tests::store(&cache, bytes);
+        let stored = crate::test_support::store(&cache, bytes);
         let locked = LockedFile {
             path: "weather.csv".to_owned(),
             size: bytes.len() as u64,
@@ -466,7 +466,7 @@ mod tests {
     fn a_link_at_the_name_is_told_as_a_link_not_a_short_name() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let stored = crate::cache::tests::store(&cache, b"station,temperature\n");
+        let stored = crate::test_support::store(&cache, b"station,temperature\n");
         let locked = LockedFile {
             path: "weather.csv".to_owned(),
             size: stored.size,
@@ -525,7 +525,7 @@ mod tests {
     fn a_file_that_cannot_be_placed_is_named_with_native_separators() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let stored = crate::cache::tests::store(&cache, b"station,temperature\n");
+        let stored = crate::test_support::store(&cache, b"station,temperature\n");
         let locked = LockedFile {
             path: "weather.csv".to_owned(),
             size: stored.size,

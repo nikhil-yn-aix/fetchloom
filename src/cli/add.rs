@@ -15,8 +15,8 @@ use super::args::Add;
 use super::import::path_held;
 use super::links;
 use super::project::{Outcome, Report, committed, dry_run_done, hold, preview_all, register};
+use super::sync::arrange::{self, Placement, tell_marked};
 use super::sync::disk::{self, Folders, Survey};
-use super::sync::place::{self, Placement, tell_marked};
 use super::sync::{self as engine, Given, Loop, Upgrade};
 use super::{Context, fetch, open_cache, peek_cache};
 use crate::digest::{self, Sha256};
@@ -444,16 +444,16 @@ fn output_gone(word: &str, project: &Project, mirrored: bool) -> Option<Error> {
             let name = locked.name.as_str();
             locked.files.iter().map(move |file| (name, file))
         });
-    let left = crate::cli::sync::place::left_at(&project.root, (output, at), pinned, &state)
+    let left = crate::cli::sync::arrange::left_at(&project.root, (output, at), pinned, &state)
         .map(|from| super::folder_from_here(&project.root, &from));
     // nothing is there, so a `sync --force` would put back every file it pins
     let files = lock
         .as_ref()
-        .map_or(&[][..], |lock| place::pinned_files(lock, output));
-    let written = place::output_targets(output, at, files);
+        .map_or(&[][..], |lock| arrange::pinned_files(lock, output));
+    let written = arrange::output_targets(output, at, files);
     let reach = super::peek_cache().map_or(local::Reach::Reachable, |cache| {
-        let mirrors = place::mirror_reach(mirrored, &state.told, |_| files);
-        place::unsupplied(&written, (&cache, mirrors))
+        let mirrors = arrange::mirror_reach(mirrored, &state.told, |_| files);
+        arrange::unsupplied(&written, (&cache, mirrors))
             .get(output.as_str())
             .map_or(local::Reach::Reachable, |(reach, _)| *reach)
     });
@@ -1524,8 +1524,8 @@ pub(super) async fn sync_add(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(),
     );
-    let restored = place::restore_aside(project, &manifest.data_dir, &mut survey, false);
-    place::restored_aside(&work.context.output, &restored, false);
+    let restored = arrange::restore_aside(project, &manifest.data_dir, &mut survey, false);
+    arrange::restored_aside(&work.context.output, &restored, false);
     survey.check_doubted(&project.root, &work.cache)?;
     disk::audit(project, &survey, &work.cache)?;
     // a dataset dropped here that the add names comes back, as `sync <name>` brings it back
@@ -2432,7 +2432,7 @@ mod tests {
     use crate::cli::project::tests::{listed, offline_context, pinned, pinned_file, stated};
     use crate::output::screen::Screen;
     use crate::output::{Level, Output, Style};
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
 
     #[test]
     fn raw_references_are_written_instead_of_repository_pages() {
@@ -2854,7 +2854,7 @@ mod tests {
         project.write(lock::FILE, old.render().as_bytes()).unwrap();
         let cache = Cache::open(dir.join("cache")).unwrap();
         for bytes in [b"a", b"b"] {
-            crate::cache::tests::store(&cache, bytes);
+            crate::test_support::store(&cache, bytes);
         }
         let mut adding = AddProject {
             project,

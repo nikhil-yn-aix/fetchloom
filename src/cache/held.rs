@@ -140,8 +140,9 @@ fn open_lock(path: &Path, sharing: Sharing) -> io::Result<Option<File>> {
 mod tests {
     use std::cell::Cell;
 
-    use super::super::tests::{cache, store};
+    use super::super::tests::cache;
     use super::*;
+    use crate::test_support::store;
 
     fn waits_until_stopped(cache: &Cache, access: Access) {
         let stop = Stop::default();

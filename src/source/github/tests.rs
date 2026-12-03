@@ -2,8 +2,9 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
 use crate::source::{Access, Reference};
+use crate::test_support::block_on;
 
 const RELEASE: &str = "https://api.github.com/repos/jqlang/jq/releases/tags/jq-1.8.2";
 const LATEST: &str = "https://api.github.com/repos/jqlang/jq/releases/latest";

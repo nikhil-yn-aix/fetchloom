@@ -1868,7 +1868,7 @@ pub(super) fn tell_would(output: &Output, what: &str, total: &estimate::Total) {
 
 /// what a dry run would download: a line for each of `downloads` while there are few, then
 /// their `total`, which says how to list them when there were too many.
-pub(super) fn tell_would_fetch<D: std::borrow::Borrow<super::sync::place::Download>>(
+pub(super) fn tell_would_fetch<D: std::borrow::Borrow<super::sync::arrange::Download>>(
     output: &Output,
     downloads: &[D],
     total: &estimate::Total,
@@ -3026,8 +3026,8 @@ mod tests {
                 false,
                 false,
             );
-            let downloads: Vec<super::super::sync::place::Download> = (0..files)
-                .map(|number| super::super::sync::place::Download {
+            let downloads: Vec<super::super::sync::arrange::Download> = (0..files)
+                .map(|number| super::super::sync::arrange::Download {
                     path: format!("set/{number:02}.csv"),
                     size: Some(10),
                 })
@@ -3169,7 +3169,7 @@ mod tests {
             })
             .unzip();
         let made = std::cell::Cell::new(0);
-        let result = crate::source::recorded::block_on(prepared(
+        let result = crate::test_support::block_on(prepared(
             &context,
             &net,
             &cache,
@@ -3286,7 +3286,7 @@ mod tests {
             })
             .unzip();
         let made = std::cell::Cell::new(0);
-        let result = crate::source::recorded::block_on(prepared(
+        let result = crate::test_support::block_on(prepared(
             &context,
             &net,
             &cache,
@@ -4360,7 +4360,7 @@ mod tests {
     #[test]
     fn a_batch_counts_each_download_once() {
         let (_dir, cache) = crate::cache::tests::cache();
-        crate::cache::tests::store(&cache, b"held");
+        crate::test_support::store(&cache, b"held");
         let context = Context::new(Output::new(
             Style {
                 color: false,
@@ -4809,7 +4809,7 @@ mod tests {
             (b"<header><row/></header>", false),
             (b"\xff\xfea\0,\0b\0\n\0", false),
         ] {
-            let stored = crate::cache::tests::store(&cache, bytes);
+            let stored = crate::test_support::store(&cache, bytes);
             let watch = Watch::new(&job, &output, &overall, &approval, false, &held);
             watch
                 .on(&Event::WebPage {
@@ -4865,7 +4865,7 @@ mod tests {
             named_by_caller: false,
             again: None,
         };
-        let stored = crate::cache::tests::store(&cache, b"a,b\n1,2\n");
+        let stored = crate::test_support::store(&cache, b"a,b\n1,2\n");
         let page = folder.path().join("page.html");
         std::fs::write(&page, b"<!DOCTYPE html><title>Sign in</title>").unwrap();
         let object = cache.object_path(&stored.digest);

@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use super::args::Exclude;
 use super::project::{committed, dry_run_done, find, hold};
+use super::sync::arrange::{self, Changes, Placement};
 use super::sync::disk::{Folders, Survey};
-use super::sync::place::{self, Changes, Placement};
 use super::sync::{Scope, without_files};
 use super::{Context, open_cache, peek_cache};
 use crate::cache::Cache;
@@ -173,7 +173,7 @@ pub(super) async fn run(context: &Context, args: Exclude) -> Result<Report, Erro
         &context.stop,
     )?;
     pace.look()?;
-    let placing = place::Placing::new(
+    let placing = arrange::Placing::new(
         &project,
         &new_manifest,
         &new_lock,
@@ -198,7 +198,7 @@ pub(super) async fn run(context: &Context, args: Exclude) -> Result<Report, Erro
         context.stop.finish();
         drop(progress);
         tell(&context.output, &edits, true);
-        place::tell_preview(&context.output, &new_manifest, &scope, &preview);
+        arrange::tell_preview(&context.output, &new_manifest, &scope, &preview);
         dry_run_done(&context.output, None);
         return Ok(report(preview.placement, Some(preview.changes)));
     }

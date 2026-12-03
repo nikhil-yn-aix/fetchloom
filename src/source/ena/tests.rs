@@ -2,8 +2,9 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
 use crate::source::{Access, Reference};
+use crate::test_support::block_on;
 
 const TITLE: &str = "CGCI: Non-Hodgkin Lymphoma (NHL)";
 
@@ -38,14 +39,6 @@ fn answered(id: &str, runs: usize, body: Vec<u8>) -> Recorded {
 
 fn accession(text: &str) -> Accession {
     Accession::parse(text).unwrap()
-}
-
-fn paths(listing: &Listing) -> Vec<&str> {
-    listing
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect()
 }
 
 #[test]

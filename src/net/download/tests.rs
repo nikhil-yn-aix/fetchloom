@@ -5,8 +5,8 @@ use super::split::SPLIT_ABOVE;
 use super::*;
 use crate::net::Options;
 use crate::net::address::Reach;
-use crate::net::scripted::{lines, reply, route, serve};
-use crate::source::recorded::block_on;
+use crate::net::scripted::{head, lines, reply, route, serve};
+use crate::test_support::block_on;
 
 impl Chunks for tokio::sync::mpsc::Receiver<Bytes> {
     async fn chunk(&mut self) -> Result<Option<Bytes>, reqwest::Error> {
@@ -210,7 +210,7 @@ async fn an_uncontended_claim_rechecks_bytes_published_after_the_cache_miss() {
         };
         assert!(net.in_cache(&fetch, &cache).is_none());
 
-        crate::cache::tests::store(&cache, bytes);
+        crate::test_support::store(&cache, bytes);
         cache
             .save_stated_md5(
                 &md5,
@@ -700,7 +700,7 @@ fn kept_whole(
     if sealed {
         let key = crate::cache::partial_key(url.as_str(), pinned);
         let part = cache.root().join("partial").join(&key[..1]);
-        crate::cache::tests::seal(&part.join(format!("{key}.part")));
+        crate::test_support::seal(&part.join(format!("{key}.part")));
     }
 }
 
@@ -775,7 +775,7 @@ fn unrecorded_part(cache: &Cache, url: &Url, pinned: Option<&Sha256>, bytes: &[u
         .join(format!("{key}.part"));
     fs::write(&part, bytes).unwrap();
     if sealed {
-        crate::cache::tests::seal(&part);
+        crate::test_support::seal(&part);
     }
 }
 
@@ -1184,7 +1184,6 @@ fn pattern(at: u64, length: u64) -> Vec<u8> {
 /// serves a file of `total` bytes with ranges, each answer breaking after `step` bytes of it,
 /// and counts the requests.
 fn breaking(total: u64, step: u64) -> (Url, Arc<std::sync::atomic::AtomicU32>) {
-    use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = Url::parse(&format!(
         "http://{}/big.bin",
@@ -1196,12 +1195,7 @@ fn breaking(total: u64, step: u64) -> (Url, Arc<std::sync::atomic::AtomicU32>) {
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
             counted.fetch_add(1, Ordering::SeqCst);
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let head = head(&mut stream).to_ascii_lowercase();
             let start: u64 = head
                 .lines()
                 .find_map(|line| line.strip_prefix("range: bytes="))
@@ -1248,7 +1242,6 @@ type Ranges = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
 /// serves the file of `total` bytes [`pattern`] makes, any range of it as asked, and keeps the
 /// `Range` of every request. its parts name the version as its whole answer does when `tagged`.
 fn ranged(total: u64, tagged: bool) -> (Url, Ranges) {
-    use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = Url::parse(&format!(
         "http://{}/big.bin",
@@ -1259,12 +1252,7 @@ fn ranged(total: u64, tagged: bool) -> (Url, Ranges) {
     let seen = asked.clone();
     std::thread::spawn(move || {
         while let Ok((mut stream, _)) = listener.accept() {
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let head = head(&mut stream).to_ascii_lowercase();
             let range = head
                 .lines()
                 .find_map(|line| line.strip_prefix("range: bytes="))

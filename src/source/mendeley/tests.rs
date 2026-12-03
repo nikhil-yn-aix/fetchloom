@@ -4,8 +4,9 @@ use serde_json::json;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
 use crate::source::{Access, Reference, Remote};
+use crate::test_support::block_on;
 
 const API: &str = "https://data.mendeley.com/public-api/datasets/rscbjbr9sj";
 const DATASET: &str = "https://data.mendeley.com/public-api/datasets/rscbjbr9sj?version=2";

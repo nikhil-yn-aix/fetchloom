@@ -7,7 +7,7 @@ use url::Url;
 use super::*;
 use crate::net::scripted::{reply, serve};
 use crate::net::{Allowed, Credential, Lane, Options, Splitting};
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 fn token(host: &str, value: &str) -> Site {
     Site::new(

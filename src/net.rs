@@ -1678,7 +1678,7 @@ mod tests {
     #[test]
     fn both_clients_keep_cookies_in_one_jar() {
         use crate::net::scripted::{reply, serve};
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let (url, asked) = serve(vec![
             reply("200 OK", &[("Set-Cookie", "session=abc; Path=/")], b""),
@@ -1708,7 +1708,7 @@ mod tests {
     /// timeout passes, not once the time a connection may take to open has passed too.
     #[test]
     fn a_server_that_never_answers_fails_the_try_after_the_timeout() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!(
@@ -1827,7 +1827,7 @@ mod tests {
 
     #[test]
     fn finished_bodies_release_slots_before_the_publication_future_runs() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let net = Net::new(
             Options {
@@ -1871,7 +1871,7 @@ mod tests {
     /// a host that does not exist is refused, never reported unknown.
     #[test]
     fn mirror_only_refuses_other_hosts_before_any_lookup() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let net = mirror_only(&["https://mirror.invalid/fetchloom/"]);
         for (link, mirror) in [
@@ -1901,7 +1901,7 @@ mod tests {
     #[test]
     fn a_redirect_to_another_scheme_is_refused_and_says_why() {
         use crate::net::scripted::{reply, serve};
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         for (to, said) in [
             ("file:///etc/passwd", "file://"),
@@ -1939,7 +1939,7 @@ mod tests {
     #[test]
     fn mirror_only_refuses_a_redirect_off_the_mirror() {
         use crate::net::scripted::{reply, serve};
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let (url, asked) = serve(vec![
             reply("302 Found", &[("Location", "/elsewhere/file")], b""),

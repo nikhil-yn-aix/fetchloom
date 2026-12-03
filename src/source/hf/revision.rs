@@ -392,7 +392,8 @@ pub(super) fn is_commit(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+    use crate::source::recorded::{Recorded, fixture_bytes};
+    use crate::test_support::block_on;
 
     /// the answer is refused before its commit becomes a pin, with both values shown as sent.
     #[test]

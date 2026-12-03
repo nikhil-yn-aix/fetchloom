@@ -4,7 +4,7 @@ use super::super::tests::{authorizations, login, server, through, tokens, transp
 use super::*;
 use crate::net::scripted::reply;
 use crate::net::{Google, Offline, Options, Splitting};
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 const ROOT: &str = "1LabRawFolderOfTheTestAbCdEfGhIjK";
 const SUB: &str = "1ScansSubfolderOfTheTestAbCdEfGhI";

@@ -1,13 +1,11 @@
 use std::ffi::OsString;
-use std::io::{Read, Write as _};
-use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
-use crate::net::scripted::reply;
+use crate::net::scripted::{answering, reply};
 use crate::net::{Offline, Options, Splitting};
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 const SAS: &str = "sv=2022-11-02&sr=c&sp=rl&se=2099-01-01T00%3A00%3A00Z&sig=shared%3D";
 const OWN: &str = "sv=2022-11-02&sr=c&sp=rl&sig=own%3D";
@@ -28,35 +26,14 @@ struct Asked {
 fn server(
     answer: impl Fn(&str, usize) -> Vec<u8> + Send + 'static,
 ) -> (Url, Arc<Mutex<Vec<Asked>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let seen = asked.clone();
-    std::thread::spawn(move || {
-        while let Ok((mut stream, _)) = listener.accept() {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
-            let line = head.lines().next().unwrap_or_default().to_owned();
-            let count = {
-                let mut seen = seen.lock().unwrap();
-                seen.push(Asked {
-                    line,
-                    versioned: head.contains("x-ms-version: 2020-10-02"),
-                    head: head.clone(),
-                });
-                seen.len() - 1
-            };
-            let _ = stream.write_all(&answer(&head, count));
-        }
-    });
-    (url, asked)
+    answering(
+        |head, _| Asked {
+            line: head.lines().next().unwrap_or_default().to_owned(),
+            versioned: head.contains("x-ms-version: 2020-10-02"),
+            head,
+        },
+        move |asked, count| answer(&asked.head, count),
+    )
 }
 
 /// azure's answers: 401 to a request without a signature, 200 to one with the signature

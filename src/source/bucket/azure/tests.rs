@@ -2,21 +2,14 @@ use super::*;
 use crate::error::Kind;
 use crate::net::{Authorized, Given, Sent};
 use crate::source::Reference;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
+use crate::test_support::block_on;
 
 const LISTING: &str =
     "https://azureopendatastorage.blob.core.windows.net/mnist?restype=container&comp=list";
 
 fn listed(reference: &str, recorded: &Recorded) -> Result<crate::source::Listing, Error> {
     block_on(Reference::parse(reference)?.reference.resolve(recorded))
-}
-
-fn paths(listing: &crate::source::Listing) -> Vec<&str> {
-    listing
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect()
 }
 
 /// each blob comes with its size, link and `ETag` as a GET quotes it. the empty blobs that only

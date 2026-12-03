@@ -6,7 +6,7 @@ start with one named test in the module, then widen to these filters, from the r
 |---|---|---|
 | add a source | [sources](../architecture/sources.md), `src/source.rs` | `cargo test --locked --lib source::`; `cargo test --locked --test cli get::`; `cargo test --locked --test cli add::`; `cargo test --locked --test cli project::` |
 | change output | [output](../architecture/output.md), `src/output.rs` | `cargo test --locked --lib output::`; `cargo test --locked --test cli progress::`; `cargo test --locked --test cli hints::` |
-| fix a placement bug | [placing](../architecture/placing.md), `src/cli/sync/place.rs` | `cargo test --locked --lib place::`; `cargo test --locked --test cli placing::`; `cargo test --locked --test cli recovery::` |
+| fix a placement bug | [placing](../architecture/placing.md), `src/cli/sync/arrange.rs` | `cargo test --locked --lib place::`; `cargo test --locked --test cli placing::`; `cargo test --locked --test cli recovery::` |
 | change the network layer | [network](../architecture/network.md), `src/net.rs` | `cargo test --locked --lib net::`; `cargo test --locked --test cli split::`; `cargo test --locked --test cli proxy::`; `cargo test --locked --test cli secrets::` |
 | add a CLI option | [CLI](../architecture/cli.md), `src/cli/args.rs` | `cargo test --locked --lib cli::args::`; `cargo test --locked --test cli basics::`; `cargo test --locked --test cli caps::` |
 

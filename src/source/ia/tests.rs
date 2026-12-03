@@ -2,8 +2,9 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
 use crate::source::{Access, Reference};
+use crate::test_support::block_on;
 
 const IRIS: &str = "https://archive.org/metadata/iris_20240626";
 const LENDING: &str = "https://archive.org/metadata/isbn_9781425795511";
@@ -16,14 +17,6 @@ fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
 
 fn item(text: &str) -> Item {
     Item::parse(text).unwrap()
-}
-
-fn paths(listing: &Listing) -> Vec<&str> {
-    listing
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect()
 }
 
 /// the item's data file goes with the size and MD5 archive.org states, its link on archive.org;

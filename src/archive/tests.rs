@@ -444,10 +444,10 @@ fn names_unpack_in_nfc() {
 #[test]
 fn a_cached_archive_is_never_read_through_a_link() {
     let private = Scratch::new();
-    if !crate::cache::tests::hardlinks(private.cache.root()) {
+    if !crate::test_support::hardlinks(private.cache.root()) {
         return crate::test_skips::skip("hardlinks", "this disk makes no links");
     }
-    let secret = crate::cache::tests::store(&private.cache, &tar_of(&[("secret.csv", b"ill\n")]));
+    let secret = crate::test_support::store(&private.cache, &tar_of(&[("secret.csv", b"ill\n")]));
     let hex = secret.digest.hex();
     let theirs = private.cache.root().join("objects").join(&hex[..2]);
     // windows makes a link to a file only with a privilege, so its case is unix's
@@ -490,12 +490,12 @@ fn a_cached_archive_is_never_read_through_a_link() {
 #[test]
 fn a_cached_archive_with_another_name_must_hash_to_its_name() {
     let scratch = Scratch::new();
-    if !crate::cache::tests::hardlinks(scratch.cache.root()) {
+    if !crate::test_support::hardlinks(scratch.cache.root()) {
         return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
     }
-    let archive = crate::cache::tests::store(&scratch.cache, &tar_of(&[("open.csv", b"a\n")]));
+    let archive = crate::test_support::store(&scratch.cache, &tar_of(&[("open.csv", b"a\n")]));
     let secret = scratch.file("secret.tar", &tar_of(&[("secret.csv", b"ill\n")]));
-    crate::cache::tests::seal(&secret);
+    crate::test_support::seal(&secret);
     let object = scratch.cache.object_path(&archive.digest);
     let mut permissions = std::fs::metadata(&object).unwrap().permissions();
     #[expect(
@@ -540,12 +540,12 @@ fn a_cached_archive_with_another_name_must_hash_to_its_name() {
 fn what_a_keyed_archive_unpacks_to_is_marked() {
     let scratch = Scratch::new();
     let cache = &scratch.cache;
-    let held = crate::cache::tests::store(cache, b"held\n");
-    let keyed = crate::cache::tests::store(
+    let held = crate::test_support::store(cache, b"held\n");
+    let keyed = crate::test_support::store(
         cache,
         &tar_of(&[("own.csv", b"own\n"), ("held.csv", b"held\n")]),
     );
-    let plain = crate::cache::tests::store(cache, &tar_of(&[("plain.csv", b"plain\n")]));
+    let plain = crate::test_support::store(cache, &tar_of(&[("plain.csv", b"plain\n")]));
     cache.mark_keyed(&keyed.digest).unwrap();
     for archive in [&keyed, &plain] {
         let limits = Limits::default();
@@ -563,8 +563,8 @@ fn what_a_keyed_archive_unpacks_to_is_marked() {
     let split = tar_of(&[("split.csv", b"split\n")]);
     let (first, second) = split.split_at(split.len() / 2);
     let parts = [
-        crate::cache::tests::store(cache, first),
-        crate::cache::tests::store(cache, second),
+        crate::test_support::store(cache, first),
+        crate::test_support::store(cache, second),
     ];
     cache.mark_keyed(&parts[1].digest).unwrap();
     let parts = parts.map(|part| (part.digest, part.size));
@@ -581,7 +581,7 @@ fn what_a_keyed_archive_unpacks_to_is_marked() {
 #[test]
 fn a_cached_archive_swapped_once_judged_is_never_read() {
     let scratch = Scratch::new();
-    let archive = crate::cache::tests::store(&scratch.cache, &tar_of(&[("open.csv", b"a\n")]));
+    let archive = crate::test_support::store(&scratch.cache, &tar_of(&[("open.csv", b"a\n")]));
     let secret = scratch.file("secret.tar", &tar_of(&[("secret.csv", b"ill\n")]));
     let object = scratch.cache.object_path(&archive.digest);
     crate::cache::swap_meanwhile(move || {
@@ -613,8 +613,8 @@ fn a_cached_archive_swapped_once_judged_is_never_read() {
 fn archives_unpacking_at_once_share_the_room_the_disk_had_free() {
     let scratch = Scratch::new();
     let block = 4 << 10;
-    let first = crate::cache::tests::store(&scratch.cache, &tar_of(&[("a.bin", &[1; 3 << 12])]));
-    let second = crate::cache::tests::store(&scratch.cache, &tar_of(&[("b.bin", &[2; 3 << 12])]));
+    let first = crate::test_support::store(&scratch.cache, &tar_of(&[("a.bin", &[1; 3 << 12])]));
+    let second = crate::test_support::store(&scratch.cache, &tar_of(&[("b.bin", &[2; 3 << 12])]));
     let cache = scratch.cache.clone().with_free_room(5 * block);
     let limits = Limits::default();
     let inner = std::cell::RefCell::new(None);
@@ -649,11 +649,11 @@ fn archives_unpacking_at_once_share_the_room_the_disk_had_free() {
 fn an_archive_refused_part_way_gives_its_room_back() {
     let scratch = Scratch::new();
     let block = 4 << 10;
-    let first = crate::cache::tests::store(&scratch.cache, &tar_of(&[("a.bin", &[1; 3 << 12])]));
+    let first = crate::test_support::store(&scratch.cache, &tar_of(&[("a.bin", &[1; 3 << 12])]));
     let whole = tar_of(&[("b.bin", &[2; 3 << 12]), ("c.bin", &[3; 1 << 12])]);
     // cut in the middle of c.bin, once b.bin is written whole
     let cut = &whole[..512 + (3 << 12) + 512 + (1 << 11)];
-    let second = crate::cache::tests::store(&scratch.cache, cut);
+    let second = crate::test_support::store(&scratch.cache, cut);
     let cache = scratch.cache.clone().with_free_room(5 * block);
     let limits = Limits::default();
     let inner = std::cell::RefCell::new(None);
@@ -680,7 +680,7 @@ fn an_archive_refused_part_way_gives_its_room_back() {
 #[test]
 fn unpacking_again_never_replaces_the_tree_data_lock_pins() {
     let scratch = Scratch::new();
-    let archive = crate::cache::tests::store(&scratch.cache, &tar_of(FILES));
+    let archive = crate::test_support::store(&scratch.cache, &tar_of(FILES));
     let pinned = scratch
         .cache
         .record_unpacked(
@@ -716,7 +716,7 @@ fn unpacking_that_cannot_write_to_the_cache_names_the_cache_folder() {
         ("unpacked", "could not save the archive's list of files in "),
     ] {
         let scratch = Scratch::new();
-        let archive = crate::cache::tests::store(&scratch.cache, &tar_of(FILES));
+        let archive = crate::test_support::store(&scratch.cache, &tar_of(FILES));
         let blocked = scratch.cache.root().join(folder);
         let _ = std::fs::remove_dir_all(&blocked);
         std::fs::write(&blocked, b"a file where a folder belongs").unwrap();
@@ -744,7 +744,7 @@ fn unpacking_that_cannot_write_to_the_cache_names_the_cache_folder() {
 #[test]
 fn a_tar_zst_asking_for_a_large_window_is_refused_not_left_packed() {
     let scratch = Scratch::new();
-    let packed = crate::cache::tests::store(&scratch.cache, &zstd_asking_for(28, &tar_of(FILES)));
+    let packed = crate::test_support::store(&scratch.cache, &zstd_asking_for(28, &tar_of(FILES)));
     let err = super::unpack_cached(
         &scratch.cache,
         &packed.digest,
@@ -962,7 +962,7 @@ fn a_stem_drops_the_archive_ending() {
 fn a_zip_of_one_file_wraps_only_that_file() {
     let scratch = Scratch::new();
     let cache = &scratch.cache;
-    let stored = |bytes: &[u8]| crate::cache::tests::store(cache, bytes).digest;
+    let stored = |bytes: &[u8]| crate::test_support::store(cache, bytes).digest;
     let wrapped = stored(&zip_of(&[("train.csv", b"a,b\n1,2\n")]));
     assert!(super::wraps(cache, &wrapped, "train.csv"));
     assert!(super::wraps(cache, &wrapped, "folder/train.csv"));

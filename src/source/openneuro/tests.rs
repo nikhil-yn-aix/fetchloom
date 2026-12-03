@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use super::*;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
+use crate::test_support::block_on;
 
 const SUB: &str = "db72baeb3665a309db35d6ef649e117eb45a8a87";
 const ANAT: &str = "26d2ff4f763308d462f151c53e3e06f6b7d2aaaa";
@@ -450,14 +451,6 @@ fn selecting(select: &[&str]) -> (Listing, Vec<String>) {
         .reference;
     let listing = block_on(reference.resolve_in(&recorded, &select)).unwrap();
     (listing, recorded.asked())
-}
-
-fn paths(listing: &Listing) -> Vec<&str> {
-    listing
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect()
 }
 
 /// `*.json` needs the top folder alone and `sub-*/anat/*` only the folders it matches; the listing

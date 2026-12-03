@@ -140,6 +140,9 @@ pub(crate) struct Fetch {
     /// what retry lines call the file: the name its progress line shows. without one they name
     /// the link's last part, which may be an id, a hash or `content`.
     pub(crate) label: Option<String>,
+    /// the claim of this link's download the caller holds, which the download goes by instead of
+    /// claiming it again: the caller keeps it past the download, until the file is in place.
+    pub(crate) claimed: Option<Partial>,
 }
 
 impl Fetch {
@@ -197,6 +200,7 @@ impl Fetch {
             page: false,
             named: false,
             label: None,
+            claimed: None,
         }
     }
 
@@ -922,9 +926,17 @@ impl Net {
             }
             _ => None,
         };
-        let (partial, waited) = self
-            .claim(&fetch.url, pinned.as_ref(), cache, on, &mut sent)
-            .await?;
+        let (partial, waited) = match fetch
+            .claimed
+            .as_ref()
+            .filter(|held| pinned.is_none() && held.is_claimed_by_url(fetch.url.as_str()))
+        {
+            Some(held) => (held.clone(), false),
+            None => {
+                self.claim(&fetch.url, pinned.as_ref(), cache, on, &mut sent)
+                    .await?
+            }
+        };
         // another run can publish between the lookup and a claim that never reports contention
         if let Some(found) = self.in_cache(fetch, cache) {
             return Ok(found);
@@ -2367,6 +2379,7 @@ fn as_it_is_now(fetch: &Fetch, current: Url) -> Fetch {
         page: fetch.page,
         named: fetch.named,
         label: fetch.label.clone(),
+        claimed: fetch.claimed.clone(),
     }
 }
 

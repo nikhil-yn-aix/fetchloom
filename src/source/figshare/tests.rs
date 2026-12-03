@@ -3,8 +3,9 @@ use std::time::Instant;
 use super::*;
 use crate::digest::Md5;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
 use crate::source::{Reference, Remote};
+use crate::test_support::block_on;
 
 const ARTICLE: &str = "https://api.figshare.com/v2/articles/34744689";
 const VERSION: &str = "https://api.figshare.com/v2/articles/34744689/versions/1";

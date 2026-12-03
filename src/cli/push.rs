@@ -15,7 +15,7 @@ use super::Context;
 use super::args;
 use super::fetch::data_folder::DataFolder;
 use super::project::{find, known_each, locked};
-use super::sync::{Loop, Scope, place};
+use super::sync::{Loop, Scope, arrange};
 use crate::cache::Cache;
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
@@ -421,7 +421,7 @@ fn tell_changed_outputs(
     );
     let scope = Scope::Only(outputs.into_iter().cloned().collect());
     let placing = survey.and_then(|survey| {
-        place::Placing::new(project, manifest, lock, cache, false, &scope, survey)
+        arrange::Placing::new(project, manifest, lock, cache, false, &scope, survey)
     });
     let Ok(mut placing) = placing else {
         return;
@@ -849,12 +849,12 @@ fn mispinned(cache: &Cache, lock: &Lock, lacked: &[&Needed]) -> Option<Error> {
         .filter(|needed| matches!(needed.source, Source::Pinned))
         .find_map(|needed| {
             let (digest, size) = (needed.item.digest, needed.item.size);
-            let actual = place::cached_other_size(cache, &digest, size)?;
+            let actual = arrange::cached_other_size(cache, &digest, size)?;
             let file = lock.get(&needed.dataset)?.files.iter().find(|file| {
                 file.unpacks_to.is_none() && file.sha256 == digest && file.size == size
             })?;
             let label = format!("{}/{}", needed.dataset, file.path);
-            Some(place::mispinned(&label, size, actual))
+            Some(arrange::mispinned(&label, size, actual))
         })
 }
 

@@ -318,7 +318,8 @@ impl fmt::Display for Competition {
 mod tests {
     use super::*;
     use crate::glob::Glob;
-    use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+    use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
+    use crate::test_support::block_on;
 
     const API: &str = "https://api.kaggle.com/v1/competitions";
 
@@ -368,14 +369,6 @@ mod tests {
             etag: None,
             blob: None,
         }
-    }
-
-    fn paths(listing: &Listing) -> Vec<&str> {
-        listing
-            .files
-            .iter()
-            .map(|file| file.path.as_str())
-            .collect()
     }
 
     #[test]
@@ -626,8 +619,10 @@ mod tests {
     #[ignore = "live: talks to api.kaggle.com with a kaggle account"]
     fn live_titanic_lists_its_files() {
         if crate::auth::kaggle::find(&crate::machine::env).is_none() {
-            eprintln!("skipped: no KAGGLE_API_TOKEN, access_token or kaggle.json on this machine");
-            return;
+            return crate::test_skips::skip(
+                "kaggle-key",
+                "no KAGGLE_API_TOKEN, access_token or kaggle.json on this machine",
+            );
         }
         let (net, work) =
             crate::source::recorded::live(crate::auth::kaggle::credentials(&crate::machine::env));

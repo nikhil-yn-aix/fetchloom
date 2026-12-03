@@ -5,8 +5,8 @@ use super::super::samples::{Scratch, compress, tar_of, xz_asking_for, zip_of, zs
 use super::super::{Format, Limits};
 use super::*;
 use crate::cache::Member;
-use crate::cache::tests::store;
 use crate::error::Kind;
+use crate::test_support::store;
 
 const CSV: &[u8] = b"sepal,petal\n5.1,1.4\n";
 

@@ -6,8 +6,9 @@ use std::time::UNIX_EPOCH;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, fixture_bytes};
 use crate::source::{Access, Listing};
+use crate::test_support::block_on;
 
 const FIELDS: &str =
     "fields=paperId%2CcorpusId%2CexternalIds%2Curl%2Ctitle%2Cyear%2Cauthors%2CopenAccessPdf";
@@ -547,7 +548,7 @@ fn live_semantic_scholar_paper_and_search() {
     let busy = |error: &Error| {
         let turned_away = error.kind == Kind::NetworkRateLimited;
         if turned_away {
-            eprintln!("skipped: {}", error.message);
+            crate::test_skips::skip("s2-quota", &error.message);
         }
         turned_away
     };
@@ -577,8 +578,7 @@ fn live_semantic_scholar_paper_and_search() {
 #[ignore = "live: talks to api.semanticscholar.org with the key in S2_API_KEY"]
 fn live_semantic_scholar_dataset_with_a_key() {
     let Some(key) = std::env::var_os("S2_API_KEY").filter(|key| !key.is_empty()) else {
-        eprintln!("skipped: S2_API_KEY is not set");
-        return;
+        return crate::test_skips::skip("s2-key", "S2_API_KEY is not set");
     };
     let var = move |name: &str| (name == "S2_API_KEY").then(|| key.clone());
     let (net, _work) = crate::source::recorded::live(crate::auth::credentials(&var));

@@ -1,9 +1,10 @@
 use super::super::Claim;
-use super::super::tests::{cache, rewrite, store};
+use super::super::tests::cache;
 use super::*;
 use crate::cache::Validators;
 #[cfg(target_os = "linux")]
 use crate::digest;
+use crate::test_support::{rewrite, store};
 
 /// opens a batch: linux's own, or one without its flush elsewhere.
 fn deferring(cache: &Cache) {

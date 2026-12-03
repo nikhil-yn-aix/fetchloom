@@ -4,8 +4,9 @@ use std::time::Instant;
 use super::*;
 use crate::digest::{Md5, Sha256};
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
 use crate::source::{Reference, Remote};
+use crate::test_support::block_on;
 
 const NODE: &str =
     "https://api.osf.io/v2/nodes/ezcuj/?embed=license&embed=identifiers&related_counts=children";

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::net::scripted::{lines, reply, route, serve};
 use crate::net::{Offline, Options, Splitting};
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 fn net(url: &Url) -> Net {
     let mut net = Net::new(

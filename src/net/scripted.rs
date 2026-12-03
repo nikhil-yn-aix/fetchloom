@@ -60,15 +60,57 @@ pub(super) fn route(
     (url, asked)
 }
 
-/// reads one request from `stream`, its head and then its `Content-Length` body, and returns the
-/// head. a connection closed with bytes unread is reset, and windows then drops the unread answer.
-fn request(stream: &mut TcpStream) -> String {
+/// serves every connection, for as long as the tests run, with what `answer` makes of the request
+/// `asked` made of its head, lowercase, and its body, and of how many came before it. it keeps
+/// every request `asked` made.
+pub(super) fn answering<T: Clone + Send + 'static>(
+    asked: impl Fn(String, String) -> T + Send + 'static,
+    answer: impl Fn(&T, usize) -> Vec<u8> + Send + 'static,
+) -> (Url, Arc<Mutex<Vec<T>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let seen = kept.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let head = head(&mut stream).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|length| length.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            let _ = stream.read_exact(&mut body);
+            let request = asked(head, String::from_utf8_lossy(&body).into_owned());
+            let count = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(request.clone());
+                seen.len() - 1
+            };
+            let _ = stream.write_all(&answer(&request, count));
+        }
+    });
+    (url, kept)
+}
+
+/// reads the head of a request from `stream`, up to the blank line that ends it, byte by byte so
+/// no byte of a body is taken.
+pub(super) fn head(stream: &mut TcpStream) -> String {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
         head.push(byte[0]);
     }
-    let head = String::from_utf8_lossy(&head).into_owned();
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// reads one request from `stream`, its head and then its `Content-Length` body, and returns the
+/// head. a connection closed with bytes unread is reset, and windows then drops the unread answer.
+fn request(stream: &mut TcpStream) -> String {
+    let head = head(stream);
     let length = head
         .lines()
         .filter_map(|line| line.split_once(':'))

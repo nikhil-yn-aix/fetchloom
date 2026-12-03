@@ -19,7 +19,7 @@ use self::folder::{Outcome, check, put_all};
 use super::args::Get;
 use super::fetch::{self, Job};
 use super::sync as engine;
-use super::sync::place::doubtful;
+use super::sync::arrange::doubtful;
 use super::sync::unpack::{self as unpacking, Unpack};
 use super::{Context, links, open_cache};
 use crate::archive::{self, Packed, System};
@@ -56,7 +56,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct Dry {
     dry_run: bool,
-    changes: engine::place::Changes,
+    changes: engine::arrange::Changes,
 }
 
 #[derive(Clone, Serialize)]
@@ -2234,8 +2234,8 @@ mod tests {
         use crate::output::{Level, Output, Style};
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let archive = crate::cache::tests::store(&cache, b"packed");
-        let member = crate::cache::tests::store(&cache, b"member");
+        let archive = crate::test_support::store(&cache, b"packed");
+        let member = crate::test_support::store(&cache, b"member");
         let members = [crate::cache::Member {
             path: "a.csv".into(),
             size: member.size,
@@ -2263,7 +2263,7 @@ mod tests {
             false,
             false,
         ));
-        let known = crate::source::recorded::block_on(unpack(
+        let known = crate::test_support::block_on(unpack(
             &context,
             &cache,
             &mut files,

@@ -190,11 +190,11 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cache::tests::store;
     use crate::cache::{Cache, Object};
     use crate::digest;
     use crate::place::Method;
     use crate::project::state::{Look, Placed, State};
+    use crate::test_support::store;
 
     /// an object of `size` bytes, last changed at `changed`, with `names` names.
     fn object(name: &str, size: u64, changed: SystemTime, names: u64) -> Object {
@@ -320,7 +320,7 @@ mod tests {
             &[b"rsync -a\n", b"linked\n"],
         );
         // a drive without links leaves the second one a file of its own too
-        let unlinked = if crate::cache::tests::hardlinks(folder.path()) {
+        let unlinked = if crate::test_support::hardlinks(folder.path()) {
             9
         } else {
             9 + 7

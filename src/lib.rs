@@ -45,6 +45,8 @@ mod test_ports;
 #[cfg(test)]
 #[path = "../tests/support/skips.rs"]
 mod test_skips;
+#[cfg(test)]
+mod test_support;
 
 /// runs fetchloom with the arguments of the current process and returns its exit code.
 #[must_use]

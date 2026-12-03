@@ -1,13 +1,15 @@
 //! the loop at the heart of a project: resolve what data.toml changed, learn every file's hash,
 //! put what the lock names in the cache, then write data.lock.
 
+pub(super) mod arrange;
 pub(in crate::cli) mod cache_budget;
 pub(super) mod disk;
 mod draft;
 mod fill;
-pub(super) mod place;
+mod offline;
 pub(super) mod placed_archives;
 pub(super) mod rename;
+mod room;
 pub(super) mod unpack;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -18,9 +20,9 @@ use std::time::{Instant, SystemTime};
 use tokio::task::JoinSet;
 use url::Url;
 
+use self::arrange::{Download, Elsewhere, Placement, Placing, Preview};
 use self::disk::Survey;
 use self::draft::Draft;
-use self::place::{Download, Elsewhere, Placement, Placing, Preview};
 use self::placed_archives::PlacedArchives;
 use self::rename::Rename;
 use super::Context;
@@ -514,16 +516,16 @@ impl<'a> Loop<'a> {
             .into_iter()
             .partition(|(_, file)| file.unpacks_to.is_some());
         let cached = crate::place::run_all(&files, self.context.threads, |(_, file)| {
-            place::cached_at(&self.cache, &file.sha256, file.size)
+            arrange::cached_at(&self.cache, &file.sha256, file.size)
         });
         let mut available = Vec::with_capacity(files.len());
         for ((dataset, file), cached) in files.iter().zip(cached) {
             // no download brings a SHA-256's bytes at another size than the cache holds them
-            if let place::Cached::Other(actual) = cached {
+            if let arrange::Cached::Other(actual) = cached {
                 let label = format!("{dataset}/{}", file.path);
-                return Err(place::mispinned(&label, file.size, actual));
+                return Err(arrange::mispinned(&label, file.size, actual));
             }
-            available.push(cached == place::Cached::Here);
+            available.push(cached == arrange::Cached::Here);
         }
         let downloaded = self
             .download_prepared(manifest, lock, &files, Some(&available))
@@ -1269,7 +1271,7 @@ impl<'a> Loop<'a> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     damaged.insert(placed.sha256);
                 }
-                Err(err) => return Err(place::local(&native(&self.project.root, path), &err)),
+                Err(err) => return Err(arrange::local(&native(&self.project.root, path), &err)),
             }
         }
         Ok(damaged)
@@ -1788,265 +1790,6 @@ impl<'a> Loop<'a> {
         error
     }
 
-    /// whether downloads go on without asking: `--yes`, or a yes to going on without room.
-    fn yes(&self) -> bool {
-        self.context.yes || self.roomy.load(Ordering::Relaxed)
-    }
-
-    /// whether the room's checks pass even if the run downloads every object `placing` needs, as the
-    /// sizes the plan holds show, so [`Loop::ask_room`] would ask and warn of nothing and its look at
-    /// what the cache lacks can be skipped: the look after the fill then finds what is missing. never
-    /// where those checks could weigh more than the room: offline, asked already, a cache budget, an
-    /// archive to unpack or one that stands for files, or a file too large for some disk.
-    fn room_by_bound(&self, placing: &Placing<'_>) -> Result<bool, Error> {
-        if self.roomy.load(Ordering::Relaxed)
-            || self.net.offline().enabled()
-            || self.context.settings.cache_budget.value.is_some()
-            || !placing.unknown().is_empty()
-        {
-            return Ok(false);
-        }
-        let Some(bound) = placing.placing_bound() else {
-            return Ok(false);
-        };
-        let free = crate::space::free(self.cache.root());
-        room_for(bound, free, || {
-            let clones = || self.cache.clones();
-            let copies = placing.copies(self.cache.root(), &clones)?;
-            Ok(copies.map(|copies| {
-                let free = crate::space::free(&copies.at);
-                (copies.bytes, copies.beside_cache, free)
-            }))
-        })
-    }
-
-    /// refuses, before anything downloads, a file the data folder's disk cannot take, as FAT32
-    /// takes none of 4 GiB, naming it: no answer makes the disk hold it, so a yes given before
-    /// waives nothing. a disk without such a limit costs one look, and one the cache's disk cannot
-    /// take either is refused for the cache, as before.
-    fn refuse_too_large(&self, placing: &Placing<'_>) -> Result<(), Error> {
-        let folder = placing.data_folder();
-        let Some(at) = folder.ancestors().find(|path| path.is_dir()) else {
-            return Ok(());
-        };
-        let Some(largest) = crate::space::Filesystem::of(at).largest_file() else {
-            return Ok(());
-        };
-        let cache = crate::space::Filesystem::of(self.cache.root());
-        let Some((path, size)) = placing.too_large_to_place(largest, |size| cache.holds(size))
-        else {
-            return Ok(());
-        };
-        let place = format!("the data folder at {}", units::path(&folder));
-        Err(self.as_left(
-            Error::new(Kind::LocalIo, crate::space::too_large(place, path, size))
-                .help("use a data folder on a disk formatted as exFAT, NTFS, APFS or ext4"),
-        ))
-    }
-
-    /// asks once before anything downloads when the cache's disk may lack room for all placing
-    /// needs, which per-download questions miss, then likewise for the data folder's copies.
-    fn ask_room(&self, lock: &Lock, placing: &Placing<'_>) -> Result<(), Error> {
-        if self.roomy.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let needed = if self.net.offline().enabled() {
-            0
-        } else {
-            self.download_room(lock, placing)?
-        };
-        self.ask_budget(self.run, needed, Some(lock))?;
-        let free = crate::space::free(self.cache.root());
-        if crate::space::short(needed, free).is_none() {
-            return self.ask_room_to_place(placing, needed);
-        }
-        if self.context.yes {
-            super::warn_short(
-                &self.context.output,
-                self.run,
-                (needed, free.unwrap_or_default()),
-                &format!("the cache at {}", units::path(self.cache.root())),
-            );
-            return self.ask_room_to_place(placing, needed);
-        }
-        super::ask_room(
-            &self.context.output,
-            self.run,
-            needed,
-            free.unwrap_or_default(),
-            self.cache.root(),
-        )
-        .map_err(|error| self.as_left(error))?;
-        self.roomy.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// asks once, as for a disk without room, when the `adding` bytes `doing` downloads would take
-    /// the cache past the `cache_budget` setting. only then are the cache's files read, and what
-    /// frees room told: gc's share and the largest datasets of `lock`, else of data.lock.
-    fn ask_budget(&self, doing: &str, adding: u64, lock: Option<&Lock>) -> Result<(), Error> {
-        // a run that found its downloads take the cache past the budget asks once
-        let output = &self.context.output;
-        if output.said_once("cache budget") {
-            return Ok(());
-        }
-        let (threads, stop) = (self.context.threads, &self.context.stop);
-        let mut scan = None;
-        let budget = self.context.settings.cache_budget.value;
-        let Some(past) = cache_budget::weigh(budget, adding, || {
-            let (held, found) = cache_budget::held(&self.cache, threads, stop)?;
-            scan = Some(found);
-            Some(held)
-        }) else {
-            return Ok(());
-        };
-        output.once("cache budget");
-        let now = SystemTime::now();
-        let freeable =
-            scan.and_then(|scan| super::cache::unneeded_in(&self.cache, &scan, now, threads, stop));
-        let pinned = match lock {
-            Some(_) => None,
-            None => self.project.lock().ok().flatten(),
-        };
-        // a dataset this add brings is no candidate for removal
-        let mut largest = lock
-            .or(pinned.as_ref())
-            .map(|lock| cache_budget::largest(lock, usize::MAX))
-            .unwrap_or_default();
-        largest.retain(|(name, _)| !self.told.contains(name));
-        largest.truncate(cache_budget::LARGEST);
-        let over = cache_budget::Over {
-            doing,
-            past,
-            freeable,
-            largest,
-            by_variable: self.context.settings.cache_budget.origin
-                == crate::settings::Origin::Environment,
-            projectless: false,
-        };
-        cache_budget::ask(&self.context.output, self.context.yes, &over)
-            .map_err(|error| self.as_left(error))
-    }
-
-    /// asks before placing downloads `untold`, the files relocking did not ask about and tell
-    /// ahead, when their size or the `room` all its downloads take needs it; then gives the line
-    /// that tells them, for the downloads to tell once one goes ahead.
-    fn ask_then_tell(
-        &self,
-        untold: &[&fetch::Description],
-        room: u64,
-    ) -> Result<Option<String>, Error> {
-        let size = untold
-            .iter()
-            .filter_map(|description| description.size)
-            .fold(0, u64::saturating_add);
-        let planned = fetch::planned(
-            self.context,
-            untold
-                .iter()
-                .map(|description| (description.host.clone(), description.size)),
-        );
-        let roomy = super::confirm(
-            &self.context.output,
-            self.yes(),
-            self.context.settings.ask_above.value,
-            &units::count(planned.files, "file", "files"),
-            estimate::Size::Bytes(size),
-            Some((self.cache.root(), room)),
-        )
-        .map_err(|error| self.as_left(error))?;
-        self.roomy.fetch_or(roomy, Ordering::Relaxed);
-        let called = fetch::called(
-            untold.iter().map(|description| description.label.as_str()),
-            planned.files,
-        );
-        Ok(fetch::planned_line(&self.context.output, &called, &planned))
-    }
-
-    /// what downloading for placing takes on the cache's disk; an archive of unknown files counts
-    /// twice. a file the disk cannot hold, as FAT32 none of 4 GiB, is refused first.
-    fn download_room(&self, lock: &Lock, placing: &Placing<'_>) -> Result<u64, Error> {
-        let lacks = |file: &LockedFile| self.cache.find(&file.sha256, Some(file.size)).is_none();
-        let none = HashSet::new();
-        let missing = archives::of(lock, placing.missing_as_is(&self.cache, &none, &none)?);
-        let unknown = archives::of(lock, placing.unknown());
-        let files = |archives: &[(String, Archive<'_>)]| -> Vec<(String, LockedFile)> {
-            archives
-                .iter()
-                .flat_map(|(dataset, archive)| {
-                    let files = archive.files().into_iter();
-                    files.map(move |file| (dataset.clone(), file.clone()))
-                })
-                .collect()
-        };
-        let (missing, unknown_files) = (files(&missing), files(&unknown));
-        let large: Vec<(String, u64)> = missing
-            .iter()
-            .chain(&unknown_files)
-            .filter(|(_, file)| file.size > crate::space::FAT_LARGEST && lacks(file))
-            .map(|(dataset, file)| (format!("{dataset}/{}", file.path), file.size))
-            .collect();
-        crate::space::cache_holds(
-            self.cache.root(),
-            large.iter().map(|(label, size)| (label.as_str(), *size)),
-        )
-        .map_err(|error| self.as_left(error))?;
-        let mut needed = missing
-            .iter()
-            .filter(|(_, file)| lacks(file))
-            .map(|(_, file)| file.size)
-            .fold(0, u64::saturating_add);
-        for (_, file) in &unknown_files {
-            let download = if lacks(file) { file.size } else { 0 };
-            needed = needed.saturating_add(download).saturating_add(file.size);
-        }
-        Ok(needed)
-    }
-
-    /// asks, as [`Loop::ask_room`] does, when the data folder's disk may lack room for the files
-    /// placing copies there, less what `downloads` take of it when the cache shares that disk.
-    fn ask_room_to_place(&self, placing: &Placing<'_>, downloads: u64) -> Result<(), Error> {
-        let clones = || self.cache.clones();
-        let Some(copies) = placing.copies(self.cache.root(), &clones)? else {
-            return Ok(());
-        };
-        let needed = if copies.beside_cache {
-            copies.bytes.saturating_add(downloads)
-        } else {
-            copies.bytes
-        };
-        let free = crate::space::free(&copies.at);
-        if crate::space::short(needed, free).is_none() {
-            return Ok(());
-        }
-        let place = format!("the data folder at {}", units::path(&copies.folder));
-        if self.context.yes {
-            let room = (needed, free.unwrap_or_default());
-            super::warn_short(&self.context.output, self.run, room, &place);
-            return Ok(());
-        }
-        super::ask_room_on(
-            &self.context.output,
-            self.run,
-            (needed, free.unwrap_or_default()),
-            &place,
-            "free space on that disk, then run the same command again. add --yes to go on anyway, as on a disk that compresses what it stores",
-        )
-        .map_err(|error| self.as_left(error))?;
-        self.roomy.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// `error`, saying that a cancel left everything as it was, unless this run wrote data.lock
-    /// before it: a run downloads before it places, and places only once every file is in.
-    fn as_left(&self, error: Error) -> Error {
-        if self.wrote_lock.load(Ordering::Relaxed) {
-            error
-        } else {
-            error.unchanged()
-        }
-    }
-
     /// downloads `files`, of which `available` says, when known, which the cache holds already.
     async fn download_prepared(
         &self,
@@ -2168,250 +1911,6 @@ impl<'a> Loop<'a> {
             );
             self.context.output.step("Downloaded", &text);
         }
-    }
-
-    /// refuses the first of `links` a request would be refused before it is sent, as a private
-    /// address `allowed_origins` does not list, so no line says it downloads.
-    pub(super) fn refuse_unasked<'u>(
-        &self,
-        links: impl IntoIterator<Item = &'u Url>,
-    ) -> Result<(), Error> {
-        match links.into_iter().find_map(|link| self.net.refusal(link)) {
-            Some(refusal) => Err(refusal),
-            None => Ok(()),
-        }
-    }
-
-    /// refuses, when offline, the jobs whose bytes the cache lacks; one that learns its hash counts
-    /// as held when the cache has what its link served last, as after a `get` of it.
-    fn refuse_offline(&self, jobs: &[Job]) -> Result<(), Error> {
-        self.refuse_offline_with(jobs, |job| {
-            in_cache(&self.cache, &job.fetch)
-                || (job.fetch.revalidate && job.fetch.remembered(&self.cache).is_some())
-        })
-    }
-
-    fn refuse_offline_with(
-        &self,
-        jobs: &[Job],
-        available: impl Fn(&Job) -> bool,
-    ) -> Result<(), Error> {
-        if !self.net.offline().enabled() {
-            return Ok(());
-        }
-        let lacking: Vec<&Job> = jobs.iter().filter(|job| !available(job)).collect();
-        if lacking.is_empty() {
-            return Ok(());
-        }
-        let unfilled = self.unfilled.lock().unwrap_or_else(PoisonError::into_inner);
-        // a new link has no fingerprint yet, so the cache cannot be asked for it. a pin data.lock
-        // keeps by what its source states, an md5 or a size, is no new link
-        let new = |expect: &Expect| {
-            expect.sha256.is_none() && expect.md5.is_none() && expect.size.is_none()
-        };
-        if lacking.iter().any(|job| new(&job.fetch.expect)) {
-            let missing: Vec<&str> = lacking
-                .iter()
-                .map(|job| job.label.as_str())
-                .chain(unfilled.iter().map(|file| file.label.as_str()))
-                .collect();
-            let said = "offline, and a new link must be downloaded once to learn its SHA-256";
-            let error = Error::new(Kind::OfflineMissing, said).details_up_to(&missing, NAMED);
-            return Err(error.help(self.net.offline().unlearned_help()));
-        }
-        let (unlearned, missing) = split_lacking(
-            &unfilled,
-            lacking
-                .iter()
-                .map(|job| (job.label.as_str(), job.fetch.expect.sha256.is_none())),
-        );
-        Err(self.offline_missing(&unlearned, &missing))
-    }
-
-    /// refuses, before any link is read, what `lacking` still lacks after the data folder and
-    /// mirrors that no download may fetch: anything offline or mirror-only, else an import's files.
-    fn refuse_unfetchable(
-        &self,
-        manifest: &Manifest,
-        lacking: &[(&str, &LockedFile)],
-    ) -> Result<(), Error> {
-        self.refuse_unreachable(manifest, lacking)?;
-        self.unimported(manifest, lacking).map_or(Ok(()), Err)
-    }
-
-    /// refuses what `lacking` still lacks when no download may fetch anything of it: offline, or
-    /// a source only a mirror may stand in for.
-    fn refuse_unreachable(
-        &self,
-        manifest: &Manifest,
-        lacking: &[(&str, &LockedFile)],
-    ) -> Result<(), Error> {
-        let named: Vec<(String, Option<Sha256>)> = lacking
-            .iter()
-            .filter(|(_, file)| {
-                self.net.offline().enabled()
-                    || !url::Url::parse(&file.url)
-                        .is_ok_and(|url| fetch::mirrors::at_hf_endpoint(self.context, &url))
-            })
-            .map(|(dataset, file)| (format!("{dataset}/{}", file.path), Some(file.sha256)))
-            .collect();
-        let unfilled = self.unfilled.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.net.offline().enabled() && !(named.is_empty() && unfilled.is_empty()) {
-            if let Some(import) = lacking
-                .iter()
-                .filter(|(_, file)| file.url.is_empty())
-                .map(|(dataset, _)| *dataset)
-                .min()
-            {
-                return Err(self.offline_imported(manifest, import, lacking));
-            }
-            let labels = named.iter().map(|(label, _)| (label.as_str(), false));
-            let (unlearned, missing) = split_lacking(&unfilled, labels);
-            return Err(self.offline_missing(&unlearned, &missing));
-        }
-        fetch::mirrors::sources_allowed(self.context, &named)
-    }
-
-    /// the error for the imports among `lacking`, whose files no link fetches, naming each one's
-    /// files, or none when it holds no import.
-    fn unimported(&self, manifest: &Manifest, lacking: &[(&str, &LockedFile)]) -> Option<Error> {
-        let imports: BTreeSet<&str> = lacking
-            .iter()
-            .filter(|(_, file)| file.url.is_empty())
-            .map(|(dataset, _)| *dataset)
-            .collect();
-        let named: Vec<(String, Option<Sha256>)> = lacking
-            .iter()
-            .map(|(dataset, file)| (format!("{dataset}/{}", file.path), Some(file.sha256)))
-            .collect();
-        let mirrored = !self.context.mirrors.mirrors.list.is_empty();
-        let error = match imports.iter().copied().collect::<Vec<_>>().as_slice() {
-            [] => return None,
-            [import] => {
-                local::imported_elsewhere(import, &plan::folder(manifest, import), mirrored)
-            }
-            several => local::several_imported_elsewhere(several, mirrored),
-        };
-        // each import's first file before any import's second, so the details name every one
-        let mut seen: HashMap<&str, usize> = HashMap::new();
-        let mut imported: Vec<_> = lacking
-            .iter()
-            .zip(named)
-            .filter(|((_, file), _)| file.url.is_empty())
-            .map(|((dataset, _), named)| {
-                let rank = seen.entry(dataset).or_default();
-                *rank += 1;
-                ((*rank, *dataset), named)
-            })
-            .collect();
-        imported.sort_by_key(|(order, _)| *order);
-        let imported: Vec<_> = imported.into_iter().map(|(_, named)| named).collect();
-        Some(
-            fetch::mirrors::lacked(self.context, &imported)
-                .into_iter()
-                .fold(error, Error::detail),
-        )
-    }
-
-    /// the error for files an offline run lacks, `unlearned` first: those pinned by what their
-    /// sources state with no SHA-256, which only a download learns, then `missing`, which
-    /// data.lock names by theirs, with ways that need no network. offline asks no web mirror, so
-    /// the help says so rather than leave the mirror looking empty.
-    fn offline_missing(&self, unlearned: &[&str], missing: &[&str]) -> Error {
-        let offline = self.net.offline();
-        if missing.is_empty() {
-            return Error::new(
-                Kind::OfflineMissing,
-                "offline, and a file pinned by what its source states, not by a SHA-256, must be downloaded once to learn it",
-            )
-            .details_up_to(unlearned, NAMED)
-            .help(format!("{} to download it", offline.retry()));
-        }
-        let message = match unlearned.len() {
-            0 => format!(
-                "offline, and {} data.lock names {} not in the cache",
-                units::count(missing.len() as u64, "file", "files"),
-                if missing.len() == 1 { "is" } else { "are" }
-            ),
-            stated => {
-                let (whose, their) = if stated == 1 {
-                    ("its source states", "its")
-                } else {
-                    ("their sources state", "their")
-                };
-                format!(
-                    "offline, and {} files are not in the cache: {} data.lock names, and {} pinned by what {whose}, which must be downloaded once to learn {their} SHA-256",
-                    units::grouped((missing.len() + stated) as u64),
-                    units::grouped(missing.len() as u64),
-                    units::grouped(stated as u64)
-                )
-            }
-        };
-        let lacking: Vec<&str> = unlearned.iter().chain(missing).copied().collect();
-        let error = Error::new(Kind::OfflineMissing, message).details_up_to(&lacking, NAMED);
-        let them = if lacking.len() == 1 { "it" } else { "them" };
-        // a folder mirror is read by SHA-256, which an unlearned file has none of yet
-        let help = if unlearned.is_empty() {
-            format!(
-                "{}, or name a folder mirror that holds {them} with `--mirror <folder>`",
-                offline.missing_help(them)
-            )
-        } else {
-            offline.missing_help(them)
-        };
-        let remote: Vec<&crate::mirror::Location> = self
-            .context
-            .mirrors
-            .mirrors
-            .list
-            .iter()
-            .filter(|mirror| !matches!(mirror, crate::mirror::Location::Folder(_)))
-            .collect();
-        let buckets = remote
-            .iter()
-            .filter(|mirror| matches!(mirror, crate::mirror::Location::S3(_)))
-            .count();
-        let kind = match buckets {
-            0 => "web mirror",
-            all if all == remote.len() => "S3 mirror",
-            _ => "web or S3 mirror",
-        };
-        let named: Vec<String> = remote.iter().map(ToString::to_string).collect();
-        error.help(match named.as_slice() {
-            [] => help,
-            [mirror] => format!("offline asks no {kind}, so {mirror} was not asked: {help}"),
-            many => format!(
-                "offline asks no {kind}, so {} were not asked: {help}",
-                many.join(", ")
-            ),
-        })
-    }
-
-    /// the error for the files of `import` an offline run lacks: no link fetches an import, so it
-    /// is the error an online run gives, and its help offers only the folder the files came from or
-    /// a folder mirror.
-    fn offline_imported(
-        &self,
-        manifest: &Manifest,
-        import: &str,
-        lacking: &[(&str, &LockedFile)],
-    ) -> Error {
-        let folder = plan::folder(manifest, import);
-        let mirrored = !self.context.mirrors.mirrors.list.is_empty();
-        let elsewhere = local::imported_elsewhere(import, &folder, mirrored);
-        let labels: Vec<String> = lacking
-            .iter()
-            .filter(|(dataset, file)| *dataset == import && file.url.is_empty())
-            .map(|(dataset, file)| format!("{dataset}/{}", file.path))
-            .collect();
-        let help = format!(
-            "no link fetches an import, so going online does not help: copy its files from the folder they came from to {folder} by hand, then run `{}`, or sync with `--mirror <folder>` naming a folder mirror that holds them",
-            super::project::command("sync")
-        );
-        // going online supplies no import, so the run fails as it does online
-        Error::new(elsewhere.kind, elsewhere.message)
-            .details_up_to(&labels, NAMED)
-            .help(help)
     }
 }
 
@@ -3367,11 +2866,11 @@ pub(super) fn tell_upgrades(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::tests::store;
     use crate::digest::{self, Md5};
     use crate::net::Offline;
     use crate::output::{Level, Style};
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
+    use crate::test_support::store;
 
     /// an archive to unpack needs room for itself and its files; a file kept as it came adds its
     /// size alone, one of unknown size none, and the sum saturates rather than wrapping.

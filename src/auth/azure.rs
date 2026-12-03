@@ -458,6 +458,7 @@ mod tests {
     use std::ffi::OsString;
 
     use super::*;
+    use crate::machine::vars;
 
     /// a token's debug form says how long it lives, never the token.
     #[test]
@@ -469,16 +470,6 @@ mod tests {
         let shown = format!("{token:?}");
         assert!(shown.contains("3600s"), "{shown}");
         assert!(!shown.contains("token-secret"), "{shown}");
-    }
-
-    fn environment(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
-        let pairs = pairs.to_vec();
-        move |name| {
-            pairs
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| OsString::from(value))
-        }
     }
 
     /// the profile's user is the default subscription's, else the first's. a profile fetchloom
@@ -531,7 +522,7 @@ mod tests {
     #[test]
     fn a_key_needs_its_account_and_never_shows() {
         let found = find(
-            &environment(&[
+            &vars(&[
                 ("AZURE_STORAGE_KEY", "c2VjcmV0LWtleQ=="),
                 ("AZURE_STORAGE_ACCOUNT", "Lab"),
             ]),
@@ -564,16 +555,13 @@ mod tests {
                 "AZURE_STORAGE_ACCOUNT holds no storage account's name",
             ),
         ] {
-            let error = find(&environment(pairs), &[]).unwrap_err();
+            let error = find(&vars(pairs), &[]).unwrap_err();
             assert_eq!(error.kind, Kind::AuthRequired);
             assert_eq!(error.message, message);
             assert!(!format!("{error:?}").contains("leaked"), "{error:?}");
         }
         // an account nothing uses is not read at all
-        let unused = find(
-            &environment(&[("AZURE_STORAGE_ACCOUNT", "Not An Account")]),
-            &[],
-        );
+        let unused = find(&vars(&[("AZURE_STORAGE_ACCOUNT", "Not An Account")]), &[]);
         assert!(unused.is_ok());
     }
 
@@ -637,7 +625,7 @@ mod tests {
     /// refuses beside a service principal's secret or federated token, which azure tries first.
     #[test]
     fn azure_token_credentials_may_ask_for_the_machines_identity() {
-        let chosen = |pairs: &[(&'static str, &'static str)]| sign_in(&environment(pairs));
+        let chosen = |pairs: &[(&'static str, &'static str)]| sign_in(&vars(pairs));
         let id = "0b4f5c1e-1a2b-4c3d-8e9f-000000000001";
         assert_eq!(
             chosen(&[("AZURE_TOKEN_CREDENTIALS", "ManagedIdentityCredential")]).unwrap(),
@@ -725,7 +713,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_az_cli_gives_a_token_or_says_to_sign_in() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
         let folder = tempfile::tempdir().unwrap();
         let asked = folder.path().join("asked");
         let now = UNIX_EPOCH + Duration::from_secs(1_794_524_399);

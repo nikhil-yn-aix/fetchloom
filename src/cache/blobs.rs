@@ -119,8 +119,9 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::*;
-    use crate::cache::tests::{cache, store};
+    use crate::cache::tests::cache;
     use crate::cache::{GRACE, Needed, Stored};
+    use crate::test_support::store;
 
     const SURVEY: &str = "https://github.com/lab/survey";
     const ROWS: &[u8] = b"site,count\na,1\n";

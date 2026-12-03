@@ -155,7 +155,8 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
-    use crate::source::recorded::{Recorded, block_on};
+    use crate::source::recorded::Recorded;
+    use crate::test_support::block_on;
 
     const FIRST: &str = "https://huggingface.co/api/datasets/org/data/tree/abc123?recursive=true";
     const SECOND: &str = "https://huggingface.co/api/datasets/org/data/tree/abc123?cursor=next";

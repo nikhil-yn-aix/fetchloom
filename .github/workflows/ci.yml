@@ -318,7 +318,7 @@ jobs:
           sudo mount -o loop,umask=000 "$RUNNER_TEMP/fat.img" /mnt/fetchloom-fat
           trap 'sudo umount /mnt/fetchloom-fat' EXIT
           test "$(findmnt -no FSTYPE /mnt/fetchloom-fat)" = vfat
-          FETCHLOOM_TEST_NOOP_CHMOD=/mnt/fetchloom-fat python3 python/ci_tests.py run chmod --chmod
+          FETCHLOOM_TEST_NOOP_CHMOD=/mnt/fetchloom-fat FETCHLOOM_TEST_REQUIRE=noop-chmod python3 python/ci_tests.py run chmod --chmod
       - name: alias tests in a folder that ignores case
         if: matrix.os == 'ubuntu-24.04'
         run: |

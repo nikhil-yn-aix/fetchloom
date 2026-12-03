@@ -117,44 +117,35 @@ fn carry(roots: &mut RootCertStore) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn env(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
-        let pairs = pairs.to_vec();
-        move |name| {
-            pairs
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| OsString::from(value))
-        }
-    }
+    use crate::machine::vars;
 
     #[test]
     fn roots_the_system_has_are_used_whatever_the_variables_say() {
-        assert_eq!(choose(140, &env(&[])), Roots::System);
+        assert_eq!(choose(140, &vars(&[])), Roots::System);
         assert_eq!(
-            choose(1, &env(&[("SSL_CERT_FILE", "/etc/proxy.pem")])),
+            choose(1, &vars(&[("SSL_CERT_FILE", "/etc/proxy.pem")])),
             Roots::System
         );
     }
 
     #[test]
     fn a_system_without_roots_trusts_the_carried_ones() {
-        assert_eq!(choose(0, &env(&[])), Roots::Carried);
+        assert_eq!(choose(0, &vars(&[])), Roots::Carried);
         // an empty variable names nothing
-        assert_eq!(choose(0, &env(&[("SSL_CERT_FILE", "")])), Roots::Carried);
+        assert_eq!(choose(0, &vars(&[("SSL_CERT_FILE", "")])), Roots::Carried);
     }
 
     #[test]
     fn a_variable_naming_unreadable_roots_is_never_overruled() {
         assert_eq!(
-            choose(0, &env(&[("SSL_CERT_FILE", "/nowhere.pem")])),
+            choose(0, &vars(&[("SSL_CERT_FILE", "/nowhere.pem")])),
             Roots::Unreadable {
                 variable: "SSL_CERT_FILE",
                 value: OsString::from("/nowhere.pem"),
             }
         );
         assert_eq!(
-            choose(0, &env(&[("SSL_CERT_DIR", "/empty")])),
+            choose(0, &vars(&[("SSL_CERT_DIR", "/empty")])),
             Roots::Unreadable {
                 variable: "SSL_CERT_DIR",
                 value: OsString::from("/empty"),

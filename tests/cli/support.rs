@@ -686,15 +686,21 @@ pub(crate) fn warning<'a>(document: &'a serde_json::Value, kind: &str) -> &'a se
         .unwrap_or(&serde_json::Value::Null)
 }
 
-/// writes over a file as a user would, clearing its read-only flag first.
-pub(crate) fn edit(path: &Path, bytes: &[u8]) -> Result {
+/// clears the read-only flag of the file at `path`, as a person does before changing or removing it.
+pub(crate) fn writable(path: &Path) -> Result {
     let mut permissions = std::fs::metadata(path)?.permissions();
     #[expect(
         clippy::permissions_set_readonly_false,
-        reason = "the test edits a read-only file as a user would"
+        reason = "the test acts on a read-only file as a person does"
     )]
     permissions.set_readonly(false);
     std::fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+/// writes over a file as a user would, clearing its read-only flag first.
+pub(crate) fn edit(path: &Path, bytes: &[u8]) -> Result {
+    writable(path)?;
     std::fs::write(path, bytes)?;
     Ok(())
 }
@@ -799,13 +805,7 @@ pub(crate) fn marker(path: &Path) -> Result<Vec<u8>> {
 pub(crate) fn delete(path: &Path) -> Result {
     match std::fs::remove_file(path) {
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mut permissions = std::fs::metadata(path)?.permissions();
-            #[expect(
-                clippy::permissions_set_readonly_false,
-                reason = "the file is deleted next"
-            )]
-            permissions.set_readonly(false);
-            std::fs::set_permissions(path, permissions)?;
+            writable(path)?;
             Ok(std::fs::remove_file(path)?)
         }
         removed => Ok(removed?),
@@ -1660,6 +1660,15 @@ pub(crate) fn reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<
     vec![Part::Bytes(bytes)]
 }
 
+/// a `200 OK` response holding `value` as JSON.
+pub(crate) fn json_reply(value: &serde_json::Value) -> Result<Vec<Part>> {
+    Ok(reply(
+        "200 OK",
+        &[("Content-Type", "application/json")],
+        &serde_json::to_vec(value)?,
+    ))
+}
+
 /// a status line and headers, ready for a body.
 fn head(status: &str, headers: &[(&str, &str)]) -> Vec<u8> {
     let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
@@ -1754,6 +1763,14 @@ pub(crate) fn wait_until(what: &str, mut ready: impl FnMut() -> Result<bool>) ->
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
+}
+
+/// the file a run writes once it is held at a `FETCHLOOM_TEST_HOLD_*` mark whose release file is
+/// `release`.
+pub(crate) fn held_mark(release: &Path) -> PathBuf {
+    let mut held = release.as_os_str().to_owned();
+    held.push(".held");
+    PathBuf::from(held)
 }
 
 /// `command` run until `FETCHLOOM_TEST_HOLD_FINISH` holds it at its mark, so a stop sent now

@@ -604,7 +604,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_program_that_hangs_prints_too_much_or_cannot_start_is_ended_and_named() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
         let folder = tempfile::tempdir().unwrap();
         let named = "the credential_process of the AWS profile lab";
         let missing = folder.path().join("missing");
@@ -646,7 +646,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stop_ends_a_program_or_keeps_it_from_starting() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
         let folder = tempfile::tempdir().unwrap();
         let started = folder.path().join("started");
         let made = std::process::Command::new("mkfifo")

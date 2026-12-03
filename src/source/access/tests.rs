@@ -1,6 +1,7 @@
 use super::*;
-use crate::source::recorded::{Recorded, block_on};
+use crate::source::recorded::Recorded;
 use crate::source::{Listing, Reference, Remote};
+use crate::test_support::block_on;
 
 /// a resolver's request to an origin its source does not name is refused before it goes out.
 #[test]

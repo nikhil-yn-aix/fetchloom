@@ -1289,7 +1289,7 @@ mod tests {
         let top = Top::parse("s3://lab-data/fetchloom").unwrap();
         let started = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&started);
-        let done = crate::source::recorded::block_on(at_once(
+        let done = crate::test_support::block_on(at_once(
             (0..100).collect(),
             Arc::new(pusher(&top)),
             move |_, item: u32| {

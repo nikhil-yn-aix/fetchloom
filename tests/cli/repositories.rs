@@ -7,7 +7,7 @@ use std::fs;
 use crate::auth::with_stdin;
 use crate::support::md5_hex;
 use crate::support::{
-    Fetchloom, Part, Result, Routes, Sandbox, file, json, ok, reply, sha256_hex, text,
+    Fetchloom, Part, Result, Routes, Sandbox, file, json, json_reply, ok, reply, sha256_hex, text,
 };
 
 const ROWS: &[u8] = b"site,count\na,1\nb,2\n";
@@ -57,14 +57,6 @@ fn fixture(name: &str) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-fn answer(value: &serde_json::Value) -> Result<Vec<Part>> {
-    Ok(reply(
-        "200 OK",
-        &[("Content-Type", "application/json")],
-        &serde_json::to_vec(value)?,
-    ))
-}
-
 const DRYAD: &str = "/datadryad.org/api/v2";
 
 /// dryad's answers for doi:10.5061/dryad.j1fd7, its newest version listing `(path, bytes, md5)`
@@ -101,11 +93,11 @@ fn dryad_stating(kind: &str, files: &[(&str, &[u8], &str)]) -> Result<Routes> {
     let mut routes = vec![
         (
             format!("{DRYAD}/datasets/doi:10.5061%2Fdryad.j1fd7"),
-            answer(&fixture("dryad/dataset.json")?)?,
+            json_reply(&fixture("dryad/dataset.json")?)?,
         ),
         (
             format!("{DRYAD}/versions/26724/files?page=1&per_page=100"),
-            answer(&page)?,
+            json_reply(&page)?,
         ),
     ];
     for (index, (_, body, md5)) in files.iter().enumerate() {
@@ -143,7 +135,7 @@ fn dryads_numbered_pages_are_asked_together() -> Result {
         .collect();
     let mut served = vec![(
         format!("{DRYAD}/datasets/doi:10.5061%2Fdryad.j1fd7"),
-        answer(&fixture("dryad/dataset.json")?)?,
+        json_reply(&fixture("dryad/dataset.json")?)?,
     )];
     for (at, page) in pages.iter().enumerate() {
         let listed: Vec<_> = (at * 100..(at * 100 + 100).min(total)).map(entry).collect();
@@ -152,7 +144,7 @@ fn dryads_numbered_pages_are_asked_together() -> Result {
             "total": total,
             "_embedded": {"stash:files": listed},
         });
-        served.push((page.clone(), answer(&answered)?));
+        served.push((page.clone(), json_reply(&answered)?));
     }
     let routes = Routes::start(served)?;
     routes.together(&pages[1..]);
@@ -418,9 +410,12 @@ fn mendeley(files: &[(&str, &[u8], &str)]) -> Result<Routes> {
     let mut routes = vec![
         (
             format!("{api}?version=2"),
-            answer(&fixture("mendeley/dataset.json")?)?,
+            json_reply(&fixture("mendeley/dataset.json")?)?,
         ),
-        (format!("{api}/folders/2"), answer(&serde_json::json!([]))?),
+        (
+            format!("{api}/folders/2"),
+            json_reply(&serde_json::json!([]))?,
+        ),
         (
             format!("{api}/files?folder_id=root&version=2&$start=0"),
             reply(
@@ -555,12 +550,12 @@ fn release(
         serde_json::json!({"tag_name": tag, "name": format!("jq {tag}"), "assets": listed});
     let mut routes = vec![(
         format!("/api.github.com/repos/jqlang/jq/releases/tags/{tag}"),
-        answer(&release)?,
+        json_reply(&release)?,
     )];
     if latest {
         routes.push((
             "/api.github.com/repos/jqlang/jq/releases/latest".to_owned(),
-            answer(&release)?,
+            json_reply(&release)?,
         ));
     }
     for (name, body, _) in assets {
@@ -786,7 +781,7 @@ fn gitlab(links: &[(&str, &[u8], bool)]) -> Result<Routes> {
     });
     let mut routes = vec![(
         "/gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-runner/releases/v19.3.6".to_owned(),
-        answer(&answer_body)?,
+        json_reply(&answer_body)?,
     )];
     let warning = b"<div class=\"tree-holder\">\n<h2>You are being redirected away from GitLab</h2>\n</div>\n";
     for (path, body, stored) in links {
@@ -847,7 +842,7 @@ fn a_release_on_another_gitlab_server_pins_and_syncs() -> Result {
     let routes = Routes::start(vec![
         (
             "/code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases/1.5.3".to_owned(),
-            answer(&release)?,
+            json_reply(&release)?,
         ),
         (
             "/downloads.videolan.org/videolan/dav1d/1.5.3/dav1d-1.5.3.sha256".to_owned(),
@@ -920,14 +915,14 @@ fn ena(accession: &str, runs: &[(&str, &[Served])]) -> Result<Routes> {
         .collect();
     routes.push((
         format!("{ENA_API}/filereportcount?accession={accession}&result=read_run&format=json"),
-        answer(&serde_json::json!({"count": runs.len().to_string()}))?,
+        json_reply(&serde_json::json!({"count": runs.len().to_string()}))?,
     ));
     routes.push((
         format!(
             "{ENA_API}/filereport?accession={accession}&result=read_run&fields={ENA_FIELDS}&format=json&limit={}",
             runs.len()
         ),
-        answer(&serde_json::Value::from(rows))?,
+        json_reply(&serde_json::Value::from(rows))?,
     ));
     for (run, files) in runs {
         for (name, body, md5) in *files {
@@ -1336,7 +1331,7 @@ fn internet_archive(files: &[(&str, &[u8], &str, bool)]) -> Result<Routes> {
     }));
     let mut item = fixture("ia/iris.json")?;
     item["files"] = listed.into();
-    let mut routes = vec![(IA_ITEM.to_owned(), answer(&item)?)];
+    let mut routes = vec![(IA_ITEM.to_owned(), json_reply(&item)?)];
     for (name, body, _, private) in files {
         if !private {
             routes.push((
@@ -1430,7 +1425,7 @@ fn zenodo_record() -> Result<Routes> {
     Routes::start(vec![
         (
             "/zenodo.org/api/records/18149369".to_owned(),
-            answer(&record)?,
+            json_reply(&record)?,
         ),
         (
             "/zenodo.org/api/records/18149369/files/rows.csv/content".to_owned(),
@@ -1547,7 +1542,7 @@ fn invenio(body: &[u8], md5: &str) -> Result<Routes> {
     });
     let handle = r#"{"responseCode":1,"handle":"10.1234/abcde-12345","values":[{"index":1,"type":"URL","data":{"format":"string","value":"https://rdm.example.org/doi/10.1234/abcde-12345"}}]}"#;
     Routes::start(vec![
-        (RDM_RECORD.to_owned(), answer(&record)?),
+        (RDM_RECORD.to_owned(), json_reply(&record)?),
         (
             "/rdm.example.org/records/fghij-67890".to_owned(),
             reply(
@@ -1718,7 +1713,7 @@ fn dandi(embargo: &str, assets: &[(&str, &[u8], &str)]) -> Result<Routes> {
     let mut routes = vec![
         (
             format!("{DANDI_API}/"),
-            answer(&serde_json::json!({
+            json_reply(&serde_json::json!({
                 "identifier": "000027",
                 "embargo_status": embargo,
                 "most_recent_published_version": {"version": DANDI_VERSION, "name": "a test dandiset"},
@@ -1727,7 +1722,7 @@ fn dandi(embargo: &str, assets: &[(&str, &[u8], &str)]) -> Result<Routes> {
         ),
         (
             format!("{version}/info/"),
-            answer(&serde_json::json!({
+            json_reply(&serde_json::json!({
                 "version": DANDI_VERSION,
                 "name": "a test dandiset",
                 "dandiset": {"identifier": "000027", "embargo_status": embargo},
@@ -1759,7 +1754,7 @@ fn dandi(embargo: &str, assets: &[(&str, &[u8], &str)]) -> Result<Routes> {
     }
     routes.push((
         format!("{version}/assets/?metadata=true&order=path&page_size=1000"),
-        answer(&serde_json::json!({"count": assets.len(), "next": null, "previous": null, "results": results}))?,
+        json_reply(&serde_json::json!({"count": assets.len(), "next": null, "previous": null, "results": results}))?,
     ));
     Routes::start(routes)
 }
@@ -1922,8 +1917,8 @@ fn openneuro_answers(key: &str, scan: &[u8]) -> Result<Vec<(String, Vec<Part>)>>
          "urls": [format!("https://s3.amazonaws.com{}", OPENNEURO_SCAN.trim_start_matches("/s3.amazonaws.com"))]},
     ]}}});
     Ok(vec![
-        (openneuro_top(), answer(&top)?),
-        (openneuro_folder(OPENNEURO_TREE), answer(&folder)?),
+        (openneuro_top(), json_reply(&top)?),
+        (openneuro_folder(OPENNEURO_TREE), json_reply(&folder)?),
         (
             format!(
                 "/openneuro.org/crn/datasets/ds000001/objects/{OPENNEURO_README}?filename=README"
@@ -1964,9 +1959,9 @@ fn openneuros_folders_of_one_level_are_asked_together() -> Result {
     }}});
     let inside = serde_json::json!({"data": {"snapshot": {"files": [readme]}}});
     let folders = trees.map(|tree| openneuro_folder(&tree));
-    let mut served = vec![(openneuro_top(), answer(&top)?)];
+    let mut served = vec![(openneuro_top(), json_reply(&top)?)];
     for folder in &folders {
-        served.push((folder.clone(), answer(&inside)?));
+        served.push((folder.clone(), json_reply(&inside)?));
     }
     let routes = Routes::start(served)?;
     routes.together(&folders);
@@ -2105,7 +2100,7 @@ fn a_pinned_openneuro_snapshot_is_asked_again_in_one_query() -> Result {
     }}});
     let sandbox = Sandbox::new()?;
     let mut answers = openneuro_answers(&key, ROWS)?;
-    answers.push((openneuro_whole(), answer(&whole)?));
+    answers.push((openneuro_whole(), json_reply(&whole)?));
     let routes = Routes::start(answers)?;
     let mut queries: Vec<Vec<String>> = Vec::new();
     let mut lock = None;
@@ -2200,7 +2195,7 @@ fn a_private_openneuro_dataset_is_refused_and_says_why() -> Result {
     let sandbox = Sandbox::new()?;
     let routes = Routes::start(vec![(
         graphql(r#"query{dataset(id:"ds004999"){latestSnapshot{tag}}}"#),
-        answer(&serde_json::json!({
+        json_reply(&serde_json::json!({
             "errors": [{"message": "You do not have access to read this dataset.", "path": ["dataset"]}],
             "data": {"dataset": null},
         }))?,

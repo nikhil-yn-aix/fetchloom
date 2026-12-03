@@ -882,7 +882,7 @@ fn only_folders_on_different_devices_are_apart() {
 
 #[test]
 fn change_marks_hash_old_links_and_refresh_their_listing_metadata() {
-    use crate::cache::tests::{hardlinks, store};
+    use crate::test_support::{hardlinks, store};
 
     let dir = tempfile::tempdir().unwrap();
     if !hardlinks(dir.path()) {
@@ -1077,7 +1077,7 @@ fn a_mark_whose_time_a_coarse_clock_cut_down_still_doubts_a_link() {
 /// a repair; a file the project put at the link's name is its own edit, which needs no hash.
 #[test]
 fn a_changed_link_that_is_the_cached_copy_is_doubted_and_found_damaged() {
-    use crate::cache::tests::{hardlinks, rewrite, seal, store};
+    use crate::test_support::{hardlinks, rewrite, seal, store};
 
     let dir = tempfile::tempdir().unwrap();
     if !hardlinks(dir.path()) {
@@ -1156,7 +1156,7 @@ type Records = Vec<(String, crate::project::state::Placed)>;
 /// other name went; a writable link with another name outside the data folder.
 #[cfg(windows)]
 fn linked_project() -> Option<(tempfile::TempDir, Project, Records)> {
-    use crate::cache::tests::{hardlinks, rewrite, seal, store};
+    use crate::test_support::{hardlinks, rewrite, seal, store};
 
     let dir = tempfile::tempdir().unwrap();
     if !hardlinks(dir.path()) {
@@ -1398,7 +1398,7 @@ fn the_look_with_one_call_keeps_the_listing_where_metadata_fails() {
 #[test]
 #[ignore = "slow: ten thousand hardlinks"]
 fn the_look_with_one_call_through_ten_thousand_links_finds_what_two_calls_find() {
-    use crate::cache::tests::{hardlinks, rewrite, seal};
+    use crate::test_support::{hardlinks, rewrite, seal};
     use std::time::{Duration, UNIX_EPOCH};
 
     const FILES: u64 = 10_000;
@@ -1493,7 +1493,7 @@ fn a_file_time_reads_as_std_reads_it() {
     let dir = tempfile::tempdir().unwrap();
     // the look reads a time only through a hardlink, and fat and exfat, which make none, keep no
     // time before 1980 or finer than 10 ms
-    if !crate::cache::tests::hardlinks(dir.path()) {
+    if !crate::test_support::hardlinks(dir.path()) {
         return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
     }
     let path = dir.path().join("dated");
@@ -1530,7 +1530,7 @@ fn a_file_time_reads_as_std_reads_it() {
 /// was checked before the change was found, while a link to the new copy stays trusted.
 #[test]
 fn a_repair_doubts_links_to_the_old_copy_alone() {
-    use crate::cache::tests::{hardlinks, seal, store};
+    use crate::test_support::{hardlinks, seal, store};
 
     let dir = tempfile::tempdir().unwrap();
     if !hardlinks(dir.path()) {

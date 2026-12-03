@@ -1,7 +1,8 @@
 use super::*;
 use crate::error::Kind;
 use crate::source::Reference;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, fixture_bytes};
+use crate::test_support::block_on;
 
 const NODE: &str =
     "https://api.osf.io/v2/nodes/ytpuq/?embed=license&embed=identifiers&related_counts=children";

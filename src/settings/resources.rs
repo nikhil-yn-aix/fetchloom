@@ -243,10 +243,10 @@ fn named(origin: Origin, key: &str) -> Option<String> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::super::tests::env;
     use super::super::{File, Settings, parse};
     use super::{Level, Spending};
     use crate::machine::Machine;
+    use crate::machine::vars;
     use crate::project::lock::BASE;
     use crate::threads::Threads;
 
@@ -265,7 +265,7 @@ mod tests {
     }
 
     fn read(pairs: &[(&str, &str)], text: &str, machine: Machine) -> Settings {
-        Settings::read(&env(pairs), file(text), machine).unwrap()
+        Settings::read(&vars(pairs), file(text), machine).unwrap()
     }
 
     /// a machine of `processors` and `memory`, as `Machine::read` would find it.
@@ -505,7 +505,7 @@ mod tests {
     fn a_level_that_is_none_of_the_three_is_a_usage_error() {
         let big = machine(16, Some(16 * GIB));
         let error =
-            Settings::read(&env(&[("FETCHLOOM_RESOURCES", "big")]), file(""), big).unwrap_err();
+            Settings::read(&vars(&[("FETCHLOOM_RESOURCES", "big")]), file(""), big).unwrap_err();
         assert_eq!(error.kind, crate::error::Kind::Usage);
         assert_eq!(
             error.message,
@@ -517,7 +517,7 @@ mod tests {
                 "unset FETCHLOOM_RESOURCES to use the default level, or set it to lean, default or max"
             )
         );
-        let error = Settings::read(&env(&[]), file("resources = \"fast\"\n"), big).unwrap_err();
+        let error = Settings::read(&vars(&[]), file("resources = \"fast\"\n"), big).unwrap_err();
         assert_eq!(
             error.message,
             "resources in the settings file /home/ada/.config/fetchloom/settings.toml is \"fast\", which is not lean, default or max"
@@ -545,7 +545,7 @@ mod tests {
     /// cap set as a run sets it: from `FETCHLOOM_THREADS`, then at most the level's.
     fn spent(pairs: &[(&str, &str)], text: &str, machine: Machine, online: usize) -> Spending {
         let settings = read(pairs, text, machine);
-        let mut threads = Threads::read(&env(pairs)).unwrap();
+        let mut threads = Threads::read(&vars(pairs)).unwrap();
         if let Some(cap) = settings.threads {
             threads = threads.at_most(cap.value);
         }

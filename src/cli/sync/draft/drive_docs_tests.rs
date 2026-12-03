@@ -1,7 +1,8 @@
 use super::*;
 use crate::project::manifest::Manifest;
 use crate::source::Reference;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, fixture_bytes};
+use crate::test_support::block_on;
 
 const ID: &str = "12zxlvJtuHFV6awc3AINaNHnfvRttPv0i";
 const URL: &str =

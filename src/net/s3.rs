@@ -698,7 +698,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
 
     const KEYS: [(&str, &str); 3] = [
         ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLEWXYZ"),

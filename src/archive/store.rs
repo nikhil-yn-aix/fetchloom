@@ -874,7 +874,7 @@ mod tests {
         fs::write(folder.join("lock"), b"").unwrap();
         let member = folder.join("03/member.new");
         fs::write(&member, b"unfinished").unwrap();
-        crate::cache::tests::seal(&member);
+        crate::test_support::seal(&member);
         folder
     }
 
@@ -984,7 +984,7 @@ mod tests {
     #[test]
     fn a_failed_read_puts_nothing_in_place() {
         let scratch = Scratch::new();
-        let kept = crate::cache::tests::store(&scratch.cache, b"0\n");
+        let kept = crate::test_support::store(&scratch.cache, b"0\n");
         let limits = Limits::default();
         let meter = Meter::default();
         let never = |_: u64| false;

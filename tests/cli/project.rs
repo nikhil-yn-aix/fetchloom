@@ -1,10 +1,12 @@
-//! the project loop: sync, lock and status, and what spans several commands.
+//! a project's commands together: where a project is found, what `-C` names, git, the cache a
+//! project shares and datasets that wait for a list. `sync.rs`, `lock.rs` and `status.rs` hold the
+//! scenarios of those commands.
 
 use std::fs;
 
 use crate::support::{
-    Result, Routes, Sandbox, Server, add_ok, delete, delete_folder, edit, file, json, ok, reply,
-    sha256_hex, text, ways_left_out, zip_of,
+    Result, Routes, Sandbox, Server, add_ok, delete, edit, file, json, reply, sha256_hex, text,
+    zip_of,
 };
 #[cfg(unix)]
 use crate::support::{Running, wait_until};
@@ -183,53 +185,6 @@ fn the_next_step_is_told_only_at_a_terminal() -> Result {
 }
 
 #[test]
-fn a_second_sync_does_nothing_at_all() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let lock = fs::read(sandbox.work().join("data.lock"))?;
-    let output = sandbox.run(&["sync"])?;
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        text(&output.stderr)?,
-        "         Ok all pinned files are in place by size and time, nothing to do\n"
-    );
-    let quiet = json(&sandbox.run(&["--json", "sync"])?)?;
-    assert_eq!(quiet["work"]["requests"], 0);
-    assert_eq!(quiet["result"]["lock_changed"], false);
-    assert_eq!(
-        fs::read(sandbox.work().join("data.lock"))?,
-        lock,
-        "data.lock is not rewritten"
-    );
-    Ok(())
-}
-
-/// adopting files that hold the pinned bytes is work, so it never ends with all files in place and
-/// nothing to do.
-#[test]
-fn a_sync_that_adopts_says_so() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    // a copy of the pinned bytes nothing records as placed, as one downloaded by hand
-    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    delete(&placed)?;
-    fs::write(&placed, IRIS)?;
-    delete(&sandbox.work().join(".fetchloom").join("state"))?;
-    let adopted = text(&sandbox.run(&["sync"])?.stderr)?;
-    assert!(
-        adopted.contains("    Adopted data/iris · 1 file "),
-        "{adopted}"
-    );
-    assert!(
-        adopted.ends_with("     Synced 1 dataset into data\n"),
-        "{adopted}"
-    );
-    Ok(())
-}
-
-#[test]
 fn a_fresh_clone_gets_the_same_bytes_without_downloading_them_again() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
@@ -264,43 +219,9 @@ fn a_fresh_clone_gets_the_same_bytes_without_downloading_them_again() -> Result 
     Ok(())
 }
 
-#[test]
-fn hand_edits_survive_sync_until_forced() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    // editors save by writing a new file in place of the old one
-    delete(&placed)?;
-    fs::write(&placed, "my own notes\n")?;
-    let status = sandbox.run(&["status"])?;
-    assert!(
-        text(&status.stdout)?.contains("Edited data/iris/iris.csv"),
-        "{}",
-        text(&status.stdout)?
-    );
-    let kept = sandbox.run(&["sync"])?;
-    assert_eq!(kept.status.code(), Some(0));
-    assert!(
-        text(&kept.stderr)?.contains("data/iris/iris.csv has changed, so it stays"),
-        "{}",
-        text(&kept.stderr)?
-    );
-    assert_eq!(fs::read_to_string(&placed)?, "my own notes\n");
-    let forced = sandbox.run(&["sync", "--force"])?;
-    assert_eq!(forced.status.code(), Some(0), "{}", text(&forced.stderr)?);
-    assert_eq!(fs::read(&placed)?, IRIS);
-    assert_eq!(
-        server.requests().len(),
-        1,
-        "the cache still had the locked bytes"
-    );
-    Ok(())
-}
-
 /// the folder a suggested `fetchloom -C <folder> ...` names, unquoted, from the help `told`
 /// gives before `then`.
-fn named_folder(told: &str, then: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn named_folder(told: &str, then: &str) -> Option<std::path::PathBuf> {
     let (_, after) = told.split_once("`fetchloom -C ")?;
     let (quoted, _) = after.split_once(then)?;
     let unquoted = quoted
@@ -343,41 +264,6 @@ fn a_force_after_a_run_with_c_names_its_project() -> Result {
         "{inside}"
     );
     assert_eq!(fs::read_to_string(&placed)?, "my own notes, again\n");
-    Ok(())
-}
-
-/// status rows that name a sync, as its hints do, name the project after a run given `-C`.
-#[test]
-fn status_rows_after_c_name_its_project() -> Result {
-    let sandbox = Sandbox::new()?;
-    let mut servers = Vec::new();
-    for path in ["/a.csv", "/b.csv", "/c.csv"] {
-        let server = Server::start(path, vec![file(path.as_bytes(), "\"v\"")])?;
-        added(&sandbox, &server)?;
-        servers.push(server);
-    }
-    let work = sandbox.work();
-    // b leaves data.toml, so its row and its file's row each name a sync
-    fs::write(
-        work.join("data.toml"),
-        format!(
-            "[datasets.a]\nref = \"{}\"\n\n[datasets.c]\nref = \"{}\"\n",
-            servers[0].url, servers[2].url
-        ),
-    )?;
-    let elsewhere = sandbox.folder("elsewhere")?;
-    let project = fs::canonicalize(&work)?;
-    let typed = work.to_string_lossy();
-    let output = sandbox
-        .command_in(&elsewhere, &["-C", &typed, "status"])
-        .output()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    let rows = text(&output.stdout)?;
-    assert_eq!(rows.lines().count(), 2, "{rows}");
-    for row in rows.lines() {
-        let named = named_folder(row, " sync`").ok_or_else(|| format!("no -C in {row}"))?;
-        assert_eq!(fs::canonicalize(named)?, project, "{row}");
-    }
     Ok(())
 }
 
@@ -736,62 +622,6 @@ fn an_edit_to_a_placed_file_never_spreads_to_other_projects() -> Result {
     Ok(())
 }
 
-/// only a person may choose the new bytes, so JSON gives no fix a script would run.
-#[test]
-fn changed_bytes_upstream_stop_sync_with_both_ways_on() -> Result {
-    let sandbox = Sandbox::new()?;
-    let changed = || file(b"species\nsetosa\n", "\"v2\"");
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), changed(), changed()])?;
-    added(&sandbox, &server)?;
-    let cold = clone(&sandbox, "cold")?;
-    let other_cache = sandbox.folder("other-cache")?;
-    let output = sandbox
-        .command_in(&cold, &["sync"])
-        .env("FETCHLOOM_CACHE", &other_cache)
-        .output()?;
-    assert_eq!(output.status.code(), Some(30));
-    assert!(
-        !cold.join("data").join("iris").join("iris.csv").exists(),
-        "nothing unverified is placed"
-    );
-    let stderr = text(&output.stderr)?;
-    sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
-
-    let output = sandbox
-        .command_in(&cold, &["--json", "sync", "--locked"])
-        .env("FETCHLOOM_CACHE", &other_cache)
-        .output()?;
-    assert_eq!(output.status.code(), Some(30));
-    let error = &json(&output)?["errors"][0];
-    assert_eq!(error["kind"], "integrity.mismatch");
-    assert_eq!(error["fix"], serde_json::Value::Null, "{error}");
-    let help = error["help"].as_str().unwrap_or_default();
-    for way in [
-        "`fetchloom push --to <folder>`",
-        "`--mirror <folder>`",
-        "`fetchloom lock --upgrade iris`",
-    ] {
-        assert!(help.contains(way), "{help}");
-    }
-    Ok(())
-}
-
-/// an upgrade of a link whose bytes changed names the link once, since the ref did not move.
-#[test]
-fn an_upgrade_of_changed_bytes_names_its_link_once() -> Result {
-    let sandbox = Sandbox::new()?;
-    let changed = file(b"species\nsetosa\n", "\"v2\"");
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), changed])?;
-    added(&sandbox, &server)?;
-    let upgraded = text(&sandbox.run(&["lock", "--upgrade"])?.stderr)?;
-    assert!(
-        upgraded.contains(&format!("Upgraded iris · {} · 1 file changed", server.url)),
-        "{upgraded}"
-    );
-    assert!(!upgraded.contains('→'), "{upgraded}");
-    Ok(())
-}
-
 #[test]
 fn changed_bytes_from_a_source_that_states_md5_get_the_same_fix() -> Result {
     let sandbox = Sandbox::new()?;
@@ -848,66 +678,6 @@ fn offline_uses_the_cache_or_says_what_is_missing() -> Result {
     Ok(())
 }
 
-#[test]
-fn lock_check_fails_until_the_lock_follows_data_toml() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let manifest = sandbox.work().join("data.toml");
-    let text_before = fs::read_to_string(&manifest)?;
-    fs::write(&manifest, format!("{text_before}select = \"*.csv\"\n"))?;
-    let stale = sandbox.run(&["lock", "--check"])?;
-    assert_eq!(stale.status.code(), Some(1));
-    assert!(
-        text(&stale.stderr)?.contains("iris changed in data.toml"),
-        "{}",
-        text(&stale.stderr)?
-    );
-    let lock_before = fs::read(sandbox.work().join("data.lock"))?;
-    let locked = sandbox.run(&["sync", "--locked"])?;
-    assert_eq!(locked.status.code(), Some(1));
-    assert!(
-        text(&locked.stderr)?.contains("or sync without --locked"),
-        "{}",
-        text(&locked.stderr)?
-    );
-    assert_eq!(
-        fs::read(sandbox.work().join("data.lock"))?,
-        lock_before,
-        "--locked writes nothing"
-    );
-    let relocked = sandbox.run(&["lock"])?;
-    assert_eq!(
-        relocked.status.code(),
-        Some(0),
-        "{}",
-        text(&relocked.stderr)?
-    );
-    assert_eq!(
-        server.requests().len(),
-        1,
-        "a new filter on the same version downloads nothing"
-    );
-    // a check that passes says so, as lock does, and -q keeps it quiet
-    let checked = sandbox.run(&["lock", "--check"])?;
-    assert_eq!(checked.status.code(), Some(0));
-    assert_eq!(
-        text(&checked.stderr)?,
-        "         Ok data.lock matches data.toml\n"
-    );
-    assert_eq!(text(&sandbox.run(&["-q", "lock", "--check"])?.stderr)?, "");
-    assert_eq!(sandbox.run(&["sync", "--locked"])?.status.code(), Some(0));
-    let empty = sandbox.folder("empty")?;
-    fs::write(empty.join("data.toml"), "")?;
-    let refused = sandbox.command_in(&empty, &["sync", "--locked"]).output()?;
-    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr)?);
-    assert!(
-        !empty.join("data.lock").exists(),
-        "--locked never writes data.lock"
-    );
-    Ok(())
-}
-
 /// sync and status must not call data.toml changed when the owner never committed data.lock.
 #[test]
 fn a_clone_without_data_lock_says_nothing_pins_its_files() -> Result {
@@ -936,7 +706,7 @@ fn a_clone_without_data_lock_says_nothing_pins_its_files() -> Result {
 }
 
 /// the parts of the lists in the work folder's data.lock.d, by path from the work folder.
-fn parts(sandbox: &Sandbox) -> Result<Vec<String>> {
+pub(crate) fn parts(sandbox: &Sandbox) -> Result<Vec<String>> {
     let mut parts: Vec<String> = fs::read_dir(sandbox.work().join("data.lock.d"))?
         .map(|entry| {
             Ok(format!(
@@ -951,45 +721,11 @@ fn parts(sandbox: &Sandbox) -> Result<Vec<String>> {
 
 /// the warnings of the json document `value` about lists git does not have, without those a
 /// disk adds, such as fat's copies.
-fn git_warnings(value: &serde_json::Value) -> Vec<String> {
+pub(crate) fn git_warnings(value: &serde_json::Value) -> Vec<String> {
     crate::support::warned(value)
         .into_iter()
         .filter(|warning| warning.contains("git does not have"))
         .collect()
-}
-
-/// committing data.toml and data.lock alone, as `git commit -a` would, leaves the new list out.
-#[test]
-fn status_names_lists_git_does_not_have() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    sandbox.allow(&server.url);
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
-        return Ok(());
-    }
-    let listed = |args: &[&str]| {
-        sandbox
-            .command(args)
-            .env("FETCHLOOM_TEST_INLINE", "0")
-            .output()
-    };
-    let added = listed(&["add", &server.url])?;
-    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "iris"])?;
-    let [part] = parts(&sandbox)?.try_into().map_err(|_| "one list")?;
-
-    let status = json(&sandbox.run(&["--json", "status"])?)?;
-    assert_eq!(
-        git_warnings(&status),
-        [format!(
-            "data.lock names {part}, which git does not have; run `git add data.lock.d`, then commit it with data.lock, since a clone without it cannot read data.lock"
-        )]
-    );
-    crate::merge::ok(&sandbox, &["add", "data.lock.d"])?;
-    let status = json(&sandbox.run(&["--json", "status"])?)?;
-    assert_eq!(git_warnings(&status), Vec::<String>::new());
-    Ok(())
 }
 
 /// a script is told by a warning and a person at a terminal by the `next:` line.
@@ -1198,60 +934,6 @@ fn a_locked_run_never_offers_a_fix_that_changes_data_lock() -> Result {
     let error = &json(&output)?["errors"][0];
     assert_eq!(error["kind"], "integrity.mismatch", "{error}");
     assert_eq!(error["fix"], serde_json::Value::Null, "{error}");
-    Ok(())
-}
-
-#[test]
-fn upgrading_to_the_same_data_leaves_the_lock_alone() -> Result {
-    let sandbox = Sandbox::new()?;
-    let unchanged = reply("304 Not Modified", &[("ETag", "\"v1\"")], b"");
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), unchanged])?;
-    added(&sandbox, &server)?;
-    let path = sandbox.work().join("data.lock");
-    let pinned = fs::read_to_string(&path)?;
-    let start = pinned.find("locked = \"").ok_or("no locked line")? + "locked = \"".len();
-    let dated = format!(
-        "{}2001-02-03T04:05:06Z{}",
-        &pinned[..start],
-        &pinned[start + 20..]
-    );
-    fs::write(&path, &dated)?;
-    let output = sandbox.run(&["lock", "--upgrade"])?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert_eq!(
-        stderr,
-        "         Ok data.lock is already up to date, nothing to do\n"
-    );
-    assert_eq!(
-        fs::read_to_string(&path)?,
-        dated,
-        "a pin dates from when its data last changed"
-    );
-    let asked = &server.requests()[1];
-    assert!(
-        asked.contains("if-none-match: \"v1\""),
-        "an upgrade asks whether an unpinned file changed: {asked}"
-    );
-    Ok(())
-}
-
-#[test]
-fn upgrading_a_link_whose_bytes_changed_pins_the_new_bytes() -> Result {
-    let sandbox = Sandbox::new()?;
-    let changed = b"sepal_length,species\n9.9,new\n";
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(changed, "\"v2\"")])?;
-    added(&sandbox, &server)?;
-    let before = fs::read_to_string(sandbox.work().join("data.lock"))?;
-    let output = sandbox.run(&["lock", "--upgrade"])?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    let after = fs::read_to_string(sandbox.work().join("data.lock"))?;
-    assert_ne!(before, after);
-    assert!(
-        after.contains(&format!("size = {}", changed.len())),
-        "{after}"
-    );
     Ok(())
 }
 
@@ -1543,103 +1225,6 @@ fn every_command_that_places_files_keeps_the_dataset_folder_out_of_git() -> Resu
     Ok(())
 }
 
-/// each row goes to stdout, where a pipe gets it, and the closing line and hints to stderr, so
-/// `fetchloom status | grep Missing` finds what is missing. a file of the person's own in a
-/// dataset's folder, which git never sees, is extra, a row and a difference like any other, and
-/// a hint says why.
-#[test]
-fn status_lists_what_differs() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let folder = sandbox.work().join("data").join("iris");
-    let clean = sandbox.run(&["status"])?;
-    assert_eq!(
-        text(&clean.stderr)?,
-        "         Ok everything matches data.lock by size and time\n"
-    );
-    assert!(clean.stdout.is_empty(), "{}", text(&clean.stdout)?);
-    // editors save by writing a new file in place of the old one
-    delete(&folder.join("iris.csv"))?;
-    fs::write(folder.join("iris.csv"), "mine")?;
-    fs::write(folder.join("notes.txt"), "mine")?;
-    let edited = sandbox.run(&["status"])?;
-    assert_eq!(
-        text(&edited.stdout)?,
-        "     Edited data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
-    );
-    let stderr = text(&edited.stderr)?;
-    assert!(
-        stderr.starts_with("      Found 2 differences from data.lock\n  hint: "),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("data/iris/iris.csv"), "{stderr}");
-    delete(&folder.join("iris.csv"))?;
-    let output = sandbox.run(&["status"])?;
-    assert_eq!(output.status.code(), Some(0));
-    let streams = format!(
-        "stdout:\n{}stderr:\n{}",
-        text(&output.stdout)?,
-        text(&output.stderr)?
-    );
-    sandbox.filters().bind(|| insta::assert_snapshot!(streams));
-    // the rows are the answer -q keeps; the closing line and hints are what it drops
-    let quiet = sandbox.run(&["-q", "status"])?;
-    assert_eq!(quiet.status.code(), Some(0));
-    assert_eq!(
-        text(&quiet.stdout)?,
-        "    Missing data/iris/iris.csv\n      Extra data/iris/notes.txt\n"
-    );
-    assert_eq!(
-        crate::support::without_copy_warning(&text(&quiet.stderr)?),
-        ""
-    );
-    let document = json(&sandbox.run(&["--json", "status"])?)?;
-    assert_eq!(document["result"]["missing"][0], "data/iris/iris.csv");
-    assert_eq!(document["result"]["extra"][0], "data/iris/notes.txt");
-    Ok(())
-}
-
-#[test]
-fn status_creates_no_cache() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let unmade = sandbox.work().join("unmade-cache");
-    let output = sandbox
-        .command(&["status"])
-        .env("FETCHLOOM_CACHE", &unmade)
-        .output()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    assert!(!unmade.exists());
-    Ok(())
-}
-
-#[test]
-fn fetchloom_alone_in_a_project_sums_up_its_status() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let inner = sandbox.work().join("data").join("iris");
-    let calm = sandbox.command_in(&inner, &[]).output()?;
-    assert_eq!(calm.status.code(), Some(0));
-    assert!(calm.stdout.is_empty(), "{}", text(&calm.stdout)?);
-    assert_eq!(
-        text(&calm.stderr)?,
-        "         Ok everything matches data.lock by size and time\n"
-    );
-    delete(&inner.join("iris.csv"))?;
-    let missing = sandbox.run(&[])?;
-    assert_eq!(
-        text(&missing.stderr)?,
-        "      Found 1 difference from data.lock\n  hint: `fetchloom sync` puts the pinned files in data/; `fetchloom status` lists them\n"
-    );
-    let document = json(&sandbox.run(&["--json"])?)?;
-    assert_eq!(document["command"], "status");
-    assert_eq!(document["result"]["missing"][0], "data/iris/iris.csv");
-    Ok(())
-}
-
 #[test]
 fn project_commands_outside_a_project_say_how_to_start_one() -> Result {
     let output = Sandbox::new()?.run(&["--json", "sync"])?;
@@ -1746,20 +1331,6 @@ fn at_the_root_of_a_disk_no_help_names_a_project_below() -> Result {
         let said = text(said)?;
         assert!(!said.contains("there is one in"), "{said}");
     }
-    Ok(())
-}
-
-/// in the home folder with no project below it, status never says to start a project there,
-/// where add would ask first and take no for an answer: it says to make a folder for one.
-#[test]
-fn status_in_the_home_folder_starts_a_project_in_a_folder_of_its_own() -> Result {
-    let sandbox = Sandbox::new()?;
-    let home = sandbox.folder("home")?;
-    let status = sandbox.command_in(&home, &["--json", "status"]).output()?;
-    let document = json(&status)?;
-    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
-    assert!(!help.contains("start a project here"), "{document}");
-    assert!(help.contains("make a folder for it"), "{document}");
     Ok(())
 }
 
@@ -1997,6 +1568,7 @@ fn a_script_never_gets_the_cache_reminder_and_nothing_is_freed() -> Result {
     assert_eq!(info["result"]["objects"], 1);
     Ok(())
 }
+
 #[test]
 fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2078,7 +1650,7 @@ fn a_changed_object_fails_verify_and_waits_for_replacement() -> Result {
 
 /// a clone of the project in a folder whose path is `length` characters long.
 #[cfg(windows)]
-fn deep_clone(sandbox: &Sandbox, length: usize) -> Result<std::path::PathBuf> {
+pub(crate) fn deep_clone(sandbox: &Sandbox, length: usize) -> Result<std::path::PathBuf> {
     let mut deep = sandbox.folder("deep")?;
     while length - deep.as_os_str().len() > 40 {
         deep.push("a_project_folder_name");
@@ -2090,30 +1662,6 @@ fn deep_clone(sandbox: &Sandbox, length: usize) -> Result<std::path::PathBuf> {
         fs::copy(sandbox.work().join(file), deep.join(file))?;
     }
     Ok(deep)
-}
-
-#[cfg(windows)]
-#[test]
-fn a_project_whose_metadata_passes_260_characters_syncs_and_answers_path() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    // as deep as the folder in the report, which windows can still work in
-    let deep = deep_clone(&sandbox, 240)?;
-    let output = sandbox.command_in(&deep, &["--json", "sync"]).output()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
-    assert!(deep.join(".fetchloom").join("state").is_file());
-    let placed = deep.join("data").join("iris").join("iris.csv");
-    assert_eq!(fs::read(&placed)?, IRIS);
-    delete(&placed)?;
-    let output = sandbox
-        .command_in(&deep, &["path", "iris/iris.csv"])
-        .output()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    assert_eq!(fs::read(text(&output.stdout)?.trim())?, IRIS);
-    let status = sandbox.command_in(&deep, &["--json", "status"]).output()?;
-    assert_eq!(json(&status)?["status"], "ok");
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -2166,232 +1714,6 @@ fn a_folder_too_long_to_work_in_is_named_with_its_length_before_anything_is_writ
     }
     assert!(!deep.join(".fetchloom").exists());
     assert!(!deep.join("data").exists());
-    Ok(())
-}
-
-#[test]
-fn status_and_sync_explain_untracked_conflicts() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    fs::remove_file(sandbox.work().join(".fetchloom").join("state"))?;
-    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    delete(&placed)?;
-    fs::write(&placed, b"my work")?;
-    let status = sandbox.run(&["status"])?;
-    let stderr = text(&status.stderr)?;
-    assert!(stderr.contains("fetchloom sync --force"), "{stderr}");
-    let synced = sandbox.run(&["sync"])?;
-    let stderr = text(&synced.stderr)?;
-    assert!(stderr.contains("1 file left unchanged"), "{stderr}");
-    assert!(
-        !stderr.contains("all pinned files are in place"),
-        "{stderr}"
-    );
-    assert_eq!(fs::read(placed)?, b"my work");
-    Ok(())
-}
-
-#[test]
-fn status_reports_datasets_removed_from_the_manifest() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let clone = clone(&sandbox, "removed")?;
-    fs::write(clone.join("data.toml"), "[datasets]\n")?;
-    let before = fs::read(clone.join("data.lock"))?;
-    let output = sandbox.command_in(&clone, &["status"]).output()?;
-    assert!(output.status.success());
-    let stdout = text(&output.stdout)?;
-    assert!(
-        stdout.contains(
-            "    Removed iris · not in data.toml, so `fetchloom sync` takes it out of data.lock\n"
-        ),
-        "{stdout}"
-    );
-    let stderr = text(&output.stderr)?;
-    assert!(!stderr.contains("everything matches"), "{stderr}");
-    let output = sandbox.command_in(&clone, &["--json", "status"]).output()?;
-    let report = json(&output)?;
-    assert_eq!(report["result"]["removed"], serde_json::json!(["iris"]));
-    assert_eq!(report["result"]["unlocked"], serde_json::json!([]));
-    assert_eq!(report["work"]["requests"], 0);
-    let brief = sandbox.command_in(&clone, &[]).output()?;
-    assert!(!text(&brief.stderr)?.contains("everything matches"));
-    assert_eq!(fs::read(clone.join("data.lock"))?, before);
-    Ok(())
-}
-
-/// a project whose data.lock pins 25 files in data/set/a, one each in data/set/b and c and 25 in
-/// data/set/d, with only b's in place and a person's own files at d's paths, for status to list.
-fn many_differences(sandbox: &Sandbox) -> Result {
-    use std::fmt::Write as _;
-
-    let mut lock = String::from(
-        "version = 1\n\n[[dataset]]\nname = 'set'\nref = 'zenodo:2'\nspec = ''\nresolved = 'zenodo:2'\nlocked = '2026-01-01T00:00:00Z'\n",
-    );
-    for (path, sha256) in (0..25)
-        .map(|index| (format!("a/file{index:02}.csv"), "0".repeat(64)))
-        .chain(std::iter::once((
-            "b/kept.csv".to_owned(),
-            sha256_hex(b"kept"),
-        )))
-        .chain(std::iter::once(("c/only.csv".to_owned(), "1".repeat(64))))
-        .chain((0..25).map(|index| (format!("d/other{index:02}.csv"), "2".repeat(64))))
-    {
-        writeln!(
-            lock,
-            "\n[[dataset.files]]\npath = '{path}'\nsize = 4\nsha256 = '{sha256}'\nurl = 'https://example.org/{path}'"
-        )?;
-    }
-    fs::write(
-        sandbox.work().join("data.toml"),
-        "[datasets.set]\nref = 'zenodo:2'\n",
-    )?;
-    fs::write(sandbox.work().join("data.lock"), lock)?;
-    let data = sandbox.work().join("data");
-    fs::create_dir_all(data.join("set").join("b"))?;
-    fs::write(data.join("set").join("b").join("kept.csv"), b"kept")?;
-    fs::create_dir_all(data.join("set").join("d"))?;
-    for index in 0..25 {
-        fs::write(
-            data.join("set")
-                .join("d")
-                .join(format!("other{index:02}.csv")),
-            b"keep",
-        )?;
-    }
-    Ok(())
-}
-
-/// a pipe or a file gets every row, as `git status` gives them, so grep finds each path.
-#[test]
-fn status_lists_every_row_for_a_script() -> Result {
-    let sandbox = Sandbox::new()?;
-    many_differences(&sandbox)?;
-    let output = sandbox.run(&["--offline", "status"])?;
-    let stdout = text(&output.stdout)?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    assert_eq!(stdout.matches("    Missing data/set/a/file").count(), 25);
-    assert_eq!(stdout.matches("  Untracked data/set/d/other").count(), 25);
-    assert!(!stdout.contains(" more"), "{stdout}");
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn status_at_a_terminal_names_a_gone_folder_once_and_caps_each_kind() -> Result {
-    let sandbox = Sandbox::new()?;
-    many_differences(&sandbox)?;
-    let Some(screen) = sandbox.on_a_terminal(&["--offline", "status"])? else {
-        return Ok(());
-    };
-    assert!(
-        screen.contains("    Missing data/set/a/ · 25 files\n"),
-        "{screen}"
-    );
-    assert!(!screen.contains("file00.csv"), "{screen}");
-    // a folder that held one file is named by that file
-    assert!(
-        screen.contains("    Missing data/set/c/only.csv\n"),
-        "{screen}"
-    );
-    assert!(
-        screen.contains(
-            "  Untracked data/set/d/other19.csv · holds other bytes than data.lock pins\n"
-        ),
-        "{screen}"
-    );
-    assert!(!screen.contains("other20.csv"), "{screen}");
-    assert!(
-        screen.contains("            and 5 more · `fetchloom status | less` shows all\n"),
-        "{screen}"
-    );
-    // b/kept.csv holds the pinned bytes, which is no difference
-    assert!(
-        screen.contains(
-            "   In place 1 file already holds the pinned bytes; `fetchloom sync` records it as placed\n"
-        ),
-        "{screen}"
-    );
-    assert!(screen.contains("Found 52 differences"), "{screen}");
-    Ok(())
-}
-
-#[test]
-fn status_keeps_all_differences_in_json() -> Result {
-    use std::fmt::Write as _;
-
-    let sandbox = Sandbox::new()?;
-    let manifest = "[datasets.new]\nref = 'zenodo:1'\n[datasets.set]\nref = 'zenodo:2'\n";
-    fs::write(sandbox.work().join("data.toml"), manifest)?;
-    let mut lock = String::from("version = 1\n");
-    for (name, reference) in [("old", "zenodo:1"), ("set", "zenodo:2")] {
-        writeln!(
-            lock,
-            "\n[[dataset]]\nname = '{name}'\nref = '{reference}'\nspec = ''\nresolved = '{reference}'\nlocked = '2026-01-01T00:00:00Z'"
-        )?;
-        if name == "set" {
-            for index in 0..25 {
-                writeln!(
-                    lock,
-                    "\n[[dataset.files]]\npath = 'file{index:02}.csv'\nsize = 1\nsha256 = '{}'\nurl = 'https://example.org/{index}.csv'",
-                    "0".repeat(64)
-                )?;
-                writeln!(
-                    lock,
-                    "\n[[dataset.files]]\npath = 'other{index:02}.csv'\nsize = 4\nsha256 = '{}'\nurl = 'https://example.org/other{index}.csv'",
-                    "2".repeat(64)
-                )?;
-            }
-        } else {
-            writeln!(lock, "files = []")?;
-        }
-    }
-    fs::write(sandbox.work().join("data.lock"), &lock)?;
-    let set = sandbox.work().join("data").join("set");
-    fs::create_dir_all(&set)?;
-    for index in 0..25 {
-        fs::write(set.join(format!("other{index:02}.csv")), b"keep")?;
-    }
-    let output = sandbox.run(&["--offline", "status"])?;
-    let stdout = text(&output.stdout)?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(stdout.contains("Unlocked new"), "{stdout}");
-    assert!(
-        stdout.contains("Removed old · not in data.toml"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("Missing data/set/file24.csv"), "{stdout}");
-    assert!(stderr.contains("53 differences from data.lock"), "{stderr}");
-    let output = sandbox.run(&["--offline", "--json", "status"])?;
-    assert_eq!(output.status.code(), Some(0));
-    let document = json(&output)?;
-    assert_eq!(
-        document["result"]["missing"]
-            .as_array()
-            .ok_or("missing is not an array")?
-            .len(),
-        25
-    );
-    assert_eq!(document["result"]["missing"][24], "data/set/file24.csv");
-    assert_eq!(
-        document["result"]["untracked"]
-            .as_array()
-            .ok_or("untracked is not an array")?
-            .len(),
-        25
-    );
-    assert_eq!(document["result"]["removed"], serde_json::json!(["old"]));
-    assert_eq!(document["work"]["requests"], 0);
-    assert_eq!(
-        fs::read_to_string(sandbox.work().join("data.toml"))?,
-        manifest
-    );
-    assert_eq!(fs::read_to_string(sandbox.work().join("data.lock"))?, lock);
-    assert!(!sandbox.work().join(".fetchloom").exists());
-    assert_eq!(fs::read(set.join("other24.csv"))?, b"keep");
     Ok(())
 }
 
@@ -2450,29 +1772,6 @@ fn equal_untracked_read_only_files_get_the_requested_writable_copy() -> Result {
     assert!(status.status.success(), "{}", text(&status.stdout)?);
     assert_eq!(json(&status)?["result"]["outdated"], serde_json::json!([]));
     assert_eq!(server.requests().len(), 1);
-    Ok(())
-}
-
-#[test]
-fn sync_reuses_its_validated_plan() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let project = clone(&sandbox, "plan-once")?;
-    let trace = sandbox.work().join("sync.trace.json");
-    let output = sandbox
-        .command_in(&project, &["--json", "--offline", "sync"])
-        .env("FETCHLOOM_TRACE", &trace)
-        .output()?;
-    assert!(output.status.success(), "{}", text(&output.stdout)?);
-    let events: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&trace)?)?;
-    let plans = events
-        .iter()
-        .filter(|event| event["ph"] == "B" && event["name"] == "plan")
-        .count();
-    assert_eq!(plans, 1);
-    assert_eq!(fs::read(project.join("data/iris/iris.csv"))?, IRIS);
-    assert_eq!(json(&output)?["work"]["requests"], 0);
     Ok(())
 }
 
@@ -2551,40 +1850,6 @@ fn prepared_downloads_validate_late_links_before_any_transfer() -> Result {
     Ok(())
 }
 
-#[test]
-fn path_and_status_refuse_case_collisions_before_reporting_locations() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let project = clone(&sandbox, "case-clash")?;
-    let path = project.join("data.lock");
-    let lock = fs::read_to_string(&path)?;
-    let row = lock
-        .lines()
-        .find(|line| line.starts_with("  { path = "))
-        .ok_or("no locked file")?;
-    let other = row.replacen("iris.csv", "IRIS.csv", 1);
-    fs::write(&path, lock.replace(row, &format!("{other}\n{row}")))?;
-    for args in [
-        &["status"][..],
-        &["path", "iris"],
-        &["path", "iris/iris.csv"],
-    ] {
-        let output = sandbox
-            .command_in(&project, &["--json", "--offline"])
-            .args(args)
-            .output()?;
-        assert_eq!(output.status.code(), Some(50), "{}", text(&output.stdout)?);
-        let document = json(&output)?;
-        assert_eq!(document["errors"][0]["kind"], "project.invalid");
-        assert_eq!(document["work"]["requests"], 0);
-        assert!(!project.join("data").exists());
-        assert!(!project.join(".fetchloom").exists());
-    }
-    assert_eq!(server.requests().len(), 1);
-    Ok(())
-}
-
 /// `data_dir` cannot lead out of the project, so the help never suggests setting it: a link
 /// to a folder no `data_links` entry holds gets the command that lists the folder.
 #[cfg(unix)]
@@ -2607,31 +1872,6 @@ fn a_linked_data_folder_is_refused_with_advice_that_works() -> Result {
         "{help}"
     );
     assert_eq!(fs::read_dir(&elsewhere)?.count(), 0);
-    Ok(())
-}
-
-/// the survey of a data folder reached through a link stops before it reads anything there, so
-/// status names no file of the folder the link leads to.
-#[cfg(unix)]
-#[test]
-fn status_reads_nothing_through_a_linked_data_folder() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let data = sandbox.work().join("data");
-    crate::support::delete_folder(&data)?;
-    let elsewhere = sandbox.folder("elsewhere")?;
-    fs::create_dir_all(elsewhere.join("iris"))?;
-    fs::write(elsewhere.join("iris").join("secret.txt"), "not yours\n")?;
-    std::os::unix::fs::symlink(&elsewhere, &data)?;
-    let output = sandbox.run(&["--json", "status"])?;
-    let document = json(&output)?;
-    assert_eq!(output.status.code(), Some(50), "{document}");
-    assert_eq!(
-        document["errors"][0]["kind"], "project.invalid",
-        "{document}"
-    );
-    assert!(!document.to_string().contains("secret.txt"), "{document}");
     Ok(())
 }
 
@@ -2862,115 +2102,6 @@ fn an_owner_record_too_large_to_be_one_is_removed_and_told_plainly() -> Result {
     Ok(())
 }
 
-/// a folder this test cannot write stands in for a full disk.
-#[cfg(unix)]
-#[test]
-fn a_sync_that_cannot_save_what_it_placed_names_the_file() -> Result {
-    use std::os::unix::fs::PermissionsExt;
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    delete(&sandbox.work().join("data/iris/iris.csv"))?;
-    let own = sandbox.work().join(".fetchloom");
-    fs::set_permissions(&own, fs::Permissions::from_mode(0o555))?;
-    // a user who may write anywhere, such as root, cannot show this
-    if fs::write(own.join("probe"), b"").is_ok() {
-        fs::remove_file(own.join("probe"))?;
-        fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
-        return crate::support::skipped("unprivileged", "root ignores file permissions");
-    }
-    let output = sandbox.run(&["sync"]);
-    fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
-    let output = output?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(50), "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "error: could not save the list of placed files in {}: permission was denied",
-            own.join("state").display()
-        )),
-        "{stderr}"
-    );
-    Ok(())
-}
-
-/// the owner record only tells a waiting command who holds the project, and the state here would
-/// only note files hashed as unchanged. an unwritable folder stands in for a full disk.
-#[cfg(unix)]
-#[test]
-fn a_sync_that_cannot_write_the_owner_record_still_works() -> Result {
-    use std::os::unix::fs::PermissionsExt;
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let own = sandbox.work().join(".fetchloom");
-    // the state as new as the file it records, as a coarse clock leaves them, so sync hashes the
-    // file and would settle it
-    let placed = fs::metadata(sandbox.work().join("data/iris/iris.csv"))?.modified()?;
-    fs::File::options()
-        .write(true)
-        .open(own.join("state"))?
-        .set_times(fs::FileTimes::new().set_modified(placed))?;
-    fs::set_permissions(&own, fs::Permissions::from_mode(0o555))?;
-    // a user who may write anywhere, such as root, cannot show this
-    if fs::write(own.join("probe"), b"").is_ok() {
-        fs::remove_file(own.join("probe"))?;
-        fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
-        return crate::support::skipped("unprivileged", "root ignores file permissions");
-    }
-    let output = sandbox.run(&["sync"]);
-    let blocked = sandbox.run(&["--json", "sync"]);
-    fs::set_permissions(&own, fs::Permissions::from_mode(0o755))?;
-    let (output, blocked) = (output?, blocked?);
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains("nothing to do"), "{stderr}");
-    assert_eq!(blocked.status.code(), Some(0), "{}", text(&blocked.stdout)?);
-    let left: Vec<String> = fs::read_dir(&own)?
-        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-        .collect::<std::io::Result<_>>()?;
-    assert!(
-        !left.iter().any(|name| name.starts_with("owner")),
-        "{left:?}"
-    );
-    Ok(())
-}
-
-/// naming what was pinned makes a typo in data.toml that pins an unrelated record stand out.
-#[test]
-fn a_first_pin_by_lock_or_sync_gets_a_line_of_its_own() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let manifest = sandbox.work().join("data.toml");
-    for (command, name) in [("lock", "cows"), ("sync", "hens")] {
-        let other = Server::start(
-            &format!("/files/{name}.csv"),
-            vec![file(b"cow\nbess\n", "\"c1\"")],
-        )?;
-        sandbox.allow(&other.url);
-        let updated = format!(
-            "{}\n[datasets.{name}]\nref = \"{}\"\n",
-            fs::read_to_string(&manifest)?,
-            other.url
-        );
-        fs::write(&manifest, updated)?;
-        let output = sandbox.run(&[command])?;
-        let stderr = text(&output.stderr)?;
-        assert_eq!(output.status.code(), Some(0), "{stderr}");
-        let line = format!(
-            "     Pinned {name}, new in data.lock: {} · 1 file · 9 B\n",
-            other.url
-        );
-        assert!(stderr.contains(&line), "{command}: {stderr}");
-        assert!(
-            !stderr.contains(&format!("Locked {name}")),
-            "{command}: {stderr}"
-        );
-    }
-    Ok(())
-}
-
 /// a pin counts as changed when it is new, pins other data or is gone.
 #[test]
 fn json_names_the_datasets_whose_pins_changed() -> Result {
@@ -3011,51 +2142,6 @@ fn json_names_the_datasets_whose_pins_changed() -> Result {
     );
     let unchanged = json(&sandbox.run(&["--json", "sync"])?)?;
     assert_eq!(unchanged["result"]["datasets"], serde_json::json!([]));
-    Ok(())
-}
-
-/// a link no checksum pins is a file to fetch, not a change, since only its bytes can tell.
-#[test]
-fn lock_dry_run_tells_what_would_change_and_writes_nothing() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let cows = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
-    sandbox.allow(&cows.url);
-    let manifest = sandbox.work().join("data.toml");
-    let updated = format!(
-        "{}\n[datasets.cows]\nref = \"{}\"\n",
-        fs::read_to_string(&manifest)?,
-        cows.url
-    );
-    fs::write(&manifest, updated)?;
-    let lock = fs::read(sandbox.work().join("data.lock"))?;
-    let output = sandbox.run(&["lock", "--upgrade", "--dry-run"])?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(0), "{stderr}");
-    assert!(
-        stderr.contains("  Would pin cows, new in data.lock:"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("Would fetch iris/iris.csv"), "{stderr}");
-    assert!(!stderr.contains("upgrade iris"), "{stderr}");
-    assert!(stderr.contains("dry run, nothing was changed"), "{stderr}");
-    let document = json(&sandbox.run(&["--json", "lock", "--upgrade", "-n"])?)?;
-    let result = &document["result"];
-    assert_eq!(result["dry_run"], true, "{document}");
-    assert_eq!(result["lock_changed"], true);
-    assert_eq!(result["datasets"], serde_json::json!(["cows"]));
-    assert_eq!(result["placement"], serde_json::Value::Null);
-    assert_eq!(
-        result["changes"]["download"],
-        serde_json::json!([
-            { "path": "cows/cows.csv", "size": null },
-            { "path": "iris/iris.csv", "size": null },
-        ])
-    );
-    assert_eq!(fs::read(sandbox.work().join("data.lock"))?, lock);
-    assert_eq!(server.requests().len(), 1, "only the first add downloads");
-    assert_eq!(cows.requests().len(), 0);
     Ok(())
 }
 
@@ -3106,79 +2192,6 @@ pub(crate) fn told_a_stop_kept_or_not<'s>(
         }
         _ => Err(format!("stderr does not end with the stop's lines: {stderr}").into()),
     }
-}
-
-/// the sync here writes neither data.lock nor data/ until every file is in.
-#[cfg(unix)]
-#[test]
-fn a_stopped_sync_says_so_in_a_plain_line() -> Result {
-    let sandbox = Sandbox::new()?;
-    let slow = Server::held_file("/files/cows.csv")?;
-    sandbox.allow(&slow.url);
-    fs::write(
-        sandbox.work().join("data.toml"),
-        format!("[datasets.cows]\nref = \"{}\"\n", slow.url),
-    )?;
-    let running = Running::start(&mut sandbox.command(&["sync"]))?;
-    wait_until(
-        "bytes to arrive",
-        || Ok(partial_bytes(&sandbox.cache()) > 0),
-    )?;
-    running.interrupt()?;
-    let output = running.finish()?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(130), "{stderr}");
-    let kept = told_a_stop(
-        &stderr,
-        "    Stopped while talking to 127.0.0.1, so nothing changed",
-    )?;
-    assert!(kept.starts_with("            the "), "{stderr}");
-    assert!(!sandbox.work().join("data.lock").exists(), "{stderr}");
-    Ok(())
-}
-
-/// a scheduler sends a SIGTERM to a job it ends, and `--json` still gets its one document.
-#[cfg(unix)]
-#[test]
-fn a_sigterm_stops_a_sync_as_a_first_ctrl_c_does() -> Result {
-    for args in [&["sync"][..], &["--json", "sync"]] {
-        let sandbox = Sandbox::new()?;
-        let slow = Server::held_file("/files/cows.csv")?;
-        sandbox.allow(&slow.url);
-        fs::write(
-            sandbox.work().join("data.toml"),
-            format!("[datasets.cows]\nref = \"{}\"\n", slow.url),
-        )?;
-        let running = Running::start(&mut sandbox.command(args))?;
-        wait_until(
-            "bytes to arrive",
-            || Ok(partial_bytes(&sandbox.cache()) > 0),
-        )?;
-        running.signal("-TERM")?;
-        let output = running.finish()?;
-        let stderr = text(&output.stderr)?;
-        assert_eq!(output.status.code(), Some(130), "{args:?}: {stderr}");
-        if args[0] == "--json" {
-            let document = json(&output)?;
-            assert_eq!(document["errors"][0]["kind"], "interrupted", "{document}");
-            assert_eq!(
-                document["errors"][0]["message"],
-                "stopped by a SIGTERM while talking to 127.0.0.1, so nothing changed",
-                "{document}"
-            );
-        } else {
-            let told: Vec<&str> = stderr.lines().collect();
-            for line in [
-                "   Stopping (a second SIGTERM quits at once)",
-                "    Stopped by a SIGTERM while talking to 127.0.0.1, so nothing changed",
-            ] {
-                assert!(told.contains(&line), "{line:?} in\n{stderr}");
-            }
-            assert!(!stderr.contains("error:"), "{stderr}");
-        }
-        assert!(!sandbox.work().join("data.lock").exists(), "{args:?}");
-    }
-    Ok(())
 }
 
 /// the next sync goes on from all of them, so the stop names their total.
@@ -3282,105 +2295,6 @@ fn a_cancel_at_a_question_stops_the_other_downloads() -> Result {
     Ok(())
 }
 
-/// a sync places files only once all are in the cache, so a fresh clone's stop changes nothing.
-#[cfg(unix)]
-#[test]
-fn a_sync_stopped_while_it_downloads_pinned_files_says_nothing_changed() -> Result {
-    let sandbox = Sandbox::new()?;
-    let body: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
-    let site = crate::support::Ranged::start("/files/cows.csv", body, 0)?;
-    sandbox.allow(&site.url);
-    let work = sandbox.work();
-    fs::write(
-        work.join("data.toml"),
-        format!("[datasets.cows]\nref = \"{}\"\n", site.url),
-    )?;
-    let locked = sandbox.run(&["lock"])?;
-    assert!(locked.status.success(), "{}", text(&locked.stderr)?);
-    let lock = fs::read_to_string(work.join("data.lock"))?;
-    site.pace(64 * 1024);
-    let asked = site.requests().len();
-    // a cache without the file, as on another machine
-    let cache = sandbox.folder("another cache")?;
-    let mut sync = sandbox.command(&["sync"]);
-    sync.env("FETCHLOOM_CACHE", &cache);
-    let running = Running::start(&mut sync)?;
-    // the paced answer takes 16 s, so a stop once the sync asks for it lands mid-download; its
-    // first bytes reach the disk only with a whole write batch, seconds in
-    wait_until("the sync to ask for the file", || {
-        Ok(site.requests().len() > asked)
-    })?;
-    running.interrupt()?;
-    let output = running.finish()?;
-    let stderr = text(&output.stderr)?;
-    assert_eq!(output.status.code(), Some(130), "{stderr}");
-    told_a_stop_kept_or_not(
-        &stderr,
-        "    Stopped while talking to 127.0.0.1, so nothing changed",
-    )?;
-    assert_eq!(fs::read_to_string(work.join("data.lock"))?, lock);
-    assert!(!work.join("data/cows").exists(), "{stderr}");
-    Ok(())
-}
-
-/// the sync asks only after it brings data.lock in line with data.toml, which may write it.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_cancelled_download_of_a_sync_says_nothing_changed_only_when_so() -> Result {
-    let sandbox = Sandbox::new()?;
-    let work = sandbox.work();
-    let large = Server::start("/files/huge.bin", vec![file(b"eleven byte", "\"h\"")])?;
-    let cows = Server::start("/files/cows.csv", vec![file(b"cow\n", "\"c\"")])?;
-    for (server, name) in [(&large, "huge"), (&cows, "cows")] {
-        sandbox.allow(&server.url);
-        let output = sandbox.run(&["add", &server.url, "--as", name])?;
-        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    }
-    // data.lock now pins 2 GiB of other bytes for the file, which the cache does not hold, so
-    // placing it again asks first
-    let pinned = fs::read_to_string(work.join("data.lock"))?;
-    let grown = pinned
-        .replace("size = 11,", "size = 2147483648,")
-        .replace(&sha256_hex(b"eleven byte"), &sha256_hex(b"two gibibytes"));
-    assert_eq!(grown.matches("2147483648").count(), 1, "{grown}");
-    assert!(grown.contains(&sha256_hex(b"two gibibytes")), "{grown}");
-    fs::write(work.join("data.lock"), &grown)?;
-    delete(&work.join("data/huge/huge.bin"))?;
-    let mut sync = sandbox.command(&["sync"]);
-    sync.env("FETCHLOOM_ASK_ABOVE", "1G");
-    let question = "download 1 file (2.0 GiB)?";
-    let Some((exit, screen)) = crate::support::typed(&work, &sync, "", question, "n\r")? else {
-        return Ok(());
-    };
-    assert_eq!(exit, Some(1), "{screen}");
-    assert!(
-        screen.contains("  Cancelled the download of 1 file (2.0 GiB), so nothing changed\n"),
-        "{screen}"
-    );
-    assert_eq!(fs::read_to_string(work.join("data.lock"))?, grown);
-    // with cows gone from data.toml, the sync writes data.lock before it asks
-    let manifest = fs::read_to_string(work.join("data.toml"))?;
-    let kept: Vec<&str> = manifest
-        .split("\n\n")
-        .filter(|table| !table.starts_with("[datasets.cows]"))
-        .collect();
-    fs::write(work.join("data.toml"), kept.join("\n\n"))?;
-    let Some((exit, screen)) = crate::support::typed(&work, &sync, "", question, "n\r")? else {
-        return Ok(());
-    };
-    assert_eq!(exit, Some(1), "{screen}");
-    assert!(
-        screen.contains("  Cancelled the download of 1 file (2.0 GiB)\n"),
-        "{screen}"
-    );
-    assert!(!screen.contains("nothing changed"), "{screen}");
-    assert!(
-        !fs::read_to_string(work.join("data.lock"))?.contains("cows"),
-        "{screen}"
-    );
-    Ok(())
-}
-
 /// sets every folder and file under `root` read-only, or writable again, as a checkout on a
 /// read-only mount or owned by another user is.
 #[cfg(unix)]
@@ -3447,102 +2361,6 @@ fn a_folder_in_place_of_a_file_fetchloom_keeps_is_named_with_the_fix() -> Result
     Ok(())
 }
 
-/// a job often syncs before it reads, on a checkout it may not write.
-#[cfg(unix)]
-#[test]
-fn a_read_only_project_with_nothing_to_do_syncs() -> Result {
-    if rustix::process::geteuid().is_root() {
-        return crate::support::skipped("unprivileged", "root ignores file permissions");
-    }
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    // a sync right after placing, as a fast machine or an image build runs it, finds file times
-    // no older than its state's, so it hashes them before trusting them
-    fs::File::options()
-        .write(true)
-        .open(sandbox.work().join(".fetchloom/state"))?
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_hours(24))?;
-    let fresh = clone(&sandbox, "fresh")?;
-    writable(&sandbox.work(), false)?;
-    writable(&fresh, false)?;
-    let settled = sandbox.run(&["--json", "sync"]);
-    let locked = sandbox.run(&["sync", "--locked"]);
-    let unsynced = sandbox.command_in(&fresh, &["--json", "sync"]).output();
-    // a container's image may hold the cache read-only as well
-    writable(&sandbox.cache(), false)?;
-    let sealed = sandbox.run(&["sync"]);
-    writable(&sandbox.cache(), true)?;
-    writable(&sandbox.work(), true)?;
-    writable(&fresh, true)?;
-    let settled = settled?;
-    assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
-    let sealed = sealed?;
-    assert_eq!(sealed.status.code(), Some(0), "{}", text(&sealed.stderr)?);
-    let document = json(&settled)?;
-    assert_eq!(document["result"]["lock_changed"], false);
-    assert_eq!(document["result"]["placement"]["unchanged"], 1);
-    let locked = locked?;
-    assert_eq!(locked.status.code(), Some(0), "{}", text(&locked.stderr)?);
-    assert!(
-        text(&locked.stderr)?.contains("all pinned files are in place"),
-        "{}",
-        text(&locked.stderr)?
-    );
-    // a clone never synced would place files, so it needs the hold it cannot take
-    let unsynced = unsynced?;
-    assert_eq!(
-        unsynced.status.code(),
-        Some(50),
-        "{}",
-        text(&unsynced.stderr)?
-    );
-    assert_eq!(
-        json(&unsynced)?["errors"][0]["message"],
-        format!(
-            "could not create {}: the project folder {} is read-only",
-            fresh.join(".fetchloom").display(),
-            fresh.display()
-        )
-    );
-    Ok(())
-}
-
-/// a synced checkout that must place a file again, on a mount it may not write, names the folder
-/// it cannot write, as one never synced does.
-#[cfg(unix)]
-#[test]
-fn a_read_only_synced_project_that_must_write_names_its_folder() -> Result {
-    if rustix::process::geteuid().is_root() {
-        return crate::support::skipped("unprivileged", "root ignores file permissions");
-    }
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let work = sandbox.work();
-    delete(&work.join("data").join("iris").join("iris.csv"))?;
-    writable(&work, false)?;
-    let output = sandbox.run(&["--json", "sync"]);
-    writable(&work, true)?;
-    let output = output?;
-    assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
-    let error = &json(&output)?["errors"][0];
-    assert_eq!(
-        error["message"],
-        format!(
-            "could not lock the project with {}: the project folder {} is read-only",
-            work.join(".fetchloom").join("lock").display(),
-            work.display()
-        ),
-        "{error}"
-    );
-    assert_eq!(
-        error["help"],
-        "make that folder writable for you, then run `fetchloom --json sync` again"
-    );
-    Ok(())
-}
-
 /// an add places what it adds alone, and a project settled before it stays settled, so a sync
 /// on a checkout it may not write has nothing to do.
 #[cfg(unix)]
@@ -3563,167 +2381,6 @@ fn an_add_leaves_a_settled_project_settled() -> Result {
     writable(&sandbox.work(), true)?;
     let settled = settled?;
     assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
-    Ok(())
-}
-
-/// each download fits on its own, so only their sum shows the shortfall.
-#[test]
-fn a_sync_the_cache_disk_cannot_hold_asks_once_before_downloading() -> Result {
-    let sandbox = Sandbox::new()?;
-    // two different files, as the cache keeps identical ones once
-    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
-    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
-    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
-    for server in [&first, &second] {
-        let output = sandbox.run(&["add", &server.url])?;
-        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    }
-    let fresh = clone(&sandbox, "fresh")?;
-    let empty = sandbox.folder("empty-cache")?;
-    let output = sandbox
-        .command_in(&fresh, &["--json", "sync"])
-        .env("FETCHLOOM_CACHE", &empty)
-        .env("FETCHLOOM_TEST_FREE", "1500")
-        .output()?;
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
-    let document = json(&output)?;
-    assert_eq!(document["errors"][0]["kind"], "unconfirmed");
-    assert_eq!(
-        document["errors"][0]["message"],
-        format!(
-            "this sync needs at least 2.0 KiB on the disk holding the cache at {}, which has 1.5 KiB free",
-            empty.display()
-        )
-    );
-    assert_eq!(document["work"]["bytes_down"], 0);
-    assert!(!fresh.join("data").join("one").exists());
-    Ok(())
-}
-
-/// `--yes` still checks the room, and says so when it may run short, but goes on: free space is
-/// only an estimate on network disks and under quotas.
-#[test]
-fn a_sync_told_yes_warns_of_too_little_room_and_goes_on() -> Result {
-    let sandbox = Sandbox::new()?;
-    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
-    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
-    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
-    for server in [&first, &second] {
-        sandbox.allow(&server.url);
-        let output = sandbox.run(&["add", &server.url])?;
-        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    }
-    let fresh = clone(&sandbox, "fresh")?;
-    let empty = sandbox.folder("empty-cache")?;
-    let output = sandbox
-        .command_in(&fresh, &["--json", "sync", "--yes"])
-        .env("FETCHLOOM_CACHE", &empty)
-        .env("FETCHLOOM_TEST_FREE", "1500")
-        .output()?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    let document = json(&output)?;
-    assert_eq!(
-        crate::support::warning(&document, "space.short")["message"],
-        format!(
-            "this sync needs at least 2.0 KiB on the disk holding the cache at {}, which has 1.5 KiB free",
-            empty.display()
-        ),
-        "{document}"
-    );
-    assert!(fresh.join("data").join("one").exists());
-    Ok(())
-}
-
-/// a sync whose downloads take the cache past `cache_budget` is stopped like one short of room
-/// when no one can answer, saying what frees room, and goes on with a warning under `--yes`.
-/// `fetchloom cache` holds the cache's files against the budget.
-#[test]
-fn a_sync_past_the_cache_budget_stops_without_yes_and_warns_with_it() -> Result {
-    let sandbox = Sandbox::new()?;
-    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
-    let first = Server::start("/one.bin", vec![file(&one, "\"a\""), file(&one, "\"a\"")])?;
-    let second = Server::start("/two.bin", vec![file(&two, "\"b\""), file(&two, "\"b\"")])?;
-    for server in [&first, &second] {
-        sandbox.allow(&server.url);
-        let output = sandbox.run(&["add", &server.url])?;
-        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    }
-    let fresh = clone(&sandbox, "fresh")?;
-    let cache = sandbox.folder("budget-cache")?;
-    let run = |args: &[&str]| {
-        sandbox
-            .command_in(&fresh, args)
-            .env("FETCHLOOM_CACHE", &cache)
-            .env("FETCHLOOM_CACHE_BUDGET", "1.5K")
-            .output()
-    };
-    let output = run(&["sync", "one"])?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-
-    let output = run(&["--json", "sync"])?;
-    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
-    let document = json(&output)?;
-    let error = &document["errors"][0];
-    assert_eq!(error["kind"], "unconfirmed", "{document}");
-    // the cache holds one as its disk stores it, in whole blocks, and two adds its bytes
-    let message = error["message"].as_str().unwrap_or_default();
-    assert!(
-        message.starts_with("this sync would bring the cache to ")
-            && message.ends_with(", past the 1.5 KiB cache_budget"),
-        "{document}"
-    );
-    assert_eq!(
-        error["details"],
-        serde_json::json!([
-            "`fetchloom cache gc` would free nothing now",
-            "this project's largest datasets are one (1.0 KiB) and two (1.0 KiB)"
-        ])
-    );
-    assert_eq!(document["work"]["bytes_down"], 0);
-    assert!(!fresh.join("data").join("two").exists());
-    // the variable wins over the settings file, so a budget it sets is raised there
-    let help = error["help"].as_str().unwrap_or_default();
-    assert!(
-        help.contains(", or raise FETCHLOOM_CACHE_BUDGET, then "),
-        "{help}"
-    );
-    let set = sandbox.run(&["settings", "set", "cache_budget", "1.5K"])?;
-    assert_eq!(set.status.code(), Some(0), "{}", text(&set.stderr)?);
-    let output = sandbox
-        .command_in(&fresh, &["--json", "sync"])
-        .env("FETCHLOOM_CACHE", &cache)
-        .output()?;
-    let document = json(&output)?;
-    let help = document["errors"][0]["help"].as_str().unwrap_or_default();
-    assert!(
-        help.contains(", or raise the budget with `fetchloom settings set cache_budget <size>`"),
-        "{document}"
-    );
-
-    let output = run(&["--json", "sync", "--yes"])?;
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    let document = json(&output)?;
-    let warned = crate::support::warning(&document, "cache.over_budget")["message"].to_string();
-    assert!(
-        warned.contains("this sync brings the cache to ")
-            && warned.contains(", past the 1.5 KiB cache_budget"),
-        "{document}"
-    );
-    assert!(fresh.join("data").join("two").exists());
-
-    let info = json(&run(&["--json", "cache"])?)?;
-    assert_eq!(info["result"]["budget"], 1536, "{info}");
-    assert_eq!(info["result"]["bytes"], 2048, "{info}");
-    // a disk stores each file in whole blocks, so the files take at least their bytes there
-    if cfg!(unix) {
-        assert!(info["result"]["on_disk"].as_u64() >= Some(2048), "{info}");
-    }
-    let told = text(&run(&["cache"])?.stderr)?;
-    assert!(
-        told.contains(" of 1.5 KiB used \u{b7} ")
-            && told.contains(" past it, so a sync that downloads more asks first\n"),
-        "{told}"
-    );
     Ok(())
 }
 
@@ -3878,104 +2535,6 @@ fn a_download_that_needs_a_yes_is_told_only_once_it_starts() -> Result {
     Ok(())
 }
 
-/// a sync that cannot get one dataset's files still places the datasets whose files are all on
-/// this machine, of all or of those named, and its error names the one that waits; `--json` gives
-/// both in its result too.
-#[test]
-fn a_sync_that_lacks_some_files_places_the_datasets_it_has_whole() -> Result {
-    let sandbox = Sandbox::new()?;
-    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
-    let first = Server::start("/one.bin", vec![file(&one, "\"a\"")])?;
-    let second = Server::start("/two.bin", vec![file(&two, "\"b\"")])?;
-    for server in [&first, &second] {
-        sandbox.allow(&server.url);
-        let output = sandbox.run(&["add", &server.url])?;
-        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    }
-    let hex = sha256_hex(&two);
-    delete(
-        &sandbox
-            .cache()
-            .join("objects")
-            .join(&hex[..2])
-            .join(&hex[2..]),
-    )?;
-    for (name, args) in [
-        ("fresh", &["--json", "sync", "--offline"][..]),
-        ("named", &["--json", "sync", "one", "two", "--offline"]),
-    ] {
-        let fresh = clone(&sandbox, name)?;
-        let output = sandbox.command_in(&fresh, args).output()?;
-        let document = json(&output)?;
-        assert_eq!(output.status.code(), Some(20), "{document}");
-        assert_eq!(
-            document["errors"][0]["kind"], "offline.missing",
-            "{document}"
-        );
-        assert_eq!(fs::read(fresh.join("data/one/one.bin"))?, one, "{document}");
-        assert!(!fresh.join("data/two").exists(), "{document}");
-        let details = document["errors"][0]["details"].to_string();
-        assert!(
-            details.contains("placed one, whose files are all on this machine")
-                && details.contains("two waits for files this run could not get"),
-            "{document}"
-        );
-        let result = &document["result"];
-        assert_eq!(result["datasets"], serde_json::json!(["one"]), "{document}");
-        assert_eq!(result["waiting"], serde_json::json!(["two"]), "{document}");
-        assert_eq!(result["placement"]["placed"], 1, "{document}");
-    }
-    Ok(())
-}
-
-/// a partial sync whose placing of the datasets the cache holds whole fails too says so beside the
-/// error that stopped the run, so the second failure is not a surprise of the next run.
-#[cfg(unix)]
-#[test]
-fn a_partial_sync_names_a_dataset_it_could_not_place_whole() -> Result {
-    use std::os::unix::fs::PermissionsExt;
-    if rustix::process::geteuid().is_root() {
-        return crate::support::skipped("unprivileged", "root ignores folder permissions");
-    }
-    let sandbox = Sandbox::new()?;
-    let (one, two) = (vec![b'x'; 1024], vec![b'y'; 1024]);
-    let first = Server::start("/one.bin", vec![file(&one, "\"a\"")])?;
-    let second = Server::start("/two.bin", vec![file(&two, "\"b\"")])?;
-    for server in [&first, &second] {
-        sandbox.allow(&server.url);
-        let output = sandbox.run(&["add", &server.url])?;
-        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    }
-    let hex = sha256_hex(&two);
-    delete(
-        &sandbox
-            .cache()
-            .join("objects")
-            .join(&hex[..2])
-            .join(&hex[2..]),
-    )?;
-    let fresh = clone(&sandbox, "fresh")?;
-    let refusing = fresh.join("data").join("one");
-    fs::create_dir_all(&refusing)?;
-    fs::set_permissions(&refusing, fs::Permissions::from_mode(0o555))?;
-    let output = sandbox
-        .command_in(&fresh, &["--json", "sync", "--offline"])
-        .output();
-    fs::set_permissions(&refusing, fs::Permissions::from_mode(0o755))?;
-    let document = json(&output?)?;
-    assert_eq!(
-        document["errors"][0]["kind"], "offline.missing",
-        "{document}"
-    );
-    let details = document["errors"][0]["details"].to_string();
-    assert!(
-        details.contains("could not place the datasets this machine has whole either")
-            && details.contains("one.bin"),
-        "{document}"
-    );
-    Ok(())
-}
-
 /// a `--json` sync of a fresh clone of the work folder's project, with an empty cache of its own.
 fn synced_fresh(sandbox: &Sandbox) -> Result<(std::path::PathBuf, std::process::Output)> {
     let fresh = clone(sandbox, "fresh")?;
@@ -3985,71 +2544,6 @@ fn synced_fresh(sandbox: &Sandbox) -> Result<(std::path::PathBuf, std::process::
         .env("FETCHLOOM_RETRIES", "0")
         .output()?;
     Ok((fresh, output))
-}
-
-/// the datasets a partial sync places whole come from the data folder as `--verify` checked it,
-/// so a copy whose bytes changed under the same size and time is put back there too.
-#[test]
-fn a_partial_sync_puts_back_what_verify_found_changed() -> Result {
-    let sandbox = Sandbox::new()?;
-    let one = Server::start("/one.csv", vec![file(b"one\n", "\"o\"")])?;
-    let two = Server::start("/two.csv", vec![file(b"two\n", "\"t\"")])?;
-    for server in [&one, &two] {
-        sandbox.allow(&server.url);
-    }
-    fs::write(
-        sandbox.work().join("data.toml"),
-        format!(
-            "[datasets.one]\nref = \"{}\"\ncopy = true\n\n[datasets.two]\nref = \"{}\"\ncopy = true\n",
-            one.url, two.url
-        ),
-    )?;
-    let synced = sandbox.run(&["sync"])?;
-    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
-    let state = sandbox.work().join(".fetchloom").join("state");
-    let placed = sandbox.work().join("data/one/one.csv");
-    let time = fs::metadata(&placed)?.modified()?;
-    // fat and exfat can give the state the time of the files written just before it. a sync then
-    // hashes them, and calls a change it finds an edit, which stays; a sync a tick later settles
-    // them, writing the state again, after which only --verify reads them
-    fs::File::options()
-        .write(true)
-        .open(&state)?
-        .set_modified(time)?;
-    sandbox.wait_for_a_later_time(time)?;
-    let settled = sandbox.run(&["sync"])?;
-    assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
-    fs::write(&placed, b"ONE\n")?;
-    fs::File::options()
-        .write(true)
-        .open(&placed)?
-        .set_modified(time)?;
-    // two waits: neither its file nor its bytes are on this machine
-    delete(&sandbox.work().join("data/two/two.csv"))?;
-    let hex = sha256_hex(b"two\n");
-    delete(
-        &sandbox
-            .cache()
-            .join("objects")
-            .join(&hex[..2])
-            .join(&hex[2..]),
-    )?;
-
-    let output = sandbox.run(&["--json", "sync", "--verify", "--offline"])?;
-    let document = json(&output)?;
-    assert_eq!(output.status.code(), Some(20), "{document}");
-    assert_eq!(
-        document["result"]["waiting"],
-        serde_json::json!(["two"]),
-        "{document}"
-    );
-    assert_eq!(fs::read(&placed)?, b"one\n", "{document}");
-    assert_eq!(
-        document["result"]["placement"]["restored"],
-        serde_json::json!(["data/one/one.csv"]),
-        "{document}"
-    );
-    Ok(())
 }
 
 /// an archive no source serves now fails before the other files download, and they still do.
@@ -4262,97 +2756,6 @@ fn an_exclude_that_left_out_a_listed_file_is_never_called_one_that_missed() -> R
     Ok(())
 }
 
-/// `lock --check` names the first pin, in data.lock's order, whose size is not that of its bytes:
-/// past an archive's members, beside a folder whose name starts the same, and with data.lock's
-/// rows swapped by hand.
-#[test]
-fn lock_check_names_the_first_wrong_size_in_lock_order() -> Result {
-    let sandbox = Sandbox::new()?;
-    for name in ["a", "a-b", "b"] {
-        let folder = sandbox.folder(name)?;
-        for row in 1..=3 {
-            fs::write(
-                folder.join(format!("f{row}.csv")),
-                format!("{name} {row}\n"),
-            )?;
-        }
-    }
-    let members: Vec<(String, Vec<u8>)> = (0..40)
-        .map(|member| {
-            (
-                format!("m{member:02}.txt"),
-                format!("{member}\n").into_bytes(),
-            )
-        })
-        .collect();
-    let members: Vec<(&str, &[u8])> = members
-        .iter()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
-        .collect();
-    let folder = sandbox.folder("a")?;
-    fs::write(folder.join("pack.zip"), zip_of(&members)?)?;
-    fs::write(folder.join("q.csv"), "past the members\n")?;
-    for name in ["a", "a-b", "b"] {
-        ok(&sandbox.run(&["add", &format!("../{name}")])?)?;
-    }
-    let lock = sandbox.work().join("data.lock");
-    let pinned = fs::read_to_string(&lock)?;
-    let row = |dataset: &str, file: &str| -> Result<String> {
-        let at = pinned
-            .find(&format!("name = \"{dataset}\"\n"))
-            .ok_or("no dataset")?;
-        let line = pinned[at..]
-            .lines()
-            .find(|line| line.contains(&format!("path = \"{file}\"")))
-            .ok_or("no file")?;
-        Ok(line.to_owned())
-    };
-    let sized = |line: &str, size: usize, to: usize| {
-        line.replace(&format!("size = {size},"), &format!("size = {to},"))
-    };
-    let check = |edited: &str| -> Result<(Option<i32>, String)> {
-        fs::write(&lock, edited)?;
-        let output = sandbox.run(&["lock", "--check"])?;
-        Ok((output.status.code(), text(&output.stderr)?))
-    };
-    let (q, a_b, b) = (
-        row("a", "q.csv")?,
-        row("a-b", "f3.csv")?,
-        row("b", "f2.csv")?,
-    );
-    let wrong = pinned
-        .replace(&q, &sized(&q, 17, 18))
-        .replace(&a_b, &sized(&a_b, 6, 5))
-        .replace(&b, &sized(&b, 4, 5));
-    let (code, said) = check(&wrong)?;
-    assert_eq!(code, Some(50), "{said}");
-    assert!(
-        said.contains("data.lock pins a/q.csv at 18 bytes, but its SHA-256 is that of 17 bytes"),
-        "{said}"
-    );
-    let (code, said) = check(&wrong.replace(&sized(&q, 17, 18), &q))?;
-    assert_eq!(code, Some(50), "{said}");
-    assert!(
-        said.contains("data.lock pins a-b/f3.csv at 5 bytes, but its SHA-256 is that of 6 bytes"),
-        "{said}"
-    );
-    let b1 = row("b", "f1.csv")?;
-    let swapped = pinned
-        .replace(&b1, "\u{0}")
-        .replace(&b, &b1)
-        .replace('\u{0}', &b)
-        .replace(&b1, &sized(&b1, 4, 5));
-    let (code, said) = check(&swapped)?;
-    assert_eq!(code, Some(50), "{said}");
-    assert!(
-        said.contains("data.lock pins b/f1.csv at 5 bytes"),
-        "{said}"
-    );
-    let (code, said) = check(&pinned)?;
-    assert_eq!(code, Some(0), "{said}");
-    Ok(())
-}
-
 /// the edited size and the old SHA-256 fit no bytes a source or mirror could send, so data.lock
 /// itself is wrong rather than the files in place.
 #[test]
@@ -4423,51 +2826,6 @@ fn a_folder_named_data_toml_is_told_as_such() -> Result {
     Ok(())
 }
 
-/// sync carries the pin over to the name data.toml has and keeps the files, so status tells no
-/// name as removed from data.toml and no kept file as one sync removes.
-#[test]
-fn status_forecasts_a_rename_as_sync_carries_it() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    added(&sandbox, &server)?;
-    let lock = sandbox.work().join("data.lock");
-    let pinned = fs::read_to_string(&lock)?;
-    fs::write(
-        &lock,
-        pinned.replacen("name = \"iris\"", "name = \"irisx\"", 1),
-    )?;
-    let document = json(&sandbox.run(&["--json", "status"])?)?;
-    let result = &document["result"];
-    assert_eq!(result["unlocked"], serde_json::json!(["iris"]), "{result}");
-    assert_eq!(result["removed"], serde_json::json!([]), "{result}");
-    assert_eq!(
-        (&result["extra"], &result["unneeded"]),
-        (&serde_json::json!([]), &serde_json::json!([])),
-        "{result}"
-    );
-    let told = text(&sandbox.run(&["status"])?.stdout)?;
-    assert_eq!(
-        told,
-        "   Unlocked iris · data.lock pins it as irisx, which data.toml does not have, and `fetchloom sync` keeps that pin under this name without asking the source\n"
-    );
-    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    #[cfg(unix)]
-    let inode = {
-        use std::os::unix::fs::MetadataExt as _;
-        fs::metadata(&placed)?.ino()
-    };
-    let synced = sandbox.run(&["sync"])?;
-    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
-    assert_eq!(fs::read_to_string(&lock)?, pinned);
-    assert_eq!(fs::read(&placed)?, IRIS);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        assert_eq!(fs::metadata(&placed)?.ino(), inode, "sync keeps the file");
-    }
-    Ok(())
-}
-
 /// committing what the suggestion names leaves nothing untracked: each dataset's folder keeps
 /// itself out of git, so no .gitignore beside data.toml is named or written.
 #[cfg(target_os = "linux")]
@@ -4493,49 +2851,6 @@ fn the_commit_a_git_project_is_told_leaves_nothing_untracked() -> Result {
     let left = crate::merge::git(&sandbox, &sandbox.work(), &["status", "--porcelain"])?
         .ok_or("no git")?;
     assert_eq!(text(&left.stdout)?, "A  data.lock\nA  data.toml\n");
-    Ok(())
-}
-
-/// a build before a `git checkout` of an older data.lock can leave a list nothing reads.
-#[test]
-fn status_names_a_list_data_lock_no_longer_names() -> Result {
-    let sandbox = Sandbox::new()?;
-    let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    sandbox.allow(&server.url);
-    let in_git = crate::merge::ok(&sandbox, &["init", "-q"])?.is_some();
-    let added = sandbox
-        .command(&["add", &server.url])
-        .env("FETCHLOOM_TEST_INLINE", "0")
-        .output()?;
-    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    let stale = "data.lock.d/iris.0123456789ab.tsv.zst";
-    fs::write(sandbox.work().join(stale), b"a list of another data.lock")?;
-    let unnamed = || -> Result<Vec<String>> {
-        let document = json(&sandbox.run(&["--json", "status"])?)?;
-        Ok(crate::support::warned(&document)
-            .into_iter()
-            .filter(|warning| warning.contains("no longer names"))
-            .collect())
-    };
-    assert_eq!(
-        unnamed()?,
-        [format!(
-            "data.lock no longer names {stale}, so nothing reads it; delete {stale}"
-        )]
-    );
-    if in_git {
-        crate::merge::ok(&sandbox, &["add", "data.lock.d"])?;
-        assert_eq!(
-            unnamed()?,
-            [format!(
-                "data.lock no longer names {stale}, so nothing reads it; run `git rm {stale}`, then commit"
-            )]
-        );
-    }
-    assert!(
-        sandbox.work().join(stale).is_file(),
-        "status deletes nothing"
-    );
     Ok(())
 }
 
@@ -4585,7 +2900,7 @@ fn a_title_stays_as_written_when_data_lock_is_written_again() -> Result {
 }
 
 /// fetchloom with `args` in `folder`, writing every source's list beside data.lock.
-fn listing_in(
+pub(crate) fn listing_in(
     sandbox: &Sandbox,
     folder: &std::path::Path,
     args: &[&str],
@@ -4861,7 +3176,7 @@ fn a_project_needing_a_newer_fetchloom_stops_every_command() -> Result {
 
 /// big, imported from files, and small, each with its list in data.lock.d, then a clone that
 /// lacks big's list: gives the clone's folder and the part it lacks.
-fn clone_without_big(sandbox: &Sandbox) -> Result<(std::path::PathBuf, String)> {
+pub(crate) fn clone_without_big(sandbox: &Sandbox) -> Result<(std::path::PathBuf, String)> {
     for (name, files) in [("big", &["a.csv", "b.csv"][..]), ("small", &["c.csv"])] {
         let folder = sandbox.folder(name)?;
         for each in files {
@@ -4896,33 +3211,6 @@ fn a_missing_list_names_the_clone_in_its_git_command() -> Result {
         help.contains("`git -C ") && help.ends_with(" checkout -- data.lock.d`"),
         "{help}"
     );
-    Ok(())
-}
-
-/// a sync while big waits leaves the project unsettled, so once big's list is back with data.lock
-/// as it was, as pulling the commit that adds data.lock.d brings it, status finds big missing and
-/// the next sync places it.
-#[test]
-fn a_list_that_comes_back_is_placed_by_the_next_sync() -> Result {
-    let sandbox = Sandbox::new()?;
-    let (clone, part) = clone_without_big(&sandbox)?;
-    let synced = listing_in(&sandbox, &clone, &["sync"])?;
-    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
-    let lock = fs::read(clone.join("data.lock"))?;
-    fs::copy(sandbox.work().join(&part), clone.join(&part))?;
-    let checked = listing_in(&sandbox, &clone, &["status", "--check"])?;
-    assert_eq!(checked.status.code(), Some(1), "{}", text(&checked.stdout)?);
-    let synced = listing_in(&sandbox, &clone, &["sync"])?;
-    let stderr = text(&synced.stderr)?;
-    assert_eq!(synced.status.code(), Some(0), "{stderr}");
-    assert_eq!(
-        fs::read(clone.join("data/big/a.csv"))?,
-        b"a.csv",
-        "{stderr}"
-    );
-    assert_eq!(fs::read(clone.join("data.lock"))?, lock);
-    let checked = listing_in(&sandbox, &clone, &["status", "--check"])?;
-    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stdout)?);
     Ok(())
 }
 
@@ -5032,71 +3320,6 @@ fn a_waiting_dataset_data_toml_no_longer_asks_for_goes() -> Result {
         let checked = listing_in(&sandbox, &clone, &["lock", "--check"])?;
         assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stderr)?);
     }
-    Ok(())
-}
-
-/// a sync that cannot get one dataset's files while big waits for its list places small alone:
-/// its error never counts big as placed, and it warns that big waits for its list.
-#[test]
-fn a_partial_sync_never_counts_a_waiting_dataset_as_placed() -> Result {
-    let sandbox = Sandbox::new()?;
-    let two = vec![b'y'; 1024];
-    let server = Server::start("/two.bin", vec![file(&two, "\"b\"")])?;
-    sandbox.allow(&server.url);
-    let added = listing_in(&sandbox, &sandbox.work(), &["add", &server.url])?;
-    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    let (clone, _) = clone_without_big(&sandbox)?;
-    delete(&crate::support::object(&sandbox.cache(), &two))?;
-    let output = listing_in(&sandbox, &clone, &["--json", "sync", "--offline"])?;
-    let document = json(&output)?;
-    assert_eq!(output.status.code(), Some(20), "{document}");
-    let details = document["errors"][0]["details"].to_string();
-    assert!(
-        details.contains("placed small, whose files are all on this machine")
-            && details.contains("two waits for files this run could not get"),
-        "{document}"
-    );
-    let result = &document["result"];
-    assert_eq!(
-        result["datasets"],
-        serde_json::json!(["small"]),
-        "{document}"
-    );
-    assert_eq!(result["waiting"], serde_json::json!(["two"]), "{document}");
-    assert!(
-        crate::support::warned(&document)
-            .iter()
-            .any(|warning| warning
-                .contains("the file list of big, which is not there, so big waits for it")),
-        "{document}"
-    );
-    assert_eq!(fs::read(clone.join("data/small/c.csv"))?, b"c.csv");
-    assert!(!clone.join("data/big").exists());
-    Ok(())
-}
-
-/// a sync's closing line counts only the datasets it placed and names big, which waits for its
-/// file list, and the next sync never calls every pinned file in place.
-#[test]
-fn a_sync_names_the_dataset_that_waits_in_its_closing_line() -> Result {
-    let sandbox = Sandbox::new()?;
-    let (clone, _) = clone_without_big(&sandbox)?;
-    let first = listing_in(&sandbox, &clone, &["sync"])?;
-    let stderr = text(&first.stderr)?;
-    assert_eq!(first.status.code(), Some(0), "{stderr}");
-    assert!(
-        stderr.contains("Synced 1 dataset into data · big waits for its file list\n"),
-        "{stderr}"
-    );
-    let again = listing_in(&sandbox, &clone, &["sync"])?;
-    let stderr = text(&again.stderr)?;
-    assert_eq!(again.status.code(), Some(0), "{stderr}");
-    assert!(
-        stderr.contains(
-            "Ok all pinned files but big's are in place by size and time, nothing to do\n"
-        ),
-        "{stderr}"
-    );
     Ok(())
 }
 
@@ -5246,50 +3469,6 @@ fn an_upgrade_names_a_waiting_dataset_it_did_not_ask() -> Result {
     );
     assert!(!stderr.contains("nothing to do"), "{stderr}");
     assert_eq!(fs::read(clone.join("data.lock"))?, lock);
-    Ok(())
-}
-
-/// big, waiting for its list, taken out of data.toml by hand: status says the next sync takes it
-/// out of data.lock, as for any dataset data.toml no longer has, and that sync does, so no later
-/// run warns that it waits.
-#[test]
-fn a_waiting_dataset_taken_out_of_data_toml_goes_at_the_next_sync() -> Result {
-    let sandbox = Sandbox::new()?;
-    let (clone, _) = clone_without_big(&sandbox)?;
-    let synced = listing_in(&sandbox, &clone, &["sync"])?;
-    assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
-    let manifest = clone.join("data.toml");
-    let kept: String = fs::read_to_string(&manifest)?
-        .split_inclusive("\n\n")
-        .filter(|table| !table.contains("[datasets.big]"))
-        .collect();
-    assert!(kept.contains("[datasets.small]"), "{kept}");
-    fs::write(&manifest, kept)?;
-    let status = listing_in(&sandbox, &clone, &["--json", "status"])?;
-    let document = json(&status)?;
-    assert_eq!(
-        document["result"]["removed"],
-        serde_json::json!(["big"]),
-        "{document}"
-    );
-    let status = listing_in(&sandbox, &clone, &["status"])?;
-    let shown = text(&status.stdout)?;
-    assert!(
-        shown.contains(
-            "Removed big · not in data.toml, so `fetchloom sync` takes it out of data.lock"
-        ),
-        "{shown}"
-    );
-    let synced = listing_in(&sandbox, &clone, &["sync"])?;
-    let stderr = text(&synced.stderr)?;
-    assert_eq!(synced.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains("Removed big from data.lock"), "{stderr}");
-    assert!(!fs::read_to_string(clone.join("data.lock"))?.contains("name = \"big\""));
-    let again = listing_in(&sandbox, &clone, &["sync"])?;
-    let stderr = text(&again.stderr)?;
-    assert!(!stderr.contains("waits"), "{stderr}");
-    let checked = listing_in(&sandbox, &clone, &["status", "--check"])?;
-    assert_eq!(checked.status.code(), Some(0), "{}", text(&checked.stdout)?);
     Ok(())
 }
 
@@ -5632,220 +3811,7 @@ fn a_cache_named_through_a_linked_folder_is_the_same_cache() -> Result {
 }
 
 /// a change a test makes to the project in a folder.
-type Change = fn(&std::path::Path) -> Result;
-
-/// the one part of data.lock's file list in the project at `work`.
-fn list_part(work: &std::path::Path) -> Result<std::path::PathBuf> {
-    let parts: Vec<std::path::PathBuf> = fs::read_dir(work.join("data.lock.d"))?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<_>>()?;
-    assert_eq!(parts.len(), 1, "{parts:?}");
-    Ok(parts[0].clone())
-}
-
-/// a settled project's sync, which tries the settled shortcut with data.lock's text before it
-/// parses data.lock, finds every change, and ends as a sync that parsed data.lock first ends: its
-/// exit code, what it tells and the files it leaves, for nothing changed, a placed file replaced
-/// by the person's own or deleted, data.lock edited, its file list gone or changed, and fewer files
-/// allowed than the list holds.
-#[test]
-fn a_settled_sync_finds_every_change_before_reading_data_lock() -> Result {
-    const SEPALS: &[u8] = b"length,width\n5.1,3.5\n";
-    const RED: &[u8] = b"length\n1.4\n";
-    const BLUE: &[u8] = b"length\n1.9\n";
-    const NOTHING: &str =
-        "         Ok all pinned files are in place by size and time, nothing to do\n";
-    let cases: [(&str, Change, &str, Option<i32>, &str); 7] = [
-        ("nothing", |_| Ok(()), "", Some(0), NOTHING),
-        (
-            "an edit",
-            |work| {
-                let sepals = work.join("data/flowers/sepals.csv");
-                delete(&sepals)?;
-                Ok(fs::write(sepals, b"mine\n")?)
-            },
-            "",
-            Some(0),
-            "warning: data/flowers/sepals.csv has changed, so it stays\n  help: keep your version as a file or dataset of your own, or set copy = true for flowers in data.toml to edit its files in place; `fetchloom sync --force` discards your edit\n     Synced 1 dataset into data, 1 file left unchanged; see the warnings above\n",
-        ),
-        (
-            "a deletion",
-            |work| delete(&work.join("data/flowers/petals/red.csv")),
-            "",
-            Some(0),
-            "    Placing 1 file\n     Placed data/flowers · 1 file\n   Put back data/flowers/petals/red.csv, which was deleted or moved, since data.lock pins it\n  hint: to leave a file out for good, run `fetchloom exclude data/flowers/petals/red.csv`\n     Synced 1 dataset into data\n",
-        ),
-        (
-            "data.lock",
-            |work| {
-                let lock = fs::read_to_string(work.join("data.lock"))?;
-                let edited = lock.replacen("locked = \"20", "locked = \"19", 1);
-                Ok(fs::write(work.join("data.lock"), edited)?)
-            },
-            "",
-            Some(0),
-            NOTHING,
-        ),
-        (
-            "a list gone",
-            |work| delete(&list_part(work)?),
-            "",
-            Some(0),
-            "warning: data.lock names data.lock.d/flowers.69f00dbc65e5.tsv.zst, the file list of flowers, which is not there, so flowers waits for it\n  help: where flowers was pinned, run `git add data.lock.d` and commit, then pull that commit here. a part deleted here comes back with `git checkout -- data.lock.d`\n         Ok all pinned files but flowers's are in place by size and time, nothing to do\n",
-        ),
-        (
-            "a list changed",
-            |work| {
-                let part = list_part(work)?;
-                delete(&part)?;
-                let text = "path\tsize\tsha256\tmd5\turl\tunpacks_to\n";
-                Ok(fs::write(part, zstd::encode_all(text.as_bytes(), 3)?)?)
-            },
-            "",
-            Some(50),
-            "error: the file list of flowers in data.lock.d is not the one data.lock records\n  help: restore data.lock and data.lock.d from git, or delete data.lock and run `fetchloom lock`, which resolves every dataset again and may pin newer data\n",
-        ),
-        (
-            "fewer files allowed",
-            |_| Ok(()),
-            "2",
-            Some(50),
-            "error: data.lock lists 3 files in flowers, more than the 2 this run lists for one dataset\n  help: raise the limit with `fetchloom settings set most_files <count>` or FETCHLOOM_MOST_FILES; each listed file takes about 2 KiB of memory\n",
-        ),
-    ];
-    for (case, change, most, code, told) in cases {
-        let sandbox = Sandbox::new()?;
-        let folder = sandbox.folder("flowers")?;
-        fs::create_dir_all(folder.join("petals"))?;
-        fs::write(folder.join("sepals.csv"), SEPALS)?;
-        fs::write(folder.join("petals/red.csv"), RED)?;
-        fs::write(folder.join("petals/blue.csv"), BLUE)?;
-        let added = sandbox
-            .command(&["add", "../flowers"])
-            .env("FETCHLOOM_TEST_INLINE", "1")
-            .output()?;
-        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-        let settled = sandbox.run(&["sync"])?;
-        assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
-        let work = sandbox.work();
-        change(&work)?;
-        let mut command = sandbox.command(&["sync"]);
-        if !most.is_empty() {
-            command.env("FETCHLOOM_MOST_FILES", most);
-        }
-        let output = command.output()?;
-        let said =
-            ways_left_out(&text(&output.stderr)?).replace(&work.display().to_string(), "<work>");
-        assert_eq!(output.status.code(), code, "{case}: {said}");
-        assert_eq!(said, told, "{case}");
-        let placed: Vec<Vec<u8>> = ["sepals.csv", "petals/red.csv", "petals/blue.csv"]
-            .iter()
-            .map(|file| fs::read(work.join("data/flowers").join(file)).unwrap_or_default())
-            .collect();
-        let sepals: &[u8] = if case == "an edit" { b"mine\n" } else { SEPALS };
-        assert_eq!(placed, [sepals, RED, BLUE], "{case}");
-    }
-    Ok(())
-}
-
-/// a settled project's sync with nothing changed builds none of its pins, so it answers in a
-/// container whose memory would not hold them, as a status there would not, though it holds the
-/// state it reads; once a file changed, the sync reads its pins and the container refuses it
-/// before it reads them, as before: files listed in data.lock itself and in data.lock.d.
-#[test]
-fn a_settled_sync_answers_in_a_container_too_small_for_its_pins() -> Result {
-    for inline in ["", "1"] {
-        let sandbox = Sandbox::new()?;
-        let folder = sandbox.folder("parts")?;
-        for name in ["a.csv", "b.csv", "c.csv"] {
-            fs::write(folder.join(name), name)?;
-        }
-        let mut add = sandbox.command(&["add", "../parts"]);
-        if !inline.is_empty() {
-            add.env("FETCHLOOM_TEST_INLINE", inline);
-        }
-        let added = add.output()?;
-        assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-        let settled = sandbox.run(&["sync"])?;
-        assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
-        let work = sandbox.work();
-        assert_eq!(work.join("data.lock.d").exists(), !inline.is_empty());
-        // past the 12 MiB a state's read takes beside its records, short of the base the pins need
-        let small = |args: &[&str]| {
-            sandbox
-                .command(args)
-                .env("FETCHLOOM_TEST_ROOM", (14_u64 << 20).to_string())
-                .output()
-        };
-        let answered = small(&["sync"])?;
-        let told = text(&answered.stderr)?;
-        assert_eq!(answered.status.code(), Some(0), "{inline}: {told}");
-        assert!(told.contains("nothing to do"), "{inline}: {told}");
-        delete(&work.join("data/parts/b.csv"))?;
-        let refused = small(&["--json", "sync"])?;
-        let document = json(&refused)?;
-        assert_eq!(refused.status.code(), Some(50), "{inline}: {document}");
-        let error = &document["errors"][0];
-        assert_eq!(error["kind"], "local.io", "{inline}: {document}");
-        let message = error["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("3 files") && message.contains("14.0 MiB this container leaves"),
-            "{inline}: {message}"
-        );
-        assert!(!work.join("data/parts/b.csv").exists(), "{inline}");
-    }
-    Ok(())
-}
-
-/// a sync of a settled project whose data folder is gone reads the state before data.lock's files,
-/// which the shortcut leaves uncounted, so a container too small for the state refuses it before
-/// it reads it, naming the state, rather than being ended partway through the read: a state as
-/// written, and one whose header no longer says where its records end, which is read whole.
-#[test]
-fn a_sync_whose_data_folder_is_gone_weighs_the_state_before_reading_it() -> Result {
-    for unset in [false, true] {
-        let sandbox = Sandbox::new()?;
-        let folder = sandbox.folder("parts")?;
-        for row in 0..200 {
-            fs::write(folder.join(format!("{row:03}.csv")), format!("{row}\n"))?;
-        }
-        ok(&sandbox.run(&["add", "../parts"])?)?;
-        ok(&sandbox.run(&["sync"])?)?;
-        let work = sandbox.work();
-        let state = work.join(".fetchloom").join("state");
-        let mut bytes = fs::read(&state)?;
-        if unset {
-            // the 20 bytes after `{"version":3,"at":` say where the records end
-            bytes[18..38].copy_from_slice(b"0                   ");
-            fs::write(&state, &bytes)?;
-        }
-        delete_folder(&work.join("data"))?;
-        // the 12 MiB a state's read takes beside it and twice the state hold data.toml and
-        // data.lock, but not the state's read, and not the base data.lock's files need
-        let room = (12 << 20) + 2 * bytes.len();
-        let refused = sandbox
-            .command(&["--json", "sync"])
-            .env("FETCHLOOM_TEST_ROOM", room.to_string())
-            .output()?;
-        let document = json(&refused)?;
-        assert_eq!(refused.status.code(), Some(50), "{unset}: {document}");
-        let error = &document["errors"][0];
-        assert_eq!(error["kind"], "local.io", "{unset}: {document}");
-        let message = error["message"].as_str().unwrap_or_default();
-        assert!(
-            message.starts_with("reading this project's .fetchloom/state")
-                && message.contains("this container leaves fetchloom"),
-            "{unset}: {message}"
-        );
-        let help = error["help"].as_str().unwrap_or_default();
-        assert!(
-            help.starts_with("raise the container's memory limit by"),
-            "{unset}: {help}"
-        );
-        assert!(!work.join("data").exists(), "{unset}");
-    }
-    Ok(())
-}
+pub(crate) type Change = fn(&std::path::Path) -> Result;
 
 /// `file` in the project at `work` rewritten by `edit`, and the state's record of the last
 /// complete sync made to match it, as a newer fetchloom that synced the project leaves them.
@@ -5904,106 +3870,5 @@ fn a_newer_fetchloom_s_settled_project_is_refused() -> Result {
         assert_eq!(output.status.code(), Some(50), "{file} {inline}: {told}");
         assert!(told.starts_with(&refusal), "{file} {inline}: {told}");
     }
-    Ok(())
-}
-
-/// a sync of named datasets that pinned anew says to commit only once data.lock answers every
-/// entry: one it left whose entry changed since its pin is named, with the command that pins it,
-/// since a clone of that commit would find data.lock behind data.toml.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_named_sync_names_the_entries_it_left_behind_before_a_commit() -> Result {
-    let sandbox = Sandbox::new()?;
-    let routes = crate::merge::three_files()?;
-    for name in ["alpha", "beta"] {
-        add_ok(&sandbox, &format!("{}/{name}.csv", routes.url))?;
-    }
-    let manifest = sandbox.work().join("data.toml");
-    let mut text = fs::read_to_string(&manifest)?;
-    for name in ["alpha", "beta"] {
-        let entry = format!("ref = \"{}/{name}.csv\"\n", routes.url);
-        text = text.replace(&entry, &format!("{entry}extract = false\n"));
-    }
-    fs::write(&manifest, text)?;
-    let Some(screen) = sandbox.on_a_terminal(&["sync", "alpha"])? else {
-        return Ok(());
-    };
-    assert!(
-        screen.contains(
-            "next: run `fetchloom lock`, which pins beta as data.toml asks, then commit data.toml and data.lock, so other clones use these pins"
-        ),
-        "{screen}"
-    );
-    let Some(screen) = sandbox.on_a_terminal(&["sync", "beta"])? else {
-        return Ok(());
-    };
-    assert!(
-        screen.contains("next: commit data.toml and data.lock, so other clones use these pins"),
-        "{screen}"
-    );
-    Ok(())
-}
-
-/// a named sync tells what it left behind from the lock it wrote, never from data.lock read
-/// again: a lock grown past what the run may read, its container's room set for a small one,
-/// still names the entry left behind, and one data.toml dropped is told as removed.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_named_sync_that_grows_its_lock_names_what_it_left_behind() -> Result {
-    use std::fmt::Write as _;
-    let sandbox = Sandbox::new()?;
-    let mut routes: Vec<(String, Vec<crate::support::Part>)> = ["alpha", "beta", "core"]
-        .map(|name| (format!("/{name}.csv"), file(name.as_bytes(), "\"1\"")))
-        .into();
-    let mut sums = String::new();
-    for at in 0..200 {
-        let body = format!("{at}\n");
-        let _ = writeln!(sums, "{}  part/{at:03}.csv", sha256_hex(body.as_bytes()));
-        routes.push((
-            format!("/big/part/{at:03}.csv"),
-            file(body.as_bytes(), "\"1\""),
-        ));
-    }
-    routes.push(("/big/SHA256SUMS".to_owned(), file(sums.as_bytes(), "\"1\"")));
-    let server = Routes::start(routes)?;
-    for name in ["alpha", "beta", "core"] {
-        add_ok(&sandbox, &format!("{}/{name}.csv", server.url))?;
-    }
-    let manifest = sandbox.work().join("data.toml");
-    let entry = |name: &str| format!("ref = \"{}/{name}.csv\"\n", server.url);
-    let text = fs::read_to_string(&manifest)?
-        .replace(
-            &entry("alpha"),
-            &format!("ref = \"list:{}/big/SHA256SUMS\"\n", server.url),
-        )
-        .replace(
-            &entry("beta"),
-            &format!("{}extract = false\n", entry("beta")),
-        );
-    let core = text.find("[datasets.core]").ok_or("no core entry")?;
-    let text = format!(
-        "{}{}",
-        &text[..core],
-        text[core..].replacen(&entry("core"), "", 1)
-    )
-    .replace("[datasets.core]\n", "");
-    fs::write(&manifest, text)?;
-    // room for the two pins data.lock holds and data.toml beside them, not for 200 more
-    let base: u64 = if cfg!(target_env = "musl") {
-        28 << 20
-    } else {
-        16 << 20
-    };
-    let mut sync = sandbox.command(&["sync", "alpha"]);
-    sync.env("FETCHLOOM_TEST_ROOM", (base + (64 << 10)).to_string());
-    let Some(screen) = sandbox.on_a_terminal_running(&sync)? else {
-        return Ok(());
-    };
-    assert!(
-        screen.contains(
-            "next: run `fetchloom lock`, which pins beta and removes core as data.toml asks, then commit data.toml and data.lock, so other clones use these pins"
-        ),
-        "{screen}"
-    );
     Ok(())
 }

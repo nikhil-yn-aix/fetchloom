@@ -1,7 +1,8 @@
 //! resuming a download, what an earlier run left behind, and one process per download.
 
-use super::super::tests::{cache, fat, hardlinks, seal, store};
+use super::super::tests::{cache, fat};
 use super::*;
+use crate::test_support::{hardlinks, seal, store};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom};
 

@@ -13,7 +13,7 @@ use crate::cache::Cache;
 use crate::net::download::Fetch;
 use crate::net::scripted::{reply, route};
 use crate::net::{Net, Offline, Options, Splitting};
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 /// downloads that ask at once share what the host says is left, requests still on their way
 /// included: 12 asked four at a time of a host that takes 5 a second go 5, 5 and 2, a window's

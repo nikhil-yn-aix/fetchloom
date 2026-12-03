@@ -97,8 +97,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::source::recorded::block_on;
     use crate::stop::Stop;
+    use crate::test_support::block_on;
 
     /// a clock that reads `minutes` after `start`.
     fn at(start: Instant, minutes: u64) -> impl Fn() -> Instant {

@@ -103,7 +103,8 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::tests::{cache, store};
+    use crate::cache::tests::cache;
+    use crate::test_support::store;
 
     /// a mark is made once, whatever asks for it again, and gc drops it with its object alone:
     /// a pretend sweep lists it with the object it would remove, and keeps both.

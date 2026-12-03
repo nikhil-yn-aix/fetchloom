@@ -1,5 +1,6 @@
 use super::*;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::test_support::block_on;
 
 const FILE: &str = "1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb";
 const FOLDER: &str = "1oow464Z4Et95RAwtRZn6dLOFb_YYpLwL";

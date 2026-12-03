@@ -11,8 +11,8 @@ use tokio::task::JoinSet;
 use super::super::Context;
 use super::super::cache::needed_for_drop;
 use super::super::fetch::{Job, Told as Named, alike};
+use super::arrange::Placing;
 use super::draft::{self, Draft, Unit, Why};
-use super::place::Placing;
 use super::{Loop, job};
 use crate::archive::{self, Decompressed, Left, System, Unpacked, parts};
 use crate::cache::{Cache, decompressed_key, parts_key};
@@ -1277,13 +1277,13 @@ fn tell_unpacked(output: &Output, label: &str, unpacked: &Unpacked, elapsed: Dur
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::tests::store;
     use crate::digest;
     use crate::net::Offline;
     use crate::output::{Level, Style};
     use crate::project::Project;
     use crate::project::lock::Locked;
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
+    use crate::test_support::store;
 
     fn context() -> Context {
         let mut context = Context::new(Output::new(

@@ -375,16 +375,22 @@ async fn put(
     if let Some(expected) = &expected {
         one_file(std::slice::from_ref(remote), expected, parsed)?;
     }
-    let destination = Destination::new(cache, args, remote, path)?;
-    let mut early = decided_early(context, cache, remote, args, &destination, last)?;
-    if matches!(early, Early::Download(_)) && !context.offline.enabled() {
-        // once another run's download of the link is over, the run decides again, as a rerun
-        // would, holding the link meanwhile so that run's bytes stay where it put them
-        let (_link, waited) = claimed(context, cache, remote, true).await?;
-        if waited {
-            early = decided_early(context, cache, remote, args, &destination, last)?;
-        }
-    }
+    // held from before the path is looked at until the file is settled, and lent to the download:
+    // another run of the link decides only once this one has settled, and takes no bytes out of
+    // the cache in between. an offline run holds none
+    let decide = || -> Result<(Destination, Early), Error> {
+        let destination = Destination::new(cache, args, remote, path)?;
+        let early = decided_early(context, cache, remote, args, &destination, last)?;
+        Ok((destination, early))
+    };
+    let (link, (destination, early)) = if context.offline.enabled() {
+        (None, decide()?)
+    } else {
+        // so a CLI test can hold a run just before it claims the link
+        #[cfg(debug_assertions)]
+        crate::stop::hold("FETCHLOOM_TEST_HOLD_CLAIMING");
+        after_claim(claimed(context, cache, remote).await?, decide)?
+    };
     let mut packed = None;
     let done = match early {
         Early::Kept(kept) => kept,
@@ -401,17 +407,12 @@ async fn put(
                         args.web_page,
                         expected.as_ref().and_then(Expected::sha256),
                     ),
-                    destination.to(),
+                    (destination.to(), link.as_ref()),
                 )
                 .await?;
-                // bytes this run wrote may leave the cache for the file, so it holds the link
-                // until they are there, for a run waiting for the link to find them in one or the
-                // other
-                let _link = if context.work.cached_before(&fetched.digest) {
-                    None
-                } else {
-                    Some(claimed(context, cache, remote, false).await?.0)
-                };
+                // so a CLI test can hold a run with the bytes in the cache and no file yet
+                #[cfg(debug_assertions)]
+                crate::stop::hold("FETCHLOOM_TEST_HOLD_FETCHED");
                 if let Some(expected) = &expected
                     && let Some(sha256) = expected.sha256()
                 {
@@ -806,23 +807,26 @@ fn stated(cache: &Cache, remote: &Remote) -> Option<Sha256> {
 /// how often a run waiting for another fetchloom's hold on its link asks again.
 const WAITING: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// the link's claim, its download's too, once no other fetchloom here holds it, and whether the run
-/// waited, told when `tell` asks. while held, no download or `-o` move of the link's bytes starts.
+/// the link's claim, its download's too, once no other fetchloom here holds it, or why the cache
+/// would not give it, which `after_claim` weighs. while held, no download or `-o` move of the
+/// link's bytes starts.
 async fn claimed(
     context: &Context,
     cache: &Cache,
     remote: &Remote,
-    tell: bool,
-) -> Result<(Partial, bool), Error> {
+) -> Result<Result<Partial, Error>, Error> {
     let mut waiting = None;
-    let mut waited = false;
     loop {
         match cache.claim(remote.url.as_str()) {
-            Ok(Claim::Owned(link)) => return Ok((link, waited)),
-            Ok(Claim::Busy) => waited = true,
-            Err(err) => return Err(crate::cache::unwritten(&err)),
+            Ok(Claim::Owned(link)) => return Ok(Ok(link)),
+            Ok(Claim::Busy) => {
+                // so a CLI test can hold a run that found the link busy
+                #[cfg(debug_assertions)]
+                crate::stop::hold("FETCHLOOM_TEST_HOLD_CLAIMED");
+            }
+            Err(err) => return Ok(Err(crate::cache::unwritten(&err))),
         }
-        if tell && waiting.is_none() {
+        if waiting.is_none() {
             waiting = Some(context.output.wait(
                 "Waiting",
                 format!("{} · another fetchloom is downloading it", remote.path),
@@ -835,16 +839,35 @@ async fn claimed(
     }
 }
 
+/// what a run does once it tried to claim its link, with `decide` its look at the path: it goes
+/// on holding the claim it got. when the cache would not give one, as a full or read-only cache
+/// does, it decides without, as an offline run does, and keeps a file that already holds the
+/// bytes; anything that needs the cache, a download first, ends with the claim's own error, so
+/// nothing is written after the claim was lost.
+fn after_claim<T, D>(
+    claim: Result<T, Error>,
+    decide: impl FnOnce() -> Result<(D, Early), Error>,
+) -> Result<(Option<T>, (D, Early)), Error> {
+    match claim {
+        Ok(held) => Ok((Some(held), decide()?)),
+        Err(refused) => match decide()? {
+            (destination, early @ Early::Kept(_)) => Ok((None, (destination, early))),
+            (_, Early::Download(_)) => Err(refused),
+        },
+    }
+}
+
 /// downloads the one file into the cache, or finds it there, and says so. `to` is the name it
-/// decompresses to with `--decompress`, whose file the cache may hold in its place, and `sha256`
-/// the hash `--sha256` gives.
+/// decompresses to with `--decompress`, whose file the cache may hold in its place, `link` the
+/// link's claim the run holds, which the download goes by instead of claiming it, and `sha256` the
+/// hash `--sha256` gives.
 async fn download(
     context: &Context,
     net: &Arc<Net>,
     cache: &Cache,
     remote: &Remote,
     (held, page, sha256): (Option<Sha256>, bool, Option<Sha256>),
-    to: Option<&str>,
+    (to, link): (Option<&str>, Option<&Partial>),
 ) -> Result<Fetched, Error> {
     let mut job = fetch::listed_job(remote, &remote.path, false);
     job.named_by_caller = true;
@@ -852,6 +875,7 @@ async fn download(
     job.fetch.page = page;
     job.fetch.stated = sha256;
     job.fetch.decompressed = to.map(str::to_owned);
+    job.fetch.claimed = link.cloned();
     vet(
         cache,
         std::slice::from_ref(remote),
@@ -1362,6 +1386,42 @@ fn take(_object: &Path, _path: &Path, _replace: bool) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    /// a run whose cache gives no claim, as a full or read-only one, keeps a file that already
+    /// holds the bytes, and else fails with the claim's own error, never going on to the cache.
+    #[test]
+    fn a_lost_claim_keeps_a_held_file_and_stops_a_download() {
+        let kept = || {
+            let done = Done {
+                folder: PathBuf::new(),
+                files: Vec::new(),
+            };
+            Ok(((), Early::Kept((PathBuf::new(), done))))
+        };
+        let download = || Ok(((), Early::Download(Known::default())));
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ReadOnlyFilesystem,
+            io::ErrorKind::StorageFull,
+        ] {
+            let refused = || crate::cache::unwritten(&io::Error::from(kind));
+            let (link, ((), early)) = after_claim::<u8, ()>(Err(refused()), kept).unwrap();
+            assert!(
+                link.is_none() && matches!(early, Early::Kept(_)),
+                "{kind:?}"
+            );
+            let error = after_claim::<u8, ()>(Err(refused()), download)
+                .err()
+                .unwrap();
+            assert_eq!(error.message, refused().message, "{kind:?}");
+            assert_eq!(error.help, refused().help, "{kind:?}");
+        }
+        let (link, ((), early)) = after_claim(Ok(7_u8), download).unwrap();
+        assert_eq!(link, Some(7));
+        assert!(matches!(early, Early::Download(_)));
+        let (link, _) = after_claim(Ok(7_u8), kept).unwrap();
+        assert_eq!(link, Some(7));
+    }
+
     /// a link names the file the help names inside the folder, and a shell would run what its
     /// name holds: the word is quoted, or on windows held back as `<file>`.
     #[test]
@@ -1750,8 +1810,8 @@ mod tests {
         zip.start_file("train.csv", ::zip::write::SimpleFileOptions::default())
             .unwrap();
         io::Write::write_all(&mut zip, b"a,b\n1,2\n").unwrap();
-        let zipped = crate::cache::tests::store(&cache, &zip.finish().unwrap().into_inner());
-        let plain = crate::cache::tests::store(&cache, b"a,b\n1,2\n");
+        let zipped = crate::test_support::store(&cache, &zip.finish().unwrap().into_inner());
+        let plain = crate::test_support::store(&cache, b"a,b\n1,2\n");
         let remote = Remote {
             path: "train.csv".to_owned(),
             size: None,
@@ -1781,7 +1841,7 @@ mod tests {
         zip.start_file(&listed.path, ::zip::write::SimpleFileOptions::default())
             .unwrap();
         io::Write::write_all(&mut zip, b"a,b\n1,2\n").unwrap();
-        let zipped = crate::cache::tests::store(&cache, &zip.finish().unwrap().into_inner());
+        let zipped = crate::test_support::store(&cache, &zip.finish().unwrap().into_inner());
         let error = refuse_zipped(&cache, &listed, &zipped.digest)
             .unwrap_err()
             .told();
@@ -1858,7 +1918,7 @@ mod tests {
         .enumerate()
         {
             if cached {
-                crate::cache::tests::store(&cache, served);
+                crate::test_support::store(&cache, served);
             } else if cache.find(&digest, None).is_some() {
                 cache.drop_object(&digest).unwrap();
             }

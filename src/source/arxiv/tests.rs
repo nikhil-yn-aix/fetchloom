@@ -2,8 +2,9 @@ use std::fmt::Write as _;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, fixture_bytes};
 use crate::source::{Access, Listing};
+use crate::test_support::block_on;
 
 const PAPER: &str = "https://export.arxiv.org/api/query?id_list=1706.03762";
 const LICENSE: &str = "https://oaipmh.arxiv.org/oai?verb=GetRecord&identifier=oai%3AarXiv.org%3A1706.03762&metadataPrefix=arXivRaw";

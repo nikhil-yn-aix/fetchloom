@@ -3,8 +3,9 @@ use std::time::Instant;
 use super::*;
 use crate::digest::{Md5, Sha256};
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
 use crate::source::{Access, Reference, Remote};
+use crate::test_support::block_on;
 
 const DATASET: &str = "https://datadryad.org/api/v2/datasets/doi:10.5061%2Fdryad.j1fd7";
 const VERSIONS: &str =

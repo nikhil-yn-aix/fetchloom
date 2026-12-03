@@ -1,7 +1,8 @@
 use std::time::Instant;
 
 use super::*;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::test_support::block_on;
 
 const SET: &str = "https://api.dandiarchive.org/api/dandisets/000027/";
 const VERSION: &str = "https://api.dandiarchive.org/api/dandisets/000027/versions/0.210831.2033";

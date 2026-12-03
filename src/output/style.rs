@@ -401,35 +401,21 @@ fn wants_unicode(terminal: bool, var: Var<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-
     use super::*;
-
-    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
-        let pairs: Vec<(String, String)> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        move |name| {
-            pairs
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| OsString::from(v))
-        }
-    }
+    use crate::machine::vars;
 
     #[test]
     fn the_flag_beats_every_variable() {
-        let var = env(&[("NO_COLOR", "1")]);
+        let var = vars(&[("NO_COLOR", "1")]);
         assert!(wants_color(ColorChoice::Always, false, &var));
-        let var = env(&[("CLICOLOR_FORCE", "1")]);
+        let var = vars(&[("CLICOLOR_FORCE", "1")]);
         assert!(!wants_color(ColorChoice::Never, true, &var));
     }
 
     #[test]
     fn auto_follows_the_variables_in_order() {
         let auto = |pairs: &[(&str, &str)], terminal| {
-            wants_color(ColorChoice::Auto, terminal, &env(pairs))
+            wants_color(ColorChoice::Auto, terminal, &vars(pairs))
         };
         assert!(auto(&[], true));
         assert!(!auto(&[], false));
@@ -452,9 +438,9 @@ mod tests {
 
     #[test]
     fn unicode_falls_back_on_dumb_terminals() {
-        assert!(!wants_unicode(true, &env(&[("TERM", "dumb")])));
+        assert!(!wants_unicode(true, &vars(&[("TERM", "dumb")])));
         assert!(
-            wants_unicode(false, &env(&[])),
+            wants_unicode(false, &vars(&[])),
             "files and pipes keep unicode"
         );
     }
@@ -462,73 +448,76 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unicode_follows_the_locale() {
-        assert!(wants_unicode(true, &env(&[("LANG", "en_US.UTF-8")])));
-        assert!(wants_unicode(true, &env(&[("LANG", "C.utf8")])));
-        assert!(!wants_unicode(true, &env(&[("LANG", "C")])));
+        assert!(wants_unicode(true, &vars(&[("LANG", "en_US.UTF-8")])));
+        assert!(wants_unicode(true, &vars(&[("LANG", "C.utf8")])));
+        assert!(!wants_unicode(true, &vars(&[("LANG", "C")])));
         assert!(!wants_unicode(
             true,
-            &env(&[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")])
+            &vars(&[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")])
         ));
         assert!(wants_unicode(
             true,
-            &env(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")])
+            &vars(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")])
         ));
     }
 
     #[test]
     fn bars_and_questions_need_a_person_at_a_terminal() {
-        assert!(is_interactive(true, &env(&[])));
-        assert!(!is_interactive(false, &env(&[])));
-        assert!(!is_interactive(true, &env(&[("TERM", "dumb")])));
+        assert!(is_interactive(true, &vars(&[])));
+        assert!(!is_interactive(false, &vars(&[])));
+        assert!(!is_interactive(true, &vars(&[("TERM", "dumb")])));
         // a service's own word, as drone's, marks CI too
         for value in ["true", "1", "drone"] {
-            assert!(!is_interactive(true, &env(&[("CI", value)])), "{value}");
+            assert!(!is_interactive(true, &vars(&[("CI", value)])), "{value}");
         }
         for value in ["false", "0", " FALSE ", ""] {
-            assert!(is_interactive(true, &env(&[("CI", value)])), "{value:?}");
+            assert!(is_interactive(true, &vars(&[("CI", value)])), "{value:?}");
         }
     }
 
     #[test]
     fn accessible_asks_a_person_at_a_terminal_but_never_ci_or_an_agent() {
         let asked = ("FETCHLOOM_ACCESSIBLE", "1");
-        assert!(is_accessible(true, &env(&[asked])));
-        assert!(is_accessible(true, &env(&[asked, ("TERM", "dumb")])));
+        assert!(is_accessible(true, &vars(&[asked])));
+        assert!(is_accessible(true, &vars(&[asked, ("TERM", "dumb")])));
         assert!(is_accessible(
             true,
-            &env(&[("FETCHLOOM_ACCESSIBLE", " True ")])
+            &vars(&[("FETCHLOOM_ACCESSIBLE", " True ")])
         ));
-        assert!(is_accessible(true, &env(&[asked, ("CI", "false")])));
-        assert!(!is_accessible(false, &env(&[asked])));
-        assert!(!is_accessible(true, &env(&[asked, ("CI", "true")])));
+        assert!(is_accessible(true, &vars(&[asked, ("CI", "false")])));
+        assert!(!is_accessible(false, &vars(&[asked])));
+        assert!(!is_accessible(true, &vars(&[asked, ("CI", "true")])));
         assert!(!is_accessible(
             true,
-            &env(&[("FETCHLOOM_ACCESSIBLE", "yes")])
+            &vars(&[("FETCHLOOM_ACCESSIBLE", "yes")])
         ));
-        assert!(!is_accessible(true, &env(&[asked, ("CLAUDECODE", "1")])));
-        assert!(!is_accessible(true, &env(&[("FETCHLOOM_ACCESSIBLE", "0")])));
-        assert!(!is_accessible(true, &env(&[])));
+        assert!(!is_accessible(true, &vars(&[asked, ("CLAUDECODE", "1")])));
+        assert!(!is_accessible(
+            true,
+            &vars(&[("FETCHLOOM_ACCESSIBLE", "0")])
+        ));
+        assert!(!is_accessible(true, &vars(&[])));
     }
 
     #[test]
     fn a_coding_agent_gets_no_questions_colors_or_animation() {
         for name in ["VSCODE_AGENT", "CLAUDECODE", "AI_AGENT", "CODEX_SANDBOX"] {
-            assert!(!is_interactive(true, &env(&[(name, "1")])), "{name}");
+            assert!(!is_interactive(true, &vars(&[(name, "1")])), "{name}");
             assert!(
-                !wants_color(ColorChoice::Auto, true, &env(&[(name, "1")])),
+                !wants_color(ColorChoice::Auto, true, &vars(&[(name, "1")])),
                 "{name}"
             );
         }
-        assert!(is_interactive(true, &env(&[("CLAUDECODE", "0")])));
-        assert!(is_interactive(true, &env(&[("CURSOR_TRACE_ID", "x")])));
+        assert!(is_interactive(true, &vars(&[("CLAUDECODE", "0")])));
+        assert!(is_interactive(true, &vars(&[("CURSOR_TRACE_ID", "x")])));
     }
 
     #[cfg(windows)]
     #[test]
     fn unicode_on_windows_needs_a_modern_terminal() {
-        assert!(!wants_unicode(true, &env(&[])));
-        assert!(wants_unicode(true, &env(&[("WT_SESSION", "x")])));
-        assert!(wants_unicode(true, &env(&[("TERM_PROGRAM", "vscode")])));
+        assert!(!wants_unicode(true, &vars(&[])));
+        assert!(wants_unicode(true, &vars(&[("WT_SESSION", "x")])));
+        assert!(wants_unicode(true, &vars(&[("TERM_PROGRAM", "vscode")])));
     }
 
     #[test]
@@ -550,14 +539,14 @@ mod tests {
 
     #[test]
     fn full_color_terminals_get_a_full_color_theme_and_others_their_own() {
-        assert_eq!(Theme::detect(&env(&[])), Theme::Ansi);
+        assert_eq!(Theme::detect(&vars(&[])), Theme::Ansi);
         assert_eq!(
-            Theme::detect(&env(&[("COLORTERM", "truecolor")])),
+            Theme::detect(&vars(&[("COLORTERM", "truecolor")])),
             Theme::Dark
         );
-        assert_eq!(Theme::detect(&env(&[("WT_SESSION", "x")])), Theme::Dark);
+        assert_eq!(Theme::detect(&vars(&[("WT_SESSION", "x")])), Theme::Dark);
         assert_eq!(
-            Theme::detect(&env(&[("TERM_PROGRAM", "vscode"), ("COLORFGBG", "0;15")])),
+            Theme::detect(&vars(&[("TERM_PROGRAM", "vscode"), ("COLORFGBG", "0;15")])),
             Theme::Light
         );
         let (palette, unread) = Palette::parse("theme=light:accent=cyan", Theme::Dark);

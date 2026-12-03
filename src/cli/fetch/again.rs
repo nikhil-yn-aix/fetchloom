@@ -132,7 +132,7 @@ pub(super) async fn recover(
 mod tests {
     use super::*;
     use crate::output::{Level, Style};
-    use crate::source::recorded::block_on;
+    use crate::test_support::block_on;
 
     struct Failing(Error);
 

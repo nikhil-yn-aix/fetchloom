@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -13,8 +13,9 @@ use super::*;
 use crate::cache::{Cache, Validators};
 use crate::digest::sha256;
 use crate::net::download::{Expect, Fetch, Fetched};
+use crate::net::scripted::head;
 use crate::net::{Offline, Options, Rate, Split, Splitting};
-use crate::source::recorded::block_on;
+use crate::test_support::block_on;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -147,7 +148,7 @@ fn answer(mut stream: TcpStream, site: &Site) {
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let head = read_head(&mut stream).to_ascii_lowercase();
+    let head = head(&mut stream).to_ascii_lowercase();
     let index = {
         let mut heads = site.heads.lock().unwrap();
         heads.push(head.clone());
@@ -263,15 +264,6 @@ fn present(stream: &TcpStream) -> bool {
         Ok(read) => read > 0,
         Err(err) => err.kind() == std::io::ErrorKind::WouldBlock,
     }
-}
-
-fn read_head(stream: &mut TcpStream) -> String {
-    let mut head = Vec::new();
-    let mut byte = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-        head.push(byte[0]);
-    }
-    String::from_utf8_lossy(&head).into_owned()
 }
 
 /// the network with `jobs` downloads at once, and splitting from the first answer, scaled down

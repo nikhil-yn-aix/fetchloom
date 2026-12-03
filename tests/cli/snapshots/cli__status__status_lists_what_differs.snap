@@ -1,5 +1,5 @@
 ---
-source: tests/cli/project.rs
+source: tests/cli/status.rs
 expression: streams
 ---
 stdout:

@@ -2,8 +2,9 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
 use crate::source::{Access, Reference};
+use crate::test_support::block_on;
 
 const SERIES: &str = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE1nnn/GSE1000/";
 
@@ -77,14 +78,6 @@ fn sizes(listing: &Listing) -> Vec<(&str, Option<u64>)> {
 
 fn accession(text: &str) -> Accession {
     Accession::parse(text).unwrap()
-}
-
-fn paths(listing: &Listing) -> Vec<&str> {
-    listing
-        .files
-        .iter()
-        .map(|file| file.path.as_str())
-        .collect()
 }
 
 /// an index in the form NCBI's file server writes one, linking to `entries`.

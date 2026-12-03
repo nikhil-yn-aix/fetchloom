@@ -3,7 +3,7 @@
 //! absolute path outside the project with no shell, input or transport, within bounds, and any
 //! failure means no answer.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::digest::Sha256;
+use crate::source::local::LineEnds;
 
 /// the most a read may hold. data.lock lists at most 50,000 files a dataset in itself.
 const LARGEST: u64 = 256 << 20;
@@ -346,6 +347,116 @@ pub(crate) fn blobs_hashed(
     }?;
     tracing::debug!(blobs = objects.len(), "read the blobs from git in one run");
     Some(found)
+}
+
+/// those of `files`, each at its path in the project with the SHA-256 and size its pin holds, that
+/// differ from the pin only in their line ends, as git converts a whole file, by the kind they hold
+/// where the pin holds the other: none when none does. it hashes only a plain file whose size and
+/// line ends fit, as [`crate::digest::with_line_ends_made`] counts them, never following a link
+/// git tracks there, as a clone can hold one to a fifo or any file, and for those holding CRLF
+/// reads what git's index and its last commit hold, so the commands that write a file fresh from
+/// that commit are offered only where they write the pin.
+pub(crate) fn line_ends(root: &Path, files: &[(&str, Sha256, u64)]) -> Option<LineEnds> {
+    let mut ends = LineEnds::default();
+    let mut crlf = Vec::new();
+    for (path, sha256, size) in files {
+        let made = crate::volume::read_unfollowed(&super::native(root, path))
+            .ok()
+            .and_then(|file| {
+                let held = file.metadata().ok()?.len();
+                // each line end made the other kind takes a byte off or adds one, so a file over
+                // twice its pin's size, or under half of it, is no such file and is not read
+                if held.abs_diff(*size) > held.min(*size) {
+                    return None;
+                }
+                let made = crate::digest::with_line_ends_made(file, held, *size).ok()??;
+                (made == *sha256).then_some(held > *size)
+            });
+        match made {
+            Some(true) => crlf.push((*path, *sha256, *size)),
+            Some(false) => ends.lf.push((*path).to_owned()),
+            None => {}
+        }
+    }
+    if crlf.is_empty() && ends.lf.is_empty() {
+        return None;
+    }
+    let (restorable, stale) = restorable(root, &crlf);
+    ends.restore = (!restorable.is_empty()).then(|| {
+        let (literal, paths) = crate::source::local::git_paths(&restorable);
+        [
+            crate::suggested::git(root, &format!("{literal}rm --cached -q -- {paths}")),
+            crate::suggested::git(root, &format!("{literal}checkout HEAD -- {paths}")),
+        ]
+    });
+    ends.crlf = crlf.iter().map(|(path, ..)| (*path).to_owned()).collect();
+    ends.stale = stale;
+    Some(ends)
+}
+
+/// `files`, each at its path in the project with the SHA-256 and size its pin holds, split into
+/// those whose one blob in git's index and its last commit holds the pinned bytes, read raw, so no
+/// filter or program the project configures runs, and the rest. the blobs are read with one git
+/// run, or one at a time when that run fails. unstaging one of the first loses nothing, and a
+/// checkout from that commit then writes the pin, once git keeps its bytes as they are.
+fn restorable(root: &Path, files: &[(&str, Sha256, u64)]) -> (Vec<String>, Vec<String>) {
+    if files.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let git = on_path();
+    let listed = git.as_deref().and_then(|git| {
+        let paths: Vec<&str> = files.iter().map(|(path, ..)| *path).collect();
+        Some((
+            staged(git, root, &paths)?,
+            blobs(git, root, "HEAD", &paths)?,
+        ))
+    });
+    let (staged, committed) = listed.unwrap_or_default();
+    let batched = git.as_deref().and_then(|git| {
+        let objects: Vec<&str> = files
+            .iter()
+            .filter_map(|(path, ..)| {
+                staged
+                    .get(*path)
+                    .filter(|object| committed.get(*path) == Some(*object))
+                    .map(String::as_str)
+            })
+            .collect();
+        let found = blobs_hashed(git, root, &objects)?;
+        Some(objects.into_iter().zip(found).collect::<HashMap<_, _>>())
+    });
+    split_restorable(files, (&staged, &committed), |object| {
+        if let Some(batched) = &batched {
+            return batched.get(object).copied().flatten();
+        }
+        blob(git.as_deref()?, root, object)
+            .map(|bytes| (bytes.len() as u64, crate::digest::sha256(&bytes)))
+    })
+}
+
+/// `files`, each at its path with the SHA-256 and size its pin holds, split in one pass, each part
+/// in their order, into those whose blob, one in `staged` and `committed` alike, each naming a
+/// blob by path, holds the pinned bytes, as `read` gives a blob's size and SHA-256 by its name,
+/// and the rest.
+fn split_restorable(
+    files: &[(&str, Sha256, u64)],
+    (staged, committed): (&BTreeMap<String, String>, &BTreeMap<String, String>),
+    mut read: impl FnMut(&str) -> Option<(u64, Sha256)>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut restorable, mut stale) = (Vec::new(), Vec::new());
+    for (path, sha256, size) in files {
+        let pinned = staged
+            .get(*path)
+            .filter(|object| committed.get(*path) == Some(*object))
+            .and_then(|object| read(object))
+            .is_some_and(|(read_size, digest)| read_size == *size && digest == *sha256);
+        if pinned {
+            restorable.push((*path).to_owned());
+        } else {
+            stale.push((*path).to_owned());
+        }
+    }
+    (restorable, stale)
 }
 
 /// one blob's answer in a batch: the name it answers for, and its size and SHA-256, none when git
@@ -1169,5 +1280,55 @@ mod tests {
             .chain(std::io::repeat(b'x').take(LARGEST + 1))
             .chain(&b"\n"[..]);
         assert!(read_answer(&mut std::io::BufReader::new(huge)).is_err());
+    }
+
+    /// a file is checked out fresh only where git's index and last commit hold one blob for it,
+    /// the pinned bytes: a staged change, a commit or a stage it lacks, other bytes or another
+    /// size leave it to LF line ends by hand, and each part keeps the files' order.
+    #[test]
+    fn only_a_blob_staged_and_committed_as_pinned_is_checked_out_fresh() {
+        let (pinned, other) = (b"a,b\n1,2\n".to_vec(), b"a,b\n3,4\n".to_vec());
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        let blobs = HashMap::from([(one.clone(), pinned.clone()), (two.clone(), other)]);
+        let pin = (crate::digest::sha256(&pinned), pinned.len() as u64);
+        let by_path = |objects: &[(&str, &String)]| -> BTreeMap<String, String> {
+            objects
+                .iter()
+                .map(|(path, object)| ((*path).to_owned(), (*object).clone()))
+                .collect()
+        };
+        let staged = by_path(&[
+            ("r/a.csv", &one),
+            ("r/b.csv", &two),
+            ("r/c.csv", &one),
+            ("r/d.csv", &one),
+            ("r/f.csv", &one),
+            ("r/g.csv", &one),
+        ]);
+        let committed = by_path(&[
+            ("r/a.csv", &one),
+            ("r/b.csv", &two),
+            ("r/c.csv", &two),
+            ("r/e.csv", &one),
+            ("r/f.csv", &one),
+            ("r/g.csv", &one),
+        ]);
+        let files: Vec<(&str, Sha256, u64)> = [
+            "r/g.csv", "r/b.csv", "r/c.csv", "r/a.csv", "r/d.csv", "r/e.csv",
+        ]
+        .into_iter()
+        .map(|path| (path, pin.0, pin.1))
+        .chain([("r/f.csv", pin.0, pin.1 + 1)])
+        .collect();
+        let (restorable, stale) = split_restorable(&files, (&staged, &committed), |object| {
+            blobs
+                .get(object)
+                .map(|bytes| (bytes.len() as u64, crate::digest::sha256(bytes)))
+        });
+        assert_eq!(restorable, ["r/g.csv", "r/a.csv"]);
+        assert_eq!(
+            stale,
+            ["r/b.csv", "r/c.csv", "r/d.csv", "r/e.csv", "r/f.csv"]
+        );
     }
 }

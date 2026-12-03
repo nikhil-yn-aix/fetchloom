@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use super::Context;
+use super::sync::arrange::{Action, Reason, Stale};
 use super::sync::disk::{self, Blocker, Entry, Folders, Survey};
-use super::sync::place::{Action, Reason, Stale};
 use super::sync::placed_archives::PlacedArchives;
-use super::sync::{Scope, place};
+use super::sync::{Scope, arrange};
 use crate::cache::{Cache, Identity};
 use crate::digest::{self, Sha256};
 use crate::error::Error;
@@ -84,7 +84,7 @@ pub(super) struct Status {
     unproven: HashMap<String, String>,
     /// the outputs whose folders hold other files than their pins, as sync judges them.
     #[serde(skip)]
-    changed_outputs: Vec<place::ChangedOutput>,
+    changed_outputs: Vec<arrange::ChangedOutput>,
     /// what a sync refuses before it follows a data folder link the first time, as it would
     /// harm what the folder holds.
     #[serde(skip)]
@@ -786,7 +786,7 @@ fn check(
     if let Some(output) = verify {
         status.hashed_only = survey.verify(&project.root, &Scope::All, Some(output))?;
     }
-    if place::untouched(project, &manifest, &survey, &seen, false, &Scope::All)?.is_some() {
+    if arrange::untouched(project, &manifest, &survey, &seen, false, &Scope::All)?.is_some() {
         settled_extra(&mut status, &survey, &manifest);
         return Ok((
             status,
@@ -841,8 +841,8 @@ fn hashed((text, manifest): (String, Manifest)) -> (Manifest, Sha256) {
 }
 
 /// data.toml, by its SHA-256 `manifest`, and data.lock's `lock` text as status read them.
-fn seen(manifest: Sha256, lock: Option<&str>) -> place::Seen {
-    place::Seen {
+fn seen(manifest: Sha256, lock: Option<&str>) -> arrange::Seen {
+    arrange::Seen {
         manifest,
         lock: lock.map(|text| digest::sha256(text.as_bytes())),
     }
@@ -1085,10 +1085,10 @@ fn note_unsupplied(
     let plain = targets
         .iter()
         .zip(actions)
-        .filter(|(_, action)| place::needs_bytes(action))
+        .filter(|(_, action)| arrange::needs_bytes(action))
         .map(|(target, _)| target);
-    let mirrors = place::mirror_reach(mirrored, &survey.state.told, |name| {
-        place::pinned_files(lock, name)
+    let mirrors = arrange::mirror_reach(mirrored, &survey.state.told, |name| {
+        arrange::pinned_files(lock, name)
     });
     let outputs = &status.outputs;
     let held = |name: &str| {
@@ -1098,16 +1098,16 @@ fn note_unsupplied(
             Reach::Lost
         }
     };
-    status.imported_elsewhere = place::unsupplied(plain, (cache, held))
+    status.imported_elsewhere = arrange::unsupplied(plain, (cache, held))
         .into_iter()
         .map(|(name, (_, files))| {
             let paths = files.iter().map(|target| target.path.clone()).collect();
             (name.to_owned(), paths)
         })
         .collect();
-    let forced = place::forced_writes(targets, actions, &status.changed_outputs);
+    let forced = arrange::forced_writes(targets, actions, &status.changed_outputs);
     let forced = forced.iter().map(|at| &targets[*at]);
-    place::note_lost(&mut status.changed_outputs, forced, (cache, &mirrors));
+    arrange::note_lost(&mut status.changed_outputs, forced, (cache, &mirrors));
 }
 
 /// the files of `missing` in a folder that holds no file now, as one deleted whole, each with
@@ -1118,7 +1118,7 @@ fn gone(
     survey: &Survey,
     planned: &plan::Plan<'_>,
 ) -> HashMap<String, String> {
-    let holding = place::holding(
+    let holding = arrange::holding(
         survey
             .disk
             .keys()
@@ -1131,7 +1131,7 @@ fn gone(
         .filter(|target| missing.contains(target.path.as_str()))
         .filter_map(|target| {
             let floor = plan::folder(manifest, target.dataset);
-            let folder = place::emptied(&holding, &target.path, &floor)?;
+            let folder = arrange::emptied(&holding, &target.path, &floor)?;
             Some((target.path.clone(), format!("{folder}/")))
         })
         .collect()
@@ -1168,11 +1168,11 @@ fn compare(
     let going = OnceCell::new();
     let going_now = || {
         going.get_or_init(|| {
-            place::going(
+            arrange::going(
                 survey,
                 targets,
                 (&planned.unknown, &planned.waiting),
-                (&place::Outputs::of(manifest), &project.root),
+                (&arrange::Outputs::of(manifest), &project.root),
             )
         })
     };
@@ -1182,7 +1182,7 @@ fn compare(
     for target in targets {
         let file = native(&project.root, &target.path);
         // sync's own decision for the file, without --force, listed by what a sync does with it
-        let mut action = place::decide(target, survey, false, &file)?;
+        let mut action = arrange::decide(target, survey, false, &file)?;
         // asked of the few files a list needs it for, as each lookup walks the records again
         let record = || survey.state.files.get(&target.path);
         let list = match &action {
@@ -1246,7 +1246,7 @@ fn compare(
     // archive's files, which only the list tells, and so may what it placed of a dataset waiting
     // for its file list, so it is neither extra nor going, and nor is what it placed of a dataset
     // data.lock does not pin, which a sync pins before it places
-    let mut unsure = place::unsure((&planned.unknown, &planned.waiting));
+    let mut unsure = arrange::unsure((&planned.unknown, &planned.waiting));
     unsure.extend(status.unlocked.iter().map(String::as_str));
     let unrecorded = unrecorded_folders(manifest, survey, &planned.unknown);
     (status.unneeded, status.extra) = extra(survey, &wanted, manifest)
@@ -1261,10 +1261,10 @@ fn compare(
     sort_unplaced(status, survey, manifest, &wanted);
     let root = (project.root.as_path(), manifest);
     (status.changed_outputs, _) =
-        place::changed_outputs(root, targets, &actions, survey, &Scope::All);
+        arrange::changed_outputs(root, targets, &actions, survey, &Scope::All);
     status.committed = committed(&project.root, manifest, &status.untracked);
     status.refused =
-        place::refuse_first_follows(project, manifest, (targets, &actions), survey).err();
+        arrange::refuse_first_follows(project, manifest, (targets, &actions), survey).err();
     Ok(actions)
 }
 
@@ -1467,7 +1467,7 @@ fn extra(survey: &Survey, wanted: &HashSet<&str>, manifest: &Manifest) -> Vec<St
         .keys()
         .filter(|path| !wanted.contains(path.as_str()) && !leftovers.contains(path))
         .filter(|path| !survey.made_by_system(path) && !lost.contains(path.as_str()))
-        .filter(|path| !place::passed_over(manifest, survey, path))
+        .filter(|path| !arrange::passed_over(manifest, survey, path))
         .cloned()
         .collect();
     extra.sort_by(|a, b| units::natural(a, b));

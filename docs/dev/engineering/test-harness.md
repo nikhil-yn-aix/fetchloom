@@ -33,6 +33,8 @@ a test that needs what a machine may lack returns early and says `skipped: <reas
 | `file-locks` | a disk that takes file locks |
 | `fifos` | a disk and a system where `mkfifo` makes a named pipe, which fat and exfat refuse |
 | `bash`, `sh`, `zsh`, `fish`, `pwsh` | each shell the quoting test pastes a command into; the completion tests also need `bash` and `pwsh` |
+| `noop-chmod` | the fat mount `FETCHLOOM_TEST_NOOP_CHMOD` names, which refuses chmod |
+| `kaggle-key`, `s2-key`, `s2-quota`, `google-key`, `drive-folder` | what an ignored live test needs: a kaggle login, an `S2_API_KEY` and room in semantic scholar's quota, google application default credentials, and a private drive folder's id in `FETCHLOOM_TEST_LIVE_DRIVE_FOLDER` |
 | `secret-service` | `dbus-daemon`, `dbus-send`, `gnome-keyring-daemon` and `secret-tool`, for a session bus and a gnome keyring of the test's own, which `keyring.rs` keeps keys in |
 | `azurite` | `azurite-blob`, microsoft's emulator of azure blob storage, which checks each shared key and SAS `azurite.rs` sends it through a `Relay`; `npm ci --prefix .github/azurite --ignore-scripts` installs the version ci pins |
 

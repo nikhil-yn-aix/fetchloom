@@ -1,7 +1,8 @@
 use super::*;
 use crate::digest::Md5;
-use crate::source::recorded::{Recorded, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, fixture_bytes};
 use crate::source::{Reference, Remote};
+use crate::test_support::block_on;
 
 /// the files API's answer for one file, at the newest published version of its dataset.
 const FILE: &str = "https://dataverse.harvard.edu/api/files/6867336/versions/:latest-published?returnDatasetVersion=true";

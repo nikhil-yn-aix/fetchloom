@@ -4,7 +4,8 @@ use super::*;
 use crate::digest::Md5;
 use crate::error::Kind;
 use crate::source::Remote;
-use crate::source::recorded::{Recorded, asked, block_on, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::test_support::block_on;
 
 const DOI: &str = "10.5281/zenodo.3608990";
 const HANDLE: &str = "https://doi.org/api/handles/10.5281%2Fzenodo.3608990";

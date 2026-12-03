@@ -13,7 +13,7 @@ use super::{
 };
 use crate::cli::args::Add;
 use crate::cli::project::Report;
-use crate::cli::sync::place::tell_marked;
+use crate::cli::sync::arrange::tell_marked;
 use crate::cli::sync::{self as engine, Given, Loop};
 use crate::cli::{Context, open_cache, peek_cache};
 use crate::error::{Error, Kind};

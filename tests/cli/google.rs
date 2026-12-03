@@ -357,7 +357,7 @@ fn machine() -> Result<Standin> {
     })
 }
 
-/// a command whose cloud storage and token requests go to `standin`.
+/// a command whose cloud storage, drive and token requests go to `standin`.
 fn command(
     sandbox: &Sandbox,
     standin: &Standin,

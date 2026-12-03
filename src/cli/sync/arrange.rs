@@ -1,7 +1,10 @@
 //! making the data folder match the lock: place what is missing, replace what fetchloom placed for
 //! an older pin, remove what no dataset needs, and leave alone every file someone changed or added.
 
+mod aside;
 mod follow;
+mod held;
+mod links;
 mod mark;
 pub(crate) use mark::{is_marker_form, marker_of};
 #[cfg(test)]
@@ -16,6 +19,17 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+pub(crate) use self::aside::restore_aside;
+use self::aside::{
+    AsideAt, SetAside, aside_names, make_way, planned_aside, settle_aside, taken_paths, track_aside,
+};
+pub(super) use self::held::local;
+pub(crate) use self::held::{
+    Cached, Held, cached_at, cached_other_size, doubtful, fits, held, holds_target, mispinned,
+    now_writable, pinned_label, placed_other_size, reads_as_target,
+};
+pub(crate) use self::links::links_copies;
+use self::links::{copies_to_link, link_copies};
 use self::put::put_all;
 use self::tell::tell;
 pub(crate) use self::tell::{edited_copy, emptied, holding, restored_aside, tell_preview};
@@ -23,13 +37,13 @@ use super::Scope;
 use super::disk::{Blocker, Entry, Freeing, LeftBehind, Retired, Survey, edited, hash_plain};
 use crate::cache::{Cache, Doubt};
 use crate::digest::{Block, Sha256};
-use crate::error::{Error, Kind};
+use crate::error::Error;
 use crate::output::{Output, Warning};
 use crate::place::{self, Method, Placer};
 use crate::plan::{self, Target};
 use crate::project::lock::{Lock, LockedFile};
 use crate::project::manifest::{self, Manifest};
-use crate::project::state::{Look, Once, Placed, State, Synced, Told, Uncached};
+use crate::project::state::{Look, Once, Placed, State, Synced, Told};
 use crate::project::{Project, native};
 use crate::source::local::{LineEnds, Reach, Since};
 use crate::stop::Stop;
@@ -421,7 +435,7 @@ impl ChangedOutput {
     }
 
     /// notes those of this output's files git tracks that differ from the pin only in the line
-    /// ends git converted, as [`line_ends`] finds them, `pins`, given the output's name, saying what
+    /// ends git converted, as [`line_ends`](crate::project::git::line_ends) finds them, `pins`, given the output's name, saying what
     /// the pin holds at each path, as its SHA-256 and size.
     pub(crate) fn note_line_ends(
         &mut self,
@@ -440,7 +454,7 @@ impl ChangedOutput {
                     .map(|(sha256, size)| (path.as_str(), *sha256, *size))
             })
             .collect();
-        self.line_ends = line_ends(root, &files);
+        self.line_ends = crate::project::git::line_ends(root, &files);
     }
 
     /// what became of this output's folder and the ways on, as a line of status says it.
@@ -671,37 +685,6 @@ pub(crate) struct Linked {
     pub(crate) method: Method,
     /// the bytes the copy held, which the link frees.
     pub(crate) size: u64,
-}
-
-/// a file `--force` moved aside, deleted once its replacement is in place, else moved back.
-#[derive(Debug)]
-struct SetAside {
-    path: String,
-    /// the hidden name beside it that it was moved to.
-    aside: std::path::PathBuf,
-    /// the files placed in its stead, by path and the bytes data.lock pins there: the one at its
-    /// path, or those under it for a file where a folder belongs.
-    stead: Vec<(String, Sha256)>,
-}
-
-/// an index of [`Placement::set_aside`] by path, to the first set aside from each, as a search from
-/// the start finds it, so a run that sets thousands aside needs no search for each.
-#[derive(Default)]
-struct AsideAt {
-    by_path: HashMap<String, usize>,
-    /// how many of the files set aside are indexed.
-    indexed: usize,
-}
-
-impl AsideAt {
-    /// the first file set aside from `path`, indexing those set aside since the last call.
-    fn find(&mut self, set_aside: &[SetAside], path: &str) -> Option<usize> {
-        for (at, set) in set_aside.iter().enumerate().skip(self.indexed) {
-            self.by_path.entry(set.path.clone()).or_insert(at);
-        }
-        self.indexed = set_aside.len();
-        self.by_path.get(path).copied()
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2013,33 +1996,13 @@ impl<'a> Placing<'a> {
             &contents,
         );
         make_waiting(&project.root, manifest, &mut placer, &placement.elsewhere);
-        placement.made_waiting = unmade
-            .into_iter()
-            .filter(|name| !unmade_folder(&project.root, manifest, name))
-            .collect();
-        placement.marked = mark::untold(&survey.state, &made);
-        placement.kept_in_git = survey
-            .git_keeps
-            .iter()
-            .filter(|(at, kept)| **kept && !survey.state.told.has(Once::Tracked, at))
-            .map(|(at, _)| at.clone())
-            .collect();
-        placement.in_git = Project::repository(&project.root).is_some();
-        // git keeps a link as a file and never looks behind it, so no line hides what lies there
-        let through_link = survey
-            .followed
-            .iter()
-            .any(|link| super::disk::is_inside(&manifest.data_dir, &link.path));
-        let told_rule = !made.is_empty()
-            && !through_link
-            && mark::tell_hiding_line(output, &project.root, &manifest.data_dir, &mut survey.state);
-        let mut told_link = false;
-        if placement.in_git {
-            for link in &survey.followed {
-                told_link |=
-                    mark::tell_link_line(output, &project.root, &link.path, &mut survey.state);
-            }
-        }
+        let (told_rule, told_link) = note_git(
+            output,
+            (project, manifest),
+            &mut survey,
+            &mut placement,
+            (unmade, &made),
+        );
         let needs_writing = survey.needs_writing;
         let checked = survey.started;
         let threads = survey.threads;
@@ -2271,6 +2234,45 @@ pub(crate) fn tell_marked(output: &Output, placement: &Placement) {
         );
     }
     mark::tell_made(output, &placement.marked, placement.in_git, "Ignored");
+}
+
+/// what a placing says about git once its markers are written: the folders still waiting, the
+/// markers not told yet, and what git keeps. says whether it told the rule that hides the data
+/// folder, and whether it told a line for a link a data folder is followed through.
+fn note_git(
+    output: &Output,
+    (project, manifest): (&Project, &Manifest),
+    survey: &mut Survey,
+    placement: &mut Placement,
+    (unmade, made): (Vec<String>, &[(String, bool)]),
+) -> (bool, bool) {
+    placement.made_waiting = unmade
+        .into_iter()
+        .filter(|name| !unmade_folder(&project.root, manifest, name))
+        .collect();
+    placement.marked = mark::untold(&survey.state, made);
+    placement.kept_in_git = survey
+        .git_keeps
+        .iter()
+        .filter(|(at, kept)| **kept && !survey.state.told.has(Once::Tracked, at))
+        .map(|(at, _)| at.clone())
+        .collect();
+    placement.in_git = Project::repository(&project.root).is_some();
+    // git keeps a link as a file and never looks behind it, so no line hides what lies there
+    let through_link = survey
+        .followed
+        .iter()
+        .any(|link| super::disk::is_inside(&manifest.data_dir, &link.path));
+    let told_rule = !made.is_empty()
+        && !through_link
+        && mark::tell_hiding_line(output, &project.root, &manifest.data_dir, &mut survey.state);
+    let mut told_link = false;
+    if placement.in_git {
+        for link in &survey.followed {
+            told_link |= mark::tell_link_line(output, &project.root, &link.path, &mut survey.state);
+        }
+    }
+    (told_rule, told_link)
 }
 
 /// the stop of a sync that placed `placed` of its `todo` files: how many are in place, as each
@@ -2588,285 +2590,6 @@ fn output_gained(manifest: &Manifest, survey: &Survey) -> bool {
         .is_some()
 }
 
-/// a file sync may link to the cache's copy of its bytes once placing is done.
-struct ToLink<'t, 'a> {
-    target: &'t Target<'a>,
-    /// how the scan saw it, as it must still look when the link takes its name.
-    seen: Look,
-    /// whether this run read it and found the pinned bytes, so it is not read again.
-    proven: bool,
-    /// whether the scan found it with no other name, which makes a hardlink's record a copy.
-    alone: bool,
-}
-
-/// the files of `targets` that may be copies of their own sync can link to the cache, as
-/// `actions` leave them: kept files the state records as copies or as hardlinks that lost their
-/// other name, and files this run read and took as placed.
-fn copies_to_link<'t, 'a>(
-    targets: &'t [Target<'a>],
-    actions: &[Action],
-    survey: &Survey,
-) -> Vec<ToLink<'t, 'a>> {
-    targets
-        .iter()
-        .zip(actions)
-        .filter_map(|(target, action)| match action {
-            Action::Keep => {
-                let placed = survey.state.files.get(&target.path)?;
-                let alone = placed.method == Method::Hardlink && survey.is_alone(&target.path);
-                is_copy(placed, alone).then(|| ToLink {
-                    target,
-                    seen: placed.look,
-                    proven: placed.racy_intact.get().is_some(),
-                    alone,
-                })
-            }
-            // a file taken as placed has a record of its own now, which says how it stands
-            Action::Adopt(seen) => Some(ToLink {
-                target,
-                seen: *seen,
-                proven: true,
-                alone: false,
-            }),
-            Action::Vouch(seen) if survey.is_alone(&target.path) => Some(ToLink {
-                target,
-                seen: *seen,
-                proven: true,
-                alone: true,
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-/// whether the file `placed` records is a copy of its own of its cached object that sync may
-/// link: placed read-only as a copy, or as a hardlink that is now `alone`, with no other name,
-/// and never found to hold other bytes or refused a link. a clone shares its blocks with the
-/// cache's copy already, and no look tells it from a copy, so it stays as it is. a dataset that
-/// asks for copies has each of its copies recorded writable, placed so or taken as placed while
-/// writable, so none is ever linked.
-fn is_copy(placed: &Placed, alone: bool) -> bool {
-    !placed.writable
-        && !placed.unlinkable
-        && match placed.method {
-            Method::Copy => true,
-            Method::Hardlink => alone,
-            Method::Reflink => false,
-        }
-}
-
-/// whether files in the data folder at `folder` can be links to the cache at `cache`, as far as a
-/// look at the two tells, before any file is read: both on one disk, which is not FAT or exFAT,
-/// and the cache not mounted read-only.
-fn links_possible(folder: &Path, cache: &Path) -> bool {
-    crate::space::same_disk(folder, cache) == Some(true)
-        && !crate::space::Filesystem::of(folder).serializes()
-        && !crate::volume::read_only(cache)
-}
-
-/// whether a sync of `scope` with nothing else to do would link a file to the cache: a copy of its
-/// own, as [`is_copy`] tells, looking as recorded, whose object the cache holds out of doubt, where
-/// [`links_possible`]. the state and the survey tell which files may be such copies; a project
-/// with none pays nothing, and one that cannot link a look at two folders. a cache found holding
-/// none of their objects is noted in the state when `remember`, so later syncs look at the folders
-/// those objects would sit in rather than at every object, until the cache takes one; a folder
-/// changed in the last two seconds may change again within its clock's tick, so it is not noted.
-pub(crate) fn links_copies(
-    project: &Project,
-    manifest: &Manifest,
-    survey: &mut Survey,
-    cache: &Cache,
-    scope: &Scope,
-    remember: bool,
-) -> bool {
-    let found = &*survey;
-    let mut copies = found
-        .state
-        .files
-        .iter()
-        .filter(|(path, placed)| {
-            scope.includes(&placed.dataset)
-                && is_copy(
-                    placed,
-                    placed.method == Method::Hardlink && found.is_alone(path),
-                )
-                && found.disk.get(*path) == Some(&placed.look)
-        })
-        .map(|(_, placed)| placed)
-        .peekable();
-    // one copy says the two folders are worth a look, which can then spare a look at every copy
-    if copies.peek().is_none() {
-        return false;
-    }
-    let Ok(folder) = project.planned_data_dir(manifest) else {
-        return false;
-    };
-    if !links_possible(&folder, cache.root()) {
-        return false;
-    }
-    let copies: Vec<&Placed> = copies.collect();
-    let uncached = Uncached {
-        cache: cache.root().to_string_lossy().into_owned(),
-        copies: summed(&copies),
-        newest: cache.newest_folder(copies.iter().map(|placed| &placed.sha256)),
-    };
-    if found.state.uncached.as_ref() == Some(&uncached) {
-        return false;
-    }
-    let Ok(marks) = cache.doubts() else {
-        return false;
-    };
-    let _span = tracing::debug_span!("cached_copies", copies = copies.len()).entered();
-    if copies
-        .iter()
-        .any(|placed| cache.holds_trusted(&placed.sha256, placed.look.size, &marks))
-    {
-        return true;
-    }
-    let settled = crate::units::nanos(std::time::SystemTime::now()).saturating_sub(uncached.newest)
-        >= SETTLED_FOLDER;
-    if remember && settled {
-        survey.state.uncached = Some(uncached);
-        survey.needs_writing = true;
-    }
-    false
-}
-
-/// how long a folder of objects must have stood unchanged before a sync notes its time: a change
-/// within the tick of a coarse clock, as two seconds on fat or a few milliseconds on ext4, can
-/// leave its time as it was.
-const SETTLED_FOLDER: u64 = 2_000_000_000;
-
-/// the copies `copies` summed up from their SHA-256 in their order, so the copies of another
-/// sync, as a data folder put back from a backup adds, sum up otherwise.
-fn summed(copies: &[&Placed]) -> u64 {
-    copies.iter().fold(0xcbf2_9ce4_8422_2325, |sum, placed| {
-        let mut head = [0; 8];
-        head.copy_from_slice(&placed.sha256.bytes()[..8]);
-        (sum ^ u64::from_le_bytes(head)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// links each file of `found` that the state still records as a copy of its own to the cache's
-/// copy of its bytes, as placing links a new file, where [`links_possible`]: the file is read
-/// first unless this run already read it, and a file whose bytes prove other than the pinned ones,
-/// or that the disk refuses a link for, is marked so no later sync tries it again. a file with
-/// another name stays, since a link frees nothing, as does one the cache cannot vouch for; a file
-/// changed meanwhile or held open, as windows holds one, stays as it is for the next sync. says
-/// whether the state changed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is a part of the placing whose copies are linked"
-)]
-fn link_copies(
-    project: &Project,
-    placer: &Placer,
-    cache: &Cache,
-    work: &Work,
-    found: &[ToLink],
-    state: &mut State,
-    checked: u64,
-    placement: &mut Placement,
-) -> bool {
-    let found: Vec<&ToLink> = found
-        .iter()
-        .filter(|item| {
-            state
-                .files
-                .get(&item.target.path)
-                .is_some_and(|placed| is_copy(placed, item.alone))
-        })
-        .collect();
-    if found.is_empty() || !links_possible(placer.root(), cache.root()) {
-        return false;
-    }
-    let Ok(marks) = cache.doubts() else {
-        return false;
-    };
-    let mut changed = false;
-    let mut chosen: Vec<(&ToLink, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    for item in found {
-        let destination = native(&project.root, &item.target.path);
-        let Some(record) = state.files.get_mut(&item.target.path) else {
-            continue;
-        };
-        if record.method == Method::Copy && place::has_other_names(&destination) {
-            record.unlinkable = true;
-            changed = true;
-            continue;
-        }
-        if let Ok(Some(object)) = cache.trusted(&item.target.sha256, Some(item.target.size), &marks)
-        {
-            chosen.push((item, object, destination));
-        }
-    }
-    if chosen.is_empty() {
-        return changed;
-    }
-    let _span = tracing::debug_span!("link_copies", files = chosen.len()).entered();
-    // so a CLI test can change a copy between what proved its bytes and its link
-    #[cfg(debug_assertions)]
-    crate::stop::hold("FETCHLOOM_TEST_HOLD_LINK");
-    let relinked = placer.relink_all(
-        chosen.len(),
-        |index| place::Relink {
-            object: chosen[index].1.clone(),
-            destination: chosen[index].2.clone(),
-        },
-        |index| {
-            let (item, _, destination) = &chosen[index];
-            if item.proven {
-                return Some(true);
-            }
-            let block = Block::sized(item.target.size.saturating_add(1));
-            match hash_plain(destination, block) {
-                Ok(digest) => Some(digest == item.target.sha256),
-                // a file this user may not read is no copy sync can vouch for
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Some(false),
-                Err(_) => None,
-            }
-        },
-        |index, now| Look::of(now) == chosen[index].0.seen,
-    );
-    for ((item, _, _), relinked) in chosen.iter().zip(relinked) {
-        let Some(record) = state.files.get_mut(&item.target.path) else {
-            continue;
-        };
-        match relinked {
-            place::Relinked::Linked(method, linked) => {
-                record.method = method;
-                record.look = Look::of(&linked);
-                record.writable = false;
-                record.checked = checked;
-                Work::add(
-                    if method == Method::Reflink {
-                        &work.reflinks
-                    } else {
-                        &work.hardlinks
-                    },
-                    1,
-                );
-                placement.relinked.insert(
-                    item.target.path.clone(),
-                    Linked {
-                        dataset: item.target.dataset.to_owned(),
-                        method,
-                        size: item.target.size,
-                    },
-                );
-                changed = true;
-            }
-            place::Relinked::Refused | place::Relinked::Other => {
-                tracing::debug!(path = %item.target.path, "a copy that stays a file of its own");
-                record.unlinkable = true;
-                changed = true;
-            }
-            place::Relinked::Kept => {}
-        }
-    }
-    changed
-}
-
 /// the paths of the files of the datasets `names` a placing records afresh, each with whether it
 /// places the file where nothing stood, rather than taking a file already there as placed.
 fn added_here(
@@ -2930,83 +2653,6 @@ fn undo(
     !gone.is_empty()
 }
 
-/// deletes each file `--force` moved aside once `in_place` says every file in its stead is in
-/// place, else moves it back, so a failed or stopped replacement leaves it. returns each that
-/// cannot go back, as when a folder took its path, by its hidden name's path in the project, with
-/// the path it had. a stop does not stop this.
-fn settle_aside(
-    project: &Project,
-    root: &Path,
-    threads: crate::threads::Threads,
-    placement: &Placement,
-    in_place: impl Fn(&(String, Sha256)) -> bool,
-) -> Vec<(String, String)> {
-    let mut stays = Vec::new();
-    if placement.set_aside.is_empty() {
-        return stays;
-    }
-    let mut placer = Placer::new(root).with_threads(threads);
-    for set in &placement.set_aside {
-        let back = !set.stead.iter().all(&in_place);
-        let done = if back {
-            placer.move_back(&set.aside, &native(&project.root, &set.path))
-        } else {
-            remove_set_aside(&mut placer, &set.aside)
-        };
-        if let Err(err) = done {
-            tracing::debug!(path = %set.path, %err, "a file --force moved aside stays where it was moved");
-            let name = set.aside.file_name().unwrap_or_default().to_string_lossy();
-            if back {
-                let hidden = match set.path.rsplit_once('/') {
-                    Some((folder, _)) => format!("{folder}/{name}"),
-                    None => name.into_owned(),
-                };
-                stays.push((hidden, set.path.clone()));
-            }
-        }
-    }
-    stays
-}
-
-/// removes the person's file `--force` set aside at `aside` once what replaces it is in place.
-/// windows refuses to remove a read-only file, so its flag is cleared first, unless the file has
-/// another name, whose flag that would clear too.
-fn remove_set_aside(placer: &mut Placer, aside: &Path) -> std::io::Result<()> {
-    let refused = match placer.remove(aside, false, None) {
-        Err(refused) if cfg!(windows) && refused.kind() == std::io::ErrorKind::PermissionDenied => {
-            refused
-        }
-        removed => return removed,
-    };
-    let Ok(found) = fs::symlink_metadata(aside) else {
-        return Err(refused);
-    };
-    let mut permissions = found.permissions();
-    if !found.is_file() || !permissions.readonly() || place::has_other_names(aside) {
-        return Err(refused);
-    }
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "windows keeps a read-only file from being removed"
-    )]
-    permissions.set_readonly(false);
-    fs::set_permissions(aside, permissions)?;
-    placer.remove(aside, false, None)
-}
-
-/// records in `state` the files of `stays` that `--force` kept aside, and forgets each kept aside
-/// that is no longer under `root`, as once a person moved it. says whether it recorded any, and
-/// whether it forgot any.
-fn track_aside(root: &Path, state: &mut State, stays: Vec<(String, String)>) -> (bool, bool) {
-    let recorded = !stays.is_empty();
-    state.aside.extend(stays);
-    let before = state.aside.len();
-    state
-        .aside
-        .retain(|hidden, _| now(&native(root, hidden)).is_some());
-    (recorded, state.aside.len() != before)
-}
-
 /// forgets each file `state` records as being replaced that this run placed, `checked` being the
 /// start of its scan, whose record went, or that is there again; says whether any went.
 fn forget_replaced(root: &Path, state: &mut State, checked: u64) -> bool {
@@ -3019,68 +2665,6 @@ fn forget_replaced(root: &Path, state: &mut State, checked: u64) -> bool {
             && now(&native(root, path)).is_none()
     });
     state.replacing.len() != before
-}
-
-/// gives each file `--force` moved aside its name back where a run cut off at once left it
-/// hidden and nothing took the name since, in any dataset, and returns those names; with `dry`,
-/// only the survey sees them back. a record whose hidden file is gone is forgotten, and one whose
-/// name is taken stays, for sync and status to say where the file is.
-pub(crate) fn restore_aside(
-    project: &Project,
-    data_dir: &str,
-    survey: &mut Survey,
-    dry: bool,
-) -> Vec<String> {
-    if survey.state.aside.is_empty() {
-        return Vec::new();
-    }
-    let placer = Placer::new(&native(&project.root, data_dir));
-    let aside: Vec<(String, String)> = survey
-        .state
-        .aside
-        .iter()
-        .map(|(hidden, path)| (hidden.clone(), path.clone()))
-        .collect();
-    let mut restored = Vec::new();
-    for (hidden, path) in aside {
-        if !survey.disk.contains_key(&hidden) {
-            survey.state.aside.remove(&hidden);
-            survey.needs_writing = true;
-            continue;
-        }
-        if !survey.is_free(&path) {
-            continue;
-        }
-        if !dry {
-            let back = placer.move_back(
-                &native(&project.root, &hidden),
-                &native(&project.root, &path),
-            );
-            if let Err(err) = back {
-                tracing::debug!(%path, %err, "could not give a file --force moved aside its name back");
-                continue;
-            }
-            survey.state.aside.remove(&hidden);
-            survey.needs_writing = true;
-        }
-        survey.renamed(&hidden, &path);
-        restored.push(path);
-    }
-    restored
-}
-
-/// the hidden name written down for the file at `path`, which `--force` moves out of the way,
-/// before settling began. a file with none is never moved.
-fn planned_aside(
-    project: &Project,
-    placement: &Placement,
-    path: &str,
-) -> std::io::Result<std::path::PathBuf> {
-    placement
-        .aside_names
-        .get(path)
-        .map(|hidden| native(&project.root, hidden))
-        .ok_or_else(|| std::io::Error::other("no hidden name was written down for it first"))
 }
 
 /// writes to the state, before settling moves or removes anything, the hidden name each file
@@ -3390,149 +2974,6 @@ fn restore(survey: &Survey, path: &str, placement: &mut Placement) {
         placement.restored.push(path.to_owned());
         placement.repaired.insert(path.to_owned());
     }
-}
-
-/// the most names [`keep_aside`] tries beside one file.
-const MOST_KEPT: u32 = 100;
-
-/// takes the file at `target`'s place away for its pinned copy, keeping a changed cache link beside
-/// it so the edit survives, and a `forced` file aside until the pinned one is in place.
-fn make_way(
-    project: &Project,
-    placer: &mut Placer,
-    survey: &Survey,
-    taken: &HashSet<&str>,
-    target: &Target,
-    forced: bool,
-    placement: &mut Placement,
-) -> Result<(), Error> {
-    let path = target.path.as_str();
-    let method = survey.state.files.get(path).map(|placed| placed.method);
-    if survey.elsewhere.contains(path) {
-        let kept_as = keep_aside(project, placer, taken, path, method)?;
-        placement.changed_copies.push(ChangedCopy {
-            path: path.to_owned(),
-            kept_as,
-        });
-        // so a CLI test can stop the run with a changed copy kept beside its file
-        #[cfg(debug_assertions)]
-        crate::stop::hold("FETCHLOOM_TEST_HOLD_KEPT");
-        return Ok(());
-    }
-    // what changed under its size and time may be someone's edit, so it moves aside, kept
-    if survey.damaged.contains(path) {
-        let kept_as = keep_moved(project, placer, taken, path)?;
-        placement.changed_copies.push(ChangedCopy {
-            path: path.to_owned(),
-            kept_as,
-        });
-        return Ok(());
-    }
-    let destination = native(&project.root, path);
-    if forced {
-        let aside = planned_aside(project, placement, path)
-            .and_then(|aside| placer.move_aside_to(&destination, &aside).map(|()| aside))
-            .map_err(|err| local(&destination, &err))?;
-        placement.set_aside.push(SetAside {
-            path: path.to_owned(),
-            aside,
-            stead: vec![(path.to_owned(), target.sha256)],
-        });
-        // so a CLI test can cut the run off with a person's file under its hidden name
-        #[cfg(debug_assertions)]
-        crate::stop::hold("FETCHLOOM_TEST_HOLD_ASIDE");
-        return Ok(());
-    }
-    placer
-        .remove(&destination, false, method)
-        .map_err(|err| local(&destination, &err))?;
-    // so a CLI test can cut the run off with a replaced file gone and its stead not placed yet
-    #[cfg(debug_assertions)]
-    crate::stop::hold("FETCHLOOM_TEST_HOLD_REPLACE");
-    Ok(())
-}
-
-/// the names a changed copy of `path` may be kept under, in the order tried: `<path>.changed`,
-/// then `<path>.changed.2` and on, skipping any name another locked file takes.
-fn aside_names<'n>(path: &'n str, taken: &'n HashSet<&str>) -> impl Iterator<Item = String> + 'n {
-    (1..=MOST_KEPT)
-        .map(move |number| {
-            if number == 1 {
-                format!("{path}.changed")
-            } else {
-                format!("{path}.changed.{number}")
-            }
-        })
-        .filter(move |name| !taken.contains(name.as_str()))
-}
-
-/// the paths of `targets` when a file of the survey was changed through another of its links or
-/// under its size and time, which [`aside_names`] passes over, and none otherwise.
-fn taken_paths<'t>(survey: &Survey, targets: &'t [Target<'_>]) -> HashSet<&'t str> {
-    if survey.elsewhere.is_empty() && survey.damaged.is_empty() {
-        return HashSet::new();
-    }
-    targets.iter().map(|target| target.path.as_str()).collect()
-}
-
-/// keeps the changed copy linked at `path` under the first free name of [`aside_names`], as a
-/// second link, or a copy while other names share it, then removes `path`. returns that name.
-fn keep_aside(
-    project: &Project,
-    placer: &mut Placer,
-    taken: &HashSet<&str>,
-    path: &str,
-    method: Option<Method>,
-) -> Result<String, Error> {
-    let from = native(&project.root, path);
-    let shared = place::has_other_names(&from);
-    let writable = now_writable(&from);
-    for name in aside_names(path, taken) {
-        let aside = native(&project.root, &name);
-        let kept = if shared {
-            placer.copy_file(&from, &aside, writable).map(drop)
-        } else {
-            placer.link_file(&from, &aside)
-        };
-        match kept {
-            Ok(()) => {
-                placer
-                    .remove(&from, false, method)
-                    .map_err(|err| local(&from, &err))?;
-                return Ok(name);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(local(&aside, &err)),
-        }
-    }
-    let full = std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!("{MOST_KEPT} changed copies are already kept beside it"),
-    );
-    Err(local(&from, &full))
-}
-
-/// moves the changed file at `path`, which has no other name, to the first free name of
-/// [`aside_names`], never replacing one, and returns that name.
-fn keep_moved(
-    project: &Project,
-    placer: &mut Placer,
-    taken: &HashSet<&str>,
-    path: &str,
-) -> Result<String, Error> {
-    let from = native(&project.root, path);
-    for name in aside_names(path, taken) {
-        match placer.move_aside_to(&from, &native(&project.root, &name)) {
-            Ok(()) => return Ok(name),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(local(&from, &err)),
-        }
-    }
-    let full = std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!("{MOST_KEPT} changed copies are already kept beside it"),
-    );
-    Err(local(&from, &full))
 }
 
 /// removes the entry in the way, without following it, if it is still what the survey listed: a
@@ -4105,116 +3546,6 @@ pub(crate) fn git_tracked(root: &Path, at: &str, paths: &[&str]) -> Vec<String> 
     tracked
 }
 
-/// those of `files`, each at its path in the project with the SHA-256 and size its pin holds, that
-/// differ from the pin only in their line ends, as git converts a whole file, by the kind they hold
-/// where the pin holds the other: none when none does. it hashes only a plain file whose size and
-/// line ends fit, as [`crate::digest::with_line_ends_made`] counts them, never following a link
-/// git tracks there, as a clone can hold one to a fifo or any file, and for those holding CRLF
-/// reads what git's index and its last commit hold, so the commands that write a file fresh from
-/// that commit are offered only where they write the pin.
-pub(crate) fn line_ends(root: &Path, files: &[(&str, Sha256, u64)]) -> Option<LineEnds> {
-    let mut ends = LineEnds::default();
-    let mut crlf = Vec::new();
-    for (path, sha256, size) in files {
-        let made = crate::volume::read_unfollowed(&native(root, path))
-            .ok()
-            .and_then(|file| {
-                let held = file.metadata().ok()?.len();
-                // each line end made the other kind takes a byte off or adds one, so a file over
-                // twice its pin's size, or under half of it, is no such file and is not read
-                if held.abs_diff(*size) > held.min(*size) {
-                    return None;
-                }
-                let made = crate::digest::with_line_ends_made(file, held, *size).ok()??;
-                (made == *sha256).then_some(held > *size)
-            });
-        match made {
-            Some(true) => crlf.push((*path, *sha256, *size)),
-            Some(false) => ends.lf.push((*path).to_owned()),
-            None => {}
-        }
-    }
-    if crlf.is_empty() && ends.lf.is_empty() {
-        return None;
-    }
-    let (restorable, stale) = restorable(root, &crlf);
-    ends.restore = (!restorable.is_empty()).then(|| {
-        let (literal, paths) = crate::source::local::git_paths(&restorable);
-        [
-            crate::suggested::git(root, &format!("{literal}rm --cached -q -- {paths}")),
-            crate::suggested::git(root, &format!("{literal}checkout HEAD -- {paths}")),
-        ]
-    });
-    ends.crlf = crlf.iter().map(|(path, ..)| (*path).to_owned()).collect();
-    ends.stale = stale;
-    Some(ends)
-}
-
-/// `files`, each at its path in the project with the SHA-256 and size its pin holds, split into
-/// those whose one blob in git's index and its last commit holds the pinned bytes, read raw, so no
-/// filter or program the project configures runs, and the rest. the blobs are read with one git
-/// run, or one at a time when that run fails. unstaging one of the first loses nothing, and a
-/// checkout from that commit then writes the pin, once git keeps its bytes as they are.
-fn restorable(root: &Path, files: &[(&str, Sha256, u64)]) -> (Vec<String>, Vec<String>) {
-    if files.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let git = crate::project::git::on_path();
-    let listed = git.as_deref().and_then(|git| {
-        let paths: Vec<&str> = files.iter().map(|(path, ..)| *path).collect();
-        Some((
-            crate::project::git::staged(git, root, &paths)?,
-            crate::project::git::blobs(git, root, "HEAD", &paths)?,
-        ))
-    });
-    let (staged, committed) = listed.unwrap_or_default();
-    let batched = git.as_deref().and_then(|git| {
-        let objects: Vec<&str> = files
-            .iter()
-            .filter_map(|(path, ..)| {
-                staged
-                    .get(*path)
-                    .filter(|object| committed.get(*path) == Some(*object))
-                    .map(String::as_str)
-            })
-            .collect();
-        let found = crate::project::git::blobs_hashed(git, root, &objects)?;
-        Some(objects.into_iter().zip(found).collect::<HashMap<_, _>>())
-    });
-    split_restorable(files, (&staged, &committed), |object| {
-        if let Some(batched) = &batched {
-            return batched.get(object).copied().flatten();
-        }
-        crate::project::git::blob(git.as_deref()?, root, object)
-            .map(|bytes| (bytes.len() as u64, crate::digest::sha256(&bytes)))
-    })
-}
-
-/// `files`, each at its path with the SHA-256 and size its pin holds, split in one pass, each part
-/// in their order, into those whose blob, one in `staged` and `committed` alike, each naming a
-/// blob by path, holds the pinned bytes, as `read` gives a blob's size and SHA-256 by its name,
-/// and the rest.
-fn split_restorable(
-    files: &[(&str, Sha256, u64)],
-    (staged, committed): (&BTreeMap<String, String>, &BTreeMap<String, String>),
-    mut read: impl FnMut(&str) -> Option<(u64, Sha256)>,
-) -> (Vec<String>, Vec<String>) {
-    let (mut restorable, mut stale) = (Vec::new(), Vec::new());
-    for (path, sha256, size) in files {
-        let pinned = staged
-            .get(*path)
-            .filter(|object| committed.get(*path) == Some(*object))
-            .and_then(|object| read(object))
-            .is_some_and(|(read_size, digest)| read_size == *size && digest == *sha256);
-        if pinned {
-            restorable.push((*path).to_owned());
-        } else {
-            stale.push((*path).to_owned());
-        }
-    }
-    (restorable, stale)
-}
-
 /// `at`, a folder in the project at `root`, as a command run in the current folder names it.
 fn as_named(root: &Path, at: &str) -> String {
     let here = std::env::current_dir().unwrap_or_else(|_| root.to_path_buf());
@@ -4501,166 +3832,11 @@ fn adoption(
     }
 }
 
-/// whether the file at `path`, seen as `look`, holds the target's bytes, or why it could not be
-/// read; only a file of the target's size is read.
-pub(crate) fn reads_as_target(target: &Target, look: &Look, path: &Path) -> std::io::Result<bool> {
-    if look.size != target.size {
-        return Ok(false);
-    }
-    hash_plain(path, Block::sized(look.size.saturating_add(1)))
-        .map(|digest| digest == target.sha256)
-}
-
-/// whether the file at `path` holds the target's bytes; only a readable file of its size is hashed.
-pub(crate) fn holds_target(target: &Target, look: &Look, path: &Path) -> bool {
-    reads_as_target(target, look, path).unwrap_or(false)
-}
-
-/// what a file fetchloom placed holds once it no longer looks as placed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Held {
-    /// the bytes data.lock pins there.
-    Pinned,
-    /// the bytes placed there for another pin, as a touch or a restore from a backup leaves them,
-    /// so no edit.
-    Earlier,
-    /// other bytes: an edit.
-    Other,
-}
-
-/// what the file at `path`, recorded as `placed` and seen as `look`, holds. only a readable file of
-/// the target's size or of the placed size is hashed, and once.
-pub(crate) fn held(target: &Target, placed: &Placed, look: &Look, path: &Path) -> Held {
-    let earlier = placed.sha256 != target.sha256 && look.size == placed.look.size;
-    if look.size != target.size && !earlier {
-        return Held::Other;
-    }
-    match hash_plain(path, Block::sized(look.size.saturating_add(1))) {
-        Ok(digest) if look.size == target.size && digest == target.sha256 => Held::Pinned,
-        Ok(digest) if earlier && digest == placed.sha256 => Held::Earlier,
-        _ => Held::Other,
-    }
-}
-
-pub(crate) fn now_writable(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.permissions().readonly())
-}
-
-/// whether a file placed as `placed` has its dataset's mode: writable for `copy = true`, else no
-/// cache link someone made writable, which opens the copy every project shares to edits, and no
-/// writable copy fetchloom made while the dataset asked for copies. a person's own file stays.
-pub(crate) fn fits(target: &Target, placed: &Placed, survey: &Survey) -> bool {
-    if target.copy {
-        placed.writable
-    } else if placed.method == Method::Hardlink {
-        !survey.writable.contains(&target.path)
-    } else {
-        !placed.writable || placed.adopted
-    }
-}
-
-/// the size of the bytes `sha256` names when the file at `path`, still as `placed` records it,
-/// hashes to them at another size than `size`. only such a file is read.
-pub(crate) fn placed_other_size(
-    path: &Path,
-    placed: &Placed,
-    sha256: &Sha256,
-    size: u64,
-) -> Option<u64> {
-    (placed.sha256 == *sha256
-        && placed.look.size != size
-        && now(path) == Some(placed.look)
-        && hash_plain(path, Block::sized(placed.look.size.saturating_add(1)))
-            .is_ok_and(|digest| digest == *sha256))
-    .then_some(placed.look.size)
-}
-
-/// the size of the bytes `sha256` names when the cache holds them at another size than `size`,
-/// hashed to be sure, since a damaged copy proves nothing.
-pub(crate) fn cached_other_size(cache: &Cache, sha256: &Sha256, size: u64) -> Option<u64> {
-    match cached_at(cache, sha256, size) {
-        Cached::Other(found) => Some(found),
-        Cached::Absent | Cached::Here => None,
-    }
-}
-
-/// what the cache holds of a SHA-256 pinned at `size`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cached {
-    Absent,
-    /// the object, at `size`, as [`Cache::find`] finds it.
-    Here,
-    /// the object at another size, hashed to be sure, which no download could fix.
-    Other(u64),
-}
-
-/// what [`Cache::find`] with `size` and [`cached_other_size`] would say, from one look.
-pub(crate) fn cached_at(cache: &Cache, sha256: &Sha256, size: u64) -> Cached {
-    let Some(found) = cache
-        .find(sha256, None)
-        .and_then(|path| Some((fs::symlink_metadata(&path).ok()?.len(), path)))
-    else {
-        return Cached::Absent;
-    };
-    match found {
-        (found, _) if found == size => Cached::Here,
-        (found, path)
-            if crate::volume::read_unfollowed(&path)
-                .and_then(|file| Sha256::of_reader(file, Block::sized(found.saturating_add(1))))
-                .is_ok_and(|digest| digest == *sha256) =>
-        {
-            Cached::Other(found)
-        }
-        _ => Cached::Absent,
-    }
-}
-
-/// the error for `label`, pinned at `size` bytes though its SHA-256 names `actual` bytes: no source
-/// can send both, so data.lock is wrong, and only a person can tell what it said before.
-pub(crate) fn mispinned(label: &str, size: u64, actual: u64) -> Error {
-    Error::new(
-        Kind::ProjectInvalid,
-        format!(
-            "data.lock pins {label} at {size} bytes, but its SHA-256 is that of {actual} bytes on this machine"
-        ),
-    )
-    .help(format!(
-        "data.lock was edited by hand or damaged: restore it from git, or set the size of {label} to {actual} in data.lock"
-    ))
-}
-
-/// the label errors give `target` when data.lock pins it as a file of its own, not one inside
-/// an archive: its dataset and its path there.
-pub(crate) fn pinned_label(target: &Target) -> Option<String> {
-    let file = target.file;
-    file.unpacks_to
-        .is_none()
-        .then(|| format!("{}/{}", target.dataset, file.path))
-}
-
-pub(super) fn local(path: &Path, err: &std::io::Error) -> Error {
-    Error::io(format_args!("could not place {}", path.display()), err)
-}
-
-/// what stops a run at an object that could not be checked, sealed or marked for repair.
-pub(crate) fn doubtful(doubt: &Doubt) -> Error {
-    let object = doubt.object.display();
-    if doubt.changed {
-        Error::io(
-            format_args!("could not note that {object}, a file in the cache, changed"),
-            &doubt.error,
-        )
-    } else {
-        Error::io(
-            format_args!("could not check {object}, a file in the cache, before placing it"),
-            &doubt.error,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::links::is_copy;
     use super::*;
+    use crate::error::Kind;
 
     /// the count of files a stop left in place agrees with its verb: one is, more are.
     #[test]
@@ -4716,56 +3892,6 @@ mod tests {
         );
         assert_eq!(too_large(&targets, &actions, 11, |_| true), None);
         assert_eq!(too_large(&targets, &actions, 10, |size| size <= 10), None);
-    }
-
-    /// a file is checked out fresh only where git's index and last commit hold one blob for it,
-    /// the pinned bytes: a staged change, a commit or a stage it lacks, other bytes or another
-    /// size leave it to LF line ends by hand, and each part keeps the files' order.
-    #[test]
-    fn only_a_blob_staged_and_committed_as_pinned_is_checked_out_fresh() {
-        let (pinned, other) = (b"a,b\n1,2\n".to_vec(), b"a,b\n3,4\n".to_vec());
-        let (one, two) = ("1".repeat(40), "2".repeat(40));
-        let blobs = HashMap::from([(one.clone(), pinned.clone()), (two.clone(), other)]);
-        let pin = (crate::digest::sha256(&pinned), pinned.len() as u64);
-        let by_path = |objects: &[(&str, &String)]| -> BTreeMap<String, String> {
-            objects
-                .iter()
-                .map(|(path, object)| ((*path).to_owned(), (*object).clone()))
-                .collect()
-        };
-        let staged = by_path(&[
-            ("r/a.csv", &one),
-            ("r/b.csv", &two),
-            ("r/c.csv", &one),
-            ("r/d.csv", &one),
-            ("r/f.csv", &one),
-            ("r/g.csv", &one),
-        ]);
-        let committed = by_path(&[
-            ("r/a.csv", &one),
-            ("r/b.csv", &two),
-            ("r/c.csv", &two),
-            ("r/e.csv", &one),
-            ("r/f.csv", &one),
-            ("r/g.csv", &one),
-        ]);
-        let files: Vec<(&str, Sha256, u64)> = [
-            "r/g.csv", "r/b.csv", "r/c.csv", "r/a.csv", "r/d.csv", "r/e.csv",
-        ]
-        .into_iter()
-        .map(|path| (path, pin.0, pin.1))
-        .chain([("r/f.csv", pin.0, pin.1 + 1)])
-        .collect();
-        let (restorable, stale) = split_restorable(&files, (&staged, &committed), |object| {
-            blobs
-                .get(object)
-                .map(|bytes| (bytes.len() as u64, crate::digest::sha256(bytes)))
-        });
-        assert_eq!(restorable, ["r/g.csv", "r/a.csv"]);
-        assert_eq!(
-            stale,
-            ["r/b.csv", "r/c.csv", "r/d.csv", "r/e.csv", "r/f.csv"]
-        );
     }
 
     /// each output gets its own pins from one pass, in data.lock's order, and a dataset not asked
@@ -5455,7 +4581,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let bytes = b"station,temperature\nlerwick,9.1\n";
-        let stored = crate::cache::tests::store(&cache, bytes);
+        let stored = crate::test_support::store(&cache, bytes);
         let locked = LockedFile {
             path: "weather.csv".to_owned(),
             size: bytes.len() as u64,
@@ -5610,12 +4736,12 @@ mod tests {
     fn placements_are_checked_no_later_than_their_survey() {
         let dir = tempfile::tempdir().unwrap();
         // FAT32 and exFAT cannot hardlink, and only a hardlink can be vouched for
-        if !crate::cache::tests::hardlinks(dir.path()) {
+        if !crate::test_support::hardlinks(dir.path()) {
             return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
         }
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let bytes = b"station,temperature\nlerwick,9.1\n";
-        let stored = crate::cache::tests::store(&cache, bytes);
+        let stored = crate::test_support::store(&cache, bytes);
         let locked = LockedFile {
             path: "weather.csv".to_owned(),
             size: bytes.len() as u64,
@@ -5721,7 +4847,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let cache = Cache::open(dir.path().join("cache")).unwrap();
             let digest = if cached {
-                crate::cache::tests::store(&cache, bytes).digest
+                crate::test_support::store(&cache, bytes).digest
             } else {
                 crate::digest::sha256(bytes)
             };
@@ -5801,7 +4927,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let cache = Cache::open(dir.path().join("cache")).unwrap();
             let digest = if cached {
-                crate::cache::tests::store(&cache, bytes).digest
+                crate::test_support::store(&cache, bytes).digest
             } else {
                 crate::digest::sha256(bytes)
             };
@@ -5905,7 +5031,7 @@ mod tests {
             .map(|(bytes, path)| LockedFile {
                 path: path.to_owned(),
                 size: bytes.len() as u64,
-                sha256: crate::cache::tests::store(&cache, bytes).digest,
+                sha256: crate::test_support::store(&cache, bytes).digest,
                 md5: None,
                 url: format!("http://127.0.0.1/{path}"),
                 unpacks_to: None,
@@ -6272,7 +5398,7 @@ mod tests {
     fn only_intact_cached_bytes_show_a_pin_has_another_size() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let digest = crate::cache::tests::store(&cache, b"twelve bytes").digest;
+        let digest = crate::test_support::store(&cache, b"twelve bytes").digest;
         assert_eq!(cached_other_size(&cache, &digest, 13), Some(12));
         assert_eq!(cached_other_size(&cache, &digest, 12), None);
         assert_eq!(cached_at(&cache, &digest, 12), Cached::Here);
@@ -6315,7 +5441,7 @@ mod tests {
     fn a_cached_object_swapped_for_a_link_is_never_hashed_through_it() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let digest = crate::cache::tests::store(&cache, b"twelve bytes").digest;
+        let digest = crate::test_support::store(&cache, b"twelve bytes").digest;
         let elsewhere = dir.path().join("elsewhere");
         fs::write(&elsewhere, b"twelve bytes").unwrap();
         let object = cache.object_path(&digest);

@@ -24,6 +24,7 @@ include = [
     "!/src/source/conformance.rs",
     "!/src/source/recorded.rs",
     "!/src/manual.rs",
+    "!/src/test_support.rs",
 ]
 
 [dependencies]

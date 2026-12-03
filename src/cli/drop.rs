@@ -14,8 +14,8 @@ use super::args;
 use super::probe::{self, Ask, Found, Lack, Pinned};
 use super::project::{dry_run_done, find, hold, known_each};
 use super::sync::Scope;
+use super::sync::arrange::{self, Placement};
 use super::sync::disk::{Folders, Survey};
-use super::sync::place::{self, Placement};
 use super::{Context, peek_cache};
 use crate::cache::{Cache, Failure};
 use crate::digest::Sha256;
@@ -271,7 +271,7 @@ fn in_folder(root: &Path, planned: Option<&crate::plan::Plan<'_>>, name: &str) -
                 let file = native(root, &target.path);
                 std::fs::symlink_metadata(&file).is_ok_and(|found| {
                     found.is_file()
-                        && place::holds_target(
+                        && arrange::holds_target(
                             target,
                             &crate::project::state::Look::of(&found),
                             &file,
@@ -958,7 +958,8 @@ fn preview(
     let copies = copies(&survey, freeing);
     let (without, unpinned) = without(manifest, lock, freeing);
     let scope = Scope::Only(freeing.clone());
-    let placing = place::Placing::new(project, &without, &unpinned, &cache, false, &scope, survey)?;
+    let placing =
+        arrange::Placing::new(project, &without, &unpinned, &cache, false, &scope, survey)?;
     let preview = placing.preview_removal();
     let objects = held(&cache, lock, freeing);
     let current = kept_here(
@@ -1024,7 +1025,7 @@ fn in_place(
         .iter()
         .filter(|target| freeing.contains(target.dataset))
         .collect();
-    for path in place::take_in_place(project, cache, survey, &targets) {
+    for path in arrange::take_in_place(project, cache, survey, &targets) {
         context.output.warn(
             Warning::PlaceKept,
             &format!(
@@ -1113,7 +1114,7 @@ fn free(
     let (without, unpinned) = without(manifest, lock, freeing);
     let scope = Scope::Only(freeing.clone());
     let mut placing =
-        place::Placing::new(project, &without, &unpinned, &cache, false, &scope, survey)?;
+        arrange::Placing::new(project, &without, &unpinned, &cache, false, &scope, survey)?;
     placing.keep_marked(folders_of(manifest, freeing));
     // what the cache keeps for every other dataset and project is read before anything changes,
     // so a record that cannot be read refuses the drop with nothing dropped

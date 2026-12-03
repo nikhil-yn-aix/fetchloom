@@ -12,10 +12,11 @@ use serde_json::Value;
 use url::Url;
 
 use super::access::{self, ALL, Access, Origins};
-use super::recorded::{Recorded, block_on, fixture_bytes};
+use super::recorded::{Recorded, fixture_bytes};
 use super::{Listing, Reference, Remote};
 use crate::account::Account;
 use crate::error::{Error, Kind};
+use crate::test_support::block_on;
 
 /// a row: a source's network, as one of its tests recorded it, with the reference it resolves and
 /// the variables of the run that resolves it, as a key it signs in with.

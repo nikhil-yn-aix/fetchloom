@@ -1946,7 +1946,7 @@ mod tests {
         });
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err = crate::source::recorded::block_on(client.get(url.clone()).send()).unwrap_err();
+        let err = crate::test_support::block_on(client.get(url.clone()).send()).unwrap_err();
         server.join().unwrap();
         let Failure::Transient { reason, .. } = classify(&url, None, &err, Offline::No) else {
             panic!("a connection closed before its answer is tried again: {err:?}");
@@ -1976,7 +1976,7 @@ mod tests {
 
     #[test]
     fn a_rate_limited_request_that_gives_up_counts_every_try() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let url = Url::parse("https://example.org/file").unwrap();
         let net = telling(Arc::new(|_| {})).with_retries(0);
@@ -2057,7 +2057,7 @@ mod tests {
             let _ = std::io::Read::read(&mut tls, &mut [0; 1]);
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let err = crate::source::recorded::block_on(client.get(url.clone()).send()).unwrap_err();
+        let err = crate::test_support::block_on(client.get(url.clone()).send()).unwrap_err();
         server.join().unwrap();
         let Failure::Final(error) = classify(&url, None, &err, Offline::No) else {
             panic!("an untrusted certificate would be tried again: {err:?}");
@@ -2233,7 +2233,7 @@ mod tests {
         let (url, asked) = serve(vec![garbled; (RETRIES + 1) as usize]);
         let net = telling(Arc::new(|_| {}));
         net.typed(&url);
-        let error = crate::source::recorded::block_on(net.get(&url)).unwrap_err();
+        let error = crate::test_support::block_on(net.get(&url)).unwrap_err();
         assert_eq!(error.kind, Kind::NetworkStatus, "{}", error.message);
         assert_eq!(
             error.message,
@@ -2261,7 +2261,7 @@ mod tests {
         let (url, asked) = serve(vec![reply; (RETRIES + 1) as usize]);
         let net = telling(Arc::new(|_| {}));
         net.typed(&url);
-        let error = crate::source::recorded::block_on(net.get(&url)).unwrap_err();
+        let error = crate::test_support::block_on(net.get(&url)).unwrap_err();
         assert_eq!(error.kind, Kind::NetworkStatus, "{}", error.message);
         assert_eq!(
             error.message,
@@ -2321,7 +2321,7 @@ mod tests {
 
     #[test]
     fn retry_waits_can_be_interrupted_without_waiting_for_the_deadline() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let url = Url::parse("https://example.org/list").unwrap();
         let net = telling(Arc::new(|_| {}));
@@ -2342,7 +2342,7 @@ mod tests {
     /// less, as a server that breaks after a few bytes does, still counts.
     #[test]
     fn only_tries_that_move_the_file_little_count_toward_the_most_in_all() {
-        use crate::source::recorded::block_on;
+        use crate::test_support::block_on;
 
         let url = Url::parse("https://example.org/file").unwrap();
         let net = telling(Arc::new(|_| {}));

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::support::{
     Part, Result, Sandbox, Server, delete, delete_folder, edit, file, json, reply, skipped, text,
-    ways_left_out, without_copy_warning, zip_of,
+    ways_left_out, without_copy_warning, writable, zip_of,
 };
 
 const V1: &[u8] = b"sepal_length,species\n5.1,setosa\n";
@@ -415,13 +415,7 @@ fn where_case_matters_the_exact_name_is_adoptable_and_its_case_twin_yours() -> R
 /// sets when `path` was last written, leaving its read-only flag as it was.
 fn set_time(path: &Path, time: SystemTime) -> Result {
     let before = fs::metadata(path)?.permissions();
-    let mut writable = before.clone();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "only a writable file takes a new time"
-    )]
-    writable.set_readonly(false);
-    fs::set_permissions(path, writable)?;
+    writable(path)?;
     fs::File::options()
         .write(true)
         .open(path)?
@@ -1371,13 +1365,7 @@ fn a_link_made_writable_is_sealed_again() -> Result {
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     link_iris(&sandbox, &sandbox.work())?;
     let placed = sandbox.work().join("data").join("iris").join("iris.csv");
-    let mut permissions = fs::metadata(&placed)?.permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "the test opens a placed link to edits as a person can"
-    )]
-    permissions.set_readonly(false);
-    fs::set_permissions(&placed, permissions)?;
+    writable(&placed)?;
 
     let status = sandbox.run(&["--json", "status"])?;
     let report: serde_json::Value = serde_json::from_slice(&status.stdout)?;
@@ -2091,13 +2079,7 @@ fn files_taken_into_an_empty_cache_are_linked_by_the_next_sync() -> Result {
 fn edit_keeping_look(path: &Path, bytes: &[u8]) -> Result {
     let metadata = fs::metadata(path)?;
     assert_eq!(metadata.len(), bytes.len() as u64);
-    let mut writable = metadata.permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "the file is made read-only again next"
-    )]
-    writable.set_readonly(false);
-    fs::set_permissions(path, writable)?;
+    writable(path)?;
     fs::write(path, bytes)?;
     let file = fs::File::options().write(true).open(path)?;
     file.set_modified(metadata.modified()?)?;
@@ -2842,13 +2824,7 @@ fn a_new_project_reseals_an_object_made_writable_through_a_link() -> Result {
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     link_iris(&sandbox, &sandbox.work())?;
     let first = sandbox.work().join("data").join("iris").join("iris.csv");
-    let mut permissions = fs::metadata(&first)?.permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "the test models a user clearing a hardlink's flag"
-    )]
-    permissions.set_readonly(false);
-    fs::set_permissions(&first, permissions)?;
+    writable(&first)?;
     let other = sandbox.folder("second-project")?;
     for name in ["data.toml", "data.lock"] {
         fs::copy(sandbox.work().join(name), other.join(name))?;

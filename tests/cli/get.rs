@@ -4,8 +4,8 @@ use std::fs;
 use std::process::{Child, Stdio};
 
 use crate::support::{
-    Part, Result, Running, Sandbox, Server, delete_folder, file, json, link_folder, partial_files,
-    reply, text, wait_until, zip_of,
+    Part, Result, Running, Sandbox, Server, delete_folder, file, held_mark, json, link_folder,
+    partial_files, reply, text, wait_until, zip_of,
 };
 
 const IRIS: &[u8] =
@@ -2320,6 +2320,210 @@ fn a_second_output_of_one_link_keeps_the_file_the_first_wrote() -> Result {
         assert_eq!(downloads, 1, "{extra:?}: the second run downloads nothing");
         assert_eq!(fs::read(sandbox.work().join("out").join("data.csv"))?, IRIS);
     }
+    Ok(())
+}
+
+/// a run that comes in once the first has the bytes in the cache and not yet in its file finds
+/// the link busy and decides only once the first has written the file: the link downloads once,
+/// with or without `--sha256`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_run_that_comes_in_before_the_first_has_written_its_file_downloads_nothing() -> Result {
+    for extra in [&[][..], &["--sha256", IRIS_SHA256][..]] {
+        let sandbox = Sandbox::new()?;
+        let mut slow = reply(
+            "200 OK",
+            &[
+                ("Content-Length", &IRIS.len().to_string()),
+                ("ETag", "\"v1\""),
+            ],
+            b"",
+        );
+        let (release, held) = std::sync::mpsc::channel();
+        slow.push(Part::Wait(held));
+        slow.push(Part::Bytes(IRIS.to_vec()));
+        let unchanged = reply("304 Not Modified", &[("ETag", "\"v1\"")], b"");
+        let server = Server::start(PATH, vec![slow, unchanged])?;
+        let args = [&["get", &server.url, "-o", "out/data.csv"][..], extra].concat();
+        let folder = sandbox.folder("hold")?;
+        let (fetched, claimed) = (folder.join("fetched"), folder.join("claimed"));
+        let first = Running::start(
+            sandbox
+                .command(&args)
+                .env("FETCHLOOM_TEST_HOLD_FETCHED", &fetched),
+        )?;
+        server.wait_for_requests(1)?;
+        drop(release);
+        wait_until("the first run to have the bytes in the cache", || {
+            Ok(held_mark(&fetched).exists())
+        })?;
+        // the first run still holds the link here, so the second finds it busy
+        let second = Running::start(
+            sandbox
+                .command(&args)
+                .env("FETCHLOOM_TEST_HOLD_CLAIMED", &claimed),
+        )?;
+        wait_until("the second run to find the link busy", || {
+            Ok(held_mark(&claimed).exists())
+        })?;
+        fs::write(&fetched, b"")?;
+        let first = first.finish()?;
+        fs::write(&claimed, b"")?;
+        let second = second.finish()?;
+        assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+        assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr)?);
+        let downloads = server
+            .requests()
+            .iter()
+            .filter(|head| !head.contains("if-none-match"))
+            .count();
+        assert_eq!(downloads, 1, "{extra:?}: the second run downloads nothing");
+        assert_eq!(fs::read(sandbox.work().join("out").join("data.csv"))?, IRIS);
+    }
+    Ok(())
+}
+
+/// `folder` and all it holds, made unwritable for everyone, or writable for its owner again.
+#[cfg(unix)]
+fn set_writable(folder: &std::path::Path, writable: bool) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let (folders, files) = if writable {
+        (0o755, 0o644)
+    } else {
+        (0o555, 0o444)
+    };
+    let set =
+        |path: &std::path::Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    if writable {
+        set(folder, folders)?;
+    }
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if fs::symlink_metadata(&path)?.is_dir() {
+            set_writable(&path, writable)?;
+        } else if writable {
+            set(&path, files)?;
+        }
+    }
+    if !writable {
+        set(folder, folders)?;
+    }
+    Ok(())
+}
+
+/// a cache this user may not write, as a lab's shared one may be, still lets a get keep a file
+/// that holds the bytes `--sha256` names, as it did before a get claimed its link first; a get
+/// that needs a download there fails with the shared cache's help, before any request.
+#[cfg(unix)]
+#[test]
+fn a_cache_that_cannot_be_written_still_keeps_a_file_holding_the_named_bytes() -> Result {
+    if rustix::process::geteuid().is_root() {
+        return crate::support::skipped("unprivileged", "root ignores file permissions");
+    }
+    let sandbox = Sandbox::new()?;
+    let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
+    let first = sandbox.run(&["get", &server.url, "-o", "out/data.csv"])?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    let cache = sandbox.cache();
+    set_writable(&cache, false)?;
+    let refused = fs::write(cache.join("probe"), b"").is_ok();
+    let args = [
+        "get",
+        &server.url,
+        "-o",
+        "out/data.csv",
+        "--sha256",
+        IRIS_SHA256,
+    ];
+    let kept = if refused {
+        None
+    } else {
+        let again = sandbox.run(&args);
+        let elsewhere = sandbox.run(&[args[0], args[1], "-o", "out/other.csv", args[4], args[5]]);
+        Some((again, elsewhere))
+    };
+    set_writable(&cache, true)?;
+    let Some((again, elsewhere)) = kept else {
+        return crate::support::skipped(
+            "permissions",
+            "this disk lets anyone write a read-only folder",
+        );
+    };
+    let (again, elsewhere) = (again?, elsewhere?);
+    let stderr = text(&again.stderr)?;
+    assert_eq!(again.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("already holds what --sha256 names"),
+        "{stderr}"
+    );
+    let stderr = text(&elsewhere.stderr)?;
+    assert_eq!(elsewhere.status.code(), Some(50), "{stderr}");
+    assert!(stderr.contains("could not write to the cache"), "{stderr}");
+    assert!(
+        stderr.contains("the cache is read-only for you"),
+        "{stderr}"
+    );
+    assert_eq!(server.requests().len(), 1, "no download began");
+    assert!(!sandbox.work().join("out/other.csv").exists());
+    Ok(())
+}
+
+/// a run held just before it claims the link, while the first has the bytes in the cache and not
+/// yet in the file, claims it once the first has written the file and let it go, with the bytes
+/// out of the cache: it decides then, and with `--sha256` asks nothing.
+#[cfg(debug_assertions)]
+#[test]
+fn a_run_held_before_its_claim_decides_after_the_first_has_written_its_file() -> Result {
+    let sandbox = Sandbox::new()?;
+    let mut slow = reply(
+        "200 OK",
+        &[
+            ("Content-Length", &IRIS.len().to_string()),
+            ("ETag", "\"v1\""),
+        ],
+        b"",
+    );
+    let (release, held) = std::sync::mpsc::channel();
+    slow.push(Part::Wait(held));
+    slow.push(Part::Bytes(IRIS.to_vec()));
+    let unchanged = reply("304 Not Modified", &[("ETag", "\"v1\"")], b"");
+    let server = Server::start(PATH, vec![slow, unchanged])?;
+    let args = [
+        "get",
+        &server.url,
+        "-o",
+        "out/data.csv",
+        "--sha256",
+        IRIS_SHA256,
+    ];
+    let folder = sandbox.folder("hold")?;
+    let (fetched, claiming) = (folder.join("fetched"), folder.join("claiming"));
+    let first = Running::start(
+        sandbox
+            .command(&args)
+            .env("FETCHLOOM_TEST_HOLD_FETCHED", &fetched),
+    )?;
+    server.wait_for_requests(1)?;
+    drop(release);
+    wait_until("the first run to have the bytes in the cache", || {
+        Ok(held_mark(&fetched).exists())
+    })?;
+    let second = Running::start(
+        sandbox
+            .command(&args)
+            .env("FETCHLOOM_TEST_HOLD_CLAIMING", &claiming),
+    )?;
+    wait_until("the second run to be about to claim the link", || {
+        Ok(held_mark(&claiming).exists())
+    })?;
+    fs::write(&fetched, b"")?;
+    let first = first.finish()?;
+    fs::write(&claiming, b"")?;
+    let second = second.finish()?;
+    assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr)?);
+    assert_eq!(second.status.code(), Some(0), "{}", text(&second.stderr)?);
+    assert_eq!(server.requests().len(), 1, "the second run asks nothing");
+    assert_eq!(fs::read(sandbox.work().join("out").join("data.csv"))?, IRIS);
     Ok(())
 }
 

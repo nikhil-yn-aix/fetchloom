@@ -1057,14 +1057,14 @@ fn publish_first(from: &Path, to: &Path) -> io::Result<()> {
         .write(true)
         .open(to)?
         .set_modified(other_writers_time())?;
-    crate::cache::tests::seal(to);
+    crate::test_support::seal(to);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::tests::{hardlinks, hold, seal};
+    use crate::test_support::{hardlinks, hold, seal};
 
     /// a read-only file, as every object is.
     fn sealed(path: &Path) {

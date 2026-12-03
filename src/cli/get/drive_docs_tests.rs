@@ -1,6 +1,7 @@
 use super::*;
 use crate::cli::args::Filter;
-use crate::source::recorded::{Recorded, block_on};
+use crate::source::recorded::Recorded;
+use crate::test_support::block_on;
 
 fn listed(fixture: &str) -> (Parsed, Listing) {
     let parsed = Reference::parse("drive:folders/12zxlvJtuHFV6awc3AINaNHnfvRttPv0i").unwrap();
