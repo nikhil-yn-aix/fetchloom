@@ -4208,9 +4208,9 @@ fn get_never_writes_over_a_projects_own_files() -> Result {
     Ok(())
 }
 
-/// windows answers a file by its 8.3 short name and drops a name's trailing dots and spaces, so
-/// `get -o` and `export -o` refuse those spellings of a project's pins and placed files too.
-#[cfg(windows)]
+/// windows answers a file by its 8.3 short name and drops a name's trailing dots and spaces, as
+/// linux's FAT driver does too, so `get -o` and `export -o` refuse those spellings of a project's
+/// pins and placed files too, wherever the disk takes them for those files.
 #[test]
 fn o_never_writes_a_projects_files_by_a_short_name_or_a_trailing_dot() -> Result {
     let sandbox = Sandbox::new()?;
@@ -4237,9 +4237,21 @@ fn o_never_writes_a_projects_files_by_a_short_name_or_a_trailing_dot() -> Result
         "data.lock ".to_owned(),
         "data.toml.".to_owned(),
         "data/m/measurements-long-name.csv.".to_owned(),
+        "data/m./measurements-long-name.csv".to_owned(),
     ];
     for path in guarded {
         spellings.extend(short_name(&work, path)?);
+    }
+    spellings.retain(|spelled| {
+        guarded.iter().any(|path| {
+            same_file::is_same_file(work.join(spelled), work.join(path)).unwrap_or(false)
+        })
+    });
+    if spellings.is_empty() {
+        return crate::support::skipped(
+            "short-names",
+            "this disk keeps no other name for data.lock",
+        );
     }
     let link = format!("{}/hello.txt", server.url);
     let asked = server.requests().len();
@@ -4283,6 +4295,33 @@ fn short_name(work: &std::path::Path, relative: &str) -> Result<Option<String>> 
     }
     Ok(Some(match relative.rsplit_once('/') {
         Some((folder, _)) => format!("{folder}/{short}"),
+        None => short,
+    }))
+}
+
+/// `relative`, a file in `work`, with its last name as the first 8.3 short name FAT gives a long
+/// name, as DATA~1.LOC for data.lock, which the test keeps only where the disk takes it.
+#[cfg(not(windows))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "windows asks cmd for the short name, which can fail"
+)]
+fn short_name(_work: &std::path::Path, relative: &str) -> Result<Option<String>> {
+    let (folder, long) = match relative.rsplit_once('/') {
+        Some((folder, long)) => (Some(folder), long),
+        None => (None, relative),
+    };
+    let (stem, extension) = long.rsplit_once('.').unwrap_or((long, ""));
+    let shorten = |part: &str, length: usize| -> String {
+        part.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(length)
+            .collect::<String>()
+            .to_ascii_uppercase()
+    };
+    let short = format!("{}~1.{}", shorten(stem, 6), shorten(extension, 3));
+    Ok(Some(match folder {
+        Some(folder) => format!("{folder}/{short}"),
         None => short,
     }))
 }

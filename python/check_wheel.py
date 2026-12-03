@@ -4,13 +4,13 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
 from email.parser import Parser
+from pathlib import Path
 
 from ci_journey import ROOT, check_version, digest, environment, require, wheel_version
 

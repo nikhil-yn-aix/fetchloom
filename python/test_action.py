@@ -9,12 +9,12 @@ fixes, and the cache actions are played by a store that records what was saved.
 
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTION = ROOT / "action.yml"

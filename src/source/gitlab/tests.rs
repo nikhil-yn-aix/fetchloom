@@ -133,7 +133,7 @@ fn a_link_without_a_download_link_is_listed_as_unavailable() {
 }
 
 /// a link whose own address is not https, or holds a secret, is listed as one fetchloom cannot
-/// download, so the rest of the release still can be, and the secret is never shown.
+/// download. the rest of the release can still be downloaded, and the secret is never shown.
 #[test]
 fn a_link_that_is_not_https_or_holds_a_secret_is_unavailable() {
     let body = changed(|value| {
@@ -224,8 +224,8 @@ fn a_missing_release_and_a_hidden_project_say_which_they_are() {
     assert!(keyed.need.is_none(), "a key went already");
 }
 
-/// a project gitlab.com shows no key it was sent names that key, as hugging face's refusal does,
-/// so a person checks the key as well as the path.
+/// a project gitlab.com shows no key it was sent names that key, as hugging face's refusal does.
+/// a person then checks the key as well as the path.
 #[test]
 fn a_hidden_project_names_the_key_that_went() {
     crate::source::TEST_VARIABLES.with_borrow_mut(|set| set.push(("GITLAB_TOKEN", "glpat-test")));
@@ -420,8 +420,8 @@ fn release_pages_name_releases_and_other_links_stay_as_they_were() {
 
 const DAV1D: &str = "https://code.videolan.org/api/v4/projects/videolan%2Fdav1d/releases/1.5.3";
 
-/// a release on another gitlab server is listed from that server's own api, and a link it gives
-/// no path in the release, as dav1d's, takes the name its address ends with.
+/// a release on another gitlab server is listed from that server's own api. a link it gives no
+/// path in the release, as dav1d's, takes the name its address ends with.
 #[test]
 fn a_release_on_another_server_is_listed_from_its_own_api() {
     let recorded = Recorded::default().fixture(DAV1D, "gitlab/dav1d-release.json");
@@ -458,7 +458,7 @@ fn a_release_on_another_server_is_listed_from_its_own_api() {
 }
 
 /// another server's reference is marked by `//` before its host, which no project path on
-/// gitlab.com can start with, so a group named like a host stays gitlab.com's; a pasted release
+/// gitlab.com can start with, so a group named like a host stays gitlab.com's. a pasted release
 /// page on any https host is read as that server's.
 #[test]
 fn another_servers_references_are_marked_by_their_host() {

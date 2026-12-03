@@ -297,6 +297,25 @@ impl Volume {
         removed.and(sealed)
     }
 
+    /// whether the volume refuses to remove a read-only file it removes once writable, as `ReFS` on
+    /// windows server 2022 does, learned by removing a new hidden read-only file in `folder`, a
+    /// folder of fetchloom's own there. none when the probe failed in a way that says nothing.
+    #[cfg(windows)]
+    pub(crate) fn keeps_read_only(&self, folder: &Path) -> Option<bool> {
+        let probe = folder.join(format!(".fetchloom-{:016x}.probe", fastrand::u64(..)));
+        drop(create_hidden(&probe).ok()?);
+        if set_read_only(&probe, true).is_err() {
+            let _ = fs::remove_file(&probe);
+            return None;
+        }
+        let refused = match (self.remove_file)(&probe) {
+            Ok(()) => return Some(false),
+            Err(refused) => refused,
+        };
+        let removed = set_read_only(&probe, false).and_then(|()| (self.remove_file)(&probe));
+        (refused.kind() == io::ErrorKind::PermissionDenied && removed.is_ok()).then_some(true)
+    }
+
     /// whether the volume can hardlink, learned once by linking a new hidden file in the scratch
     /// folder. none when the probe failed in a way that says nothing about links.
     pub(crate) fn can_hardlink(&self) -> Option<bool> {
@@ -451,6 +470,24 @@ fn refusal_code(code: i32) -> bool {
     code == Errno::PERM.raw_os_error() || code == Errno::NOTSUP.raw_os_error()
 }
 
+/// windows takes file flags, access rights and sharing as plain numbers; these carry their
+/// documented names.
+#[cfg(windows)]
+pub(crate) mod win32 {
+    pub(crate) const GENERIC_READ: u32 = 0x8000_0000;
+    pub(crate) const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    pub(crate) const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    pub(crate) const FILE_SHARE_READ: u32 = 0x1;
+    pub(crate) const FILE_SHARE_WRITE: u32 = 0x2;
+    pub(crate) const FILE_SHARE_DELETE: u32 = 0x4;
+    pub(crate) const FILE_SHARE_READ_WRITE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    pub(crate) const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+    pub(crate) const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+}
+
 /// makes a new empty file that file browsers do not show: windows hides it by its attribute,
 /// other systems by the dot its name starts with.
 pub(crate) fn create_hidden(path: &Path) -> io::Result<File> {
@@ -459,8 +496,7 @@ pub(crate) fn create_hidden(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
-        options.attributes(FILE_ATTRIBUTE_HIDDEN);
+        options.attributes(win32::FILE_ATTRIBUTE_HIDDEN);
     }
     options.open(path)
 }
@@ -511,12 +547,9 @@ pub(crate) fn open_attributes(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_READ_ATTRIBUTES: u32 = 0x80;
-        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options
-            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            .access_mode(win32::FILE_READ_ATTRIBUTES | win32::FILE_WRITE_ATTRIBUTES)
+            .custom_flags(win32::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     #[cfg(unix)]
     {
@@ -717,11 +750,9 @@ pub(crate) fn open_to_redate(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const GENERIC_READ: u32 = 0x8000_0000;
-        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
         open_plain(
             path,
-            OpenOptions::new().access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES),
+            OpenOptions::new().access_mode(win32::GENERIC_READ | win32::FILE_WRITE_ATTRIBUTES),
         )
     }
     #[cfg(not(windows))]
@@ -741,8 +772,7 @@ fn open_plain(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         // a link opens as itself rather than as what it points at, and is refused below
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        options.custom_flags(win32::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let refused = || not_plain(path);
     let opened = options.open(path);
@@ -1082,8 +1112,9 @@ pub(crate) fn open_shared(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-        options.share_mode(0x7);
+        options.share_mode(
+            win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
+        );
     }
     options.open(path)
 }

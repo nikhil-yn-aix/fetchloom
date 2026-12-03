@@ -1802,7 +1802,7 @@ fn other_version(version: i64) -> Error {
         )
         .help(format!(
             "update fetchloom, as {} shows, then run the same command again",
-            super::manifest::INSTALL
+            crate::error::INSTALL
         ));
     }
     Error::new(
@@ -2393,7 +2393,10 @@ mod tests {
 
     #[test]
     fn a_newer_format_asks_for_a_newer_fetchloom_and_zero_is_broken() {
-        let update = "update fetchloom, as https://nikhil-yn-aix.github.io/fetchloom/user/start/install/ shows, then run the same command again";
+        let update = format!(
+            "update fetchloom, as {} shows, then run the same command again",
+            crate::error::INSTALL
+        );
         for text in ["version = 2\n", "version = 2\n[[dataset]]\nwhatever = 1\n"] {
             let newer = Lock::parse(text).unwrap_err();
             assert_eq!(newer.kind, Kind::ProjectInvalid);
@@ -2401,7 +2404,7 @@ mod tests {
                 newer.message,
                 "data.lock is in format 2, which a newer fetchloom wrote, and this one reads format 1"
             );
-            assert_eq!(newer.help.as_deref(), Some(update));
+            assert_eq!(newer.help.as_deref(), Some(update.as_str()));
         }
         for text in ["version = 0\n", "version = 1\n[[dataset]]\nname = 3\n"] {
             let broken = Lock::parse(text).unwrap_err();
@@ -2412,7 +2415,7 @@ mod tests {
             (
                 "4294967296",
                 "data.lock is in format 4294967296, which a newer fetchloom wrote, and this one reads format 1",
-                update,
+                update.as_str(),
             ),
             (
                 "-1",

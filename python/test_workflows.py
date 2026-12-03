@@ -4,12 +4,13 @@ on named images, and keep the supply-chain rules docs/dev/engineering/ci.md list
 import itertools
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
-import tomllib
 import unittest
+from pathlib import Path
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = sorted((ROOT / ".github/workflows").glob("*.yml"))

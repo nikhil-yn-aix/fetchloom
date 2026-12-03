@@ -68,7 +68,7 @@ pub(in crate::cli) async fn over_https(context: &Context, typed: &str) -> Result
     .detail(failed.message)
     .help(format!(
         "download it with an ftp client, then add the file it saved with `{}`",
-        super::project::command("add <file>")
+        crate::suggested::command("add <file>")
     )))
 }
 

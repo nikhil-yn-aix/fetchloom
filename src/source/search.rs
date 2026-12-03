@@ -126,9 +126,10 @@ impl Catalog {
         Catalog::S2,
     ];
 
-    /// the sites a search asks, in turn order: those `named` with `--source`, else all but ENA
-    /// and dandi, specialist archives slow to answer, so a search without `--source` stays quick,
-    /// and arXiv and semantic scholar, whose papers are no datasets.
+    /// the sites a search asks, in turn order: those `named` with `--source`, else all but ENA,
+    /// dandi, arXiv and semantic scholar. ENA and dandi are specialist archives slow to answer,
+    /// so a search without `--source` stays quick. arXiv and semantic scholar have papers, no
+    /// datasets.
     pub(crate) fn asked(named: &[Catalog]) -> Vec<Catalog> {
         Catalog::ALL
             .into_iter()
@@ -229,7 +230,7 @@ enum Asked {
     /// the catalog's matches.
     Found(Result<Vec<Candidate>, Error>),
     /// the reference to offer for the match at this place in the catalog's list, or none for one
-    /// add would refuse; a check that fails leaves the match as found.
+    /// add would refuse. a check that fails leaves the match as found.
     Checked(usize, Result<Option<Reference>, Error>),
 }
 
@@ -250,7 +251,7 @@ const GRACE: Duration = Duration::from_secs(3);
 const NAMED_GRACE: Duration = Duration::from_secs(10);
 
 /// asks the sites [`Catalog::asked`] picks for `catalogs` together for `limit` matches each,
-/// taking turns in rank order, with exact names moved to the front; with no `limit`, each gives
+/// taking turns in rank order, with exact names moved to the front. with no `limit`, each gives
 /// [`LIMIT`] and [`MOST`] of them are shown. ENA's studies are checked within the same grace for
 /// the files add would take.
 pub(crate) async fn search(
@@ -357,8 +358,9 @@ pub(crate) async fn search(
 }
 
 /// the error of a search that no site answered, from the errors of those that `failed` and a line
-/// `told` for each site: the one site's own error when only one was asked, else one naming every
-/// site, with their help when they share it and the first account a sign-in could lift one with.
+/// `told` for each site. it is the one site's own error when only one was asked, else one naming
+/// every site, with their help when they share it and the first account a sign-in could lift one
+/// with.
 fn everywhere(mut failed: Vec<Error>, told: Vec<Short>) -> Error {
     if told.len() == 1 {
         return failed.swap_remove(0);
@@ -497,7 +499,7 @@ fn exact(candidate: &Candidate, wanted: &str) -> bool {
     folded(&candidate.title) == wanted || folded(last) == wanted
 }
 
-/// words without a reference prefix are a search; bare DOIs still belong to the DOI resolver, and
+/// words without a reference prefix are a search. bare DOIs still belong to the DOI resolver, and
 /// a path on this machine, or a word written as one, is never sent to a search site.
 pub(crate) fn is_search(text: &str) -> bool {
     !text.contains(':')

@@ -698,7 +698,7 @@ impl<'a> Loop<'a> {
                         |_| dataset.resolved.clone(),
                         |parsed| parsed.reference.shown_short()
                     ),
-                    super::project::command(&format!("lock --upgrade {}", dataset.name))
+                    crate::suggested::command(&format!("lock --upgrade {}", dataset.name))
                 ));
             }
         }
@@ -788,7 +788,7 @@ impl<'a> Loop<'a> {
             return Err(
                 local::imported_elsewhere(dataset, &folder, mirrored).help(format!(
                     "copy them to {folder} and push again, or run `{}` where they are",
-                    super::project::command(&format!("add <folder> --as {dataset}"))
+                    crate::suggested::command(&format!("add <folder> --as {dataset}"))
                 )),
             );
         }
@@ -1626,12 +1626,7 @@ impl<'a> Loop<'a> {
             )),
         };
         while let Some(joined) = tasks.join_next().await {
-            let (name, listing) = joined.map_err(|err| {
-                Error::new(
-                    Kind::LocalIo,
-                    format!("resolving stopped unexpectedly: {err}"),
-                )
-            })?;
+            let (name, listing) = joined.map_err(|err| Error::task_ended("resolving", &err))?;
             let listing = listing.map_err(|error| fetch::page_in_entry(error, &name))?;
             // the files the dataset keeps, counted as an add counts them
             tell_listing(

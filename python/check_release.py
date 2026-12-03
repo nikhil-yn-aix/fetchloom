@@ -14,9 +14,11 @@ from pathlib import Path
 
 
 def check_release(folder: Path, suffix: str, count: int) -> list[str]:
-    """the names of the ``count`` packages ending in ``suffix`` that SHA256SUMS in ``folder``
-    lists, in order; raise ValueError unless each was downloaded as a regular file with that
-    SHA-256, and no other."""
+    """the names of the ``count`` packages ending in ``suffix`` that SHA256SUMS in ``folder`` lists.
+
+    the names come in order. it raises ValueError unless each package was downloaded as a regular
+    file with that SHA-256, and no other package was.
+    """
     entries = {}
     for number, line in enumerate((folder / "SHA256SUMS").read_text(encoding="utf-8").splitlines(), 1):
         match = re.fullmatch(r"([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
@@ -49,9 +51,12 @@ def check_release(folder: Path, suffix: str, count: int) -> list[str]:
 
 
 def check_provenance(folder: Path, names: list[str], repository: str, tag: str) -> None:
-    """raise ValueError unless gh verifies, for each package, an attestation that release.yml of
-    ``repository`` made for its bytes on a github-hosted runner from the tag ``tag``. a release's
-    assets can be replaced after it is built, SHA256SUMS along with them."""
+    """raise ValueError unless gh verifies an attestation for each package.
+
+    the attestation must say release.yml of ``repository`` made the package's bytes on a
+    github-hosted runner from the tag ``tag``. a release's assets can be replaced after it is
+    built, SHA256SUMS along with them.
+    """
     gh = shutil.which("gh")
     if gh is None:
         raise ValueError("gh is needed to verify where each package was built")

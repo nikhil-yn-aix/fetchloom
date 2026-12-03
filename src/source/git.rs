@@ -1,10 +1,10 @@
 //! a folder of a github or gitlab repository at one commit, from the link a browser shows for it:
 //! `https://github.com/<owner>/<repo>/tree/<ref>/<path>`, or `.../<project>/-/tree/<ref>/<path>`
-//! on gitlab.com or another gitlab server, and a repository's own link on github.com or
-//! gitlab.com, which is its top folder at the default branch. its ref, a branch, a tag or a
-//! commit, is read as the commit it names when the folder is listed, and that commit is the
-//! version data.lock pins, each file by the SHA-256 of its bytes. git's links, symbolic links and
-//! submodules, are left out by name.
+//! on gitlab.com or another gitlab server. a repository's own link on github.com or gitlab.com
+//! is its top folder at the default branch. its ref, a branch, a tag or a commit, is read as the
+//! commit it names when the folder is listed. that commit is the version data.lock pins, each
+//! file by the SHA-256 of its bytes. git's links, symbolic links and submodules, are left out by
+//! name.
 
 use std::fmt;
 use std::sync::Arc;
@@ -139,8 +139,8 @@ pub(crate) struct Blob {
 /// what git holds at a path of a tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Held {
-    /// a file, of the size the host states when it states one, and its blob's id when it is a
-    /// SHA-1 id, as all but a repository of SHA-256 ids give.
+    /// a file, of the size the host states when it states one. it carries its blob's id when
+    /// that is a SHA-1 id, as all but a repository of SHA-256 ids give.
     File(Option<u64>, Option<BlobId>),
     /// a folder, by its tree's id.
     Folder(String),
@@ -433,7 +433,7 @@ impl Folder {
     }
 
     /// a file of the folder at `path` inside it, of `size` when the host states one, and of the
-    /// blob `id` in `repository`, whose bytes github's api serves for a `private` one: a blob's
+    /// blob `id` in `repository`, whose bytes github's api serves for a `private` one. a blob's
     /// size is the size of those bytes.
     fn remote(
         &self,
@@ -682,7 +682,7 @@ pub(super) fn relative(entries: Vec<Entry>, folder: &str) -> Vec<Entry> {
 const UNSERVED: &str = "a link at a commit never moves, so ";
 
 /// the error for `url`, a file's link at a commit of a github or gitlab repository, which its
-/// server answered 404 for: the link cannot have moved, so the server has no bytes for the file,
+/// server answered 404 for. the link cannot have moved, so the server has no bytes for the file,
 /// as for one git-lfs keeps whose object is missing. none for any other link.
 pub(super) fn unserved(url: &Url) -> Option<Error> {
     if url.scheme() != "https" {
@@ -733,7 +733,7 @@ fn parts(url: &Url) -> Option<Vec<&str>> {
 }
 
 /// the parts of a link's path after `tree`, decoded, an encoded `/` parting them as a plain one
-/// does: none when there are none, or one is empty, `.` or `..`, or holds a `\` or a control
+/// does. none when there are none, or one is empty, `.` or `..`, or holds a `\` or a control
 /// character, which no ref or path in a repository holds.
 fn decoded(parts: &[&str]) -> Option<Vec<String>> {
     let mut decoded = Vec::new();

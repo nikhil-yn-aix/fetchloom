@@ -26,7 +26,9 @@ unit tests sit beside their module, in `tests.rs`, `*_tests.rs` or another file 
 | `src/cli/help.rs` | the ideas behind fetchloom or one command's help, as text, and `help --json`, which describes every command in one call | `show` |  |
 | `src/cli/typed.rs` | commands as a person types them: a suggested command judged with clap for `output::fix`, and this run's own line, which help repeats with a typo fixed | `judged`, `command_line` | `meant` |
 | `src/cli/logs.rs` | the `-vv` and `FETCHLOOM_LOG` debug log, and the `FETCHLOOM_TRACE` timeline perfetto opens | `start` | `Logs`, `on_stderr` |
-| `src/cli/project.rs` | `sync` and `lock`, and what project commands share: finding the project, taking its lock, the settled-run shortcut, dry runs and running the sync loop | `sync`, `lock`, `sync_all` | `Report`, `Outcome`, `Run`, `preview_all`, `selected`, `find`, `hold`, `known`, `register` |
+| `src/cli/project.rs` | `sync` and `lock`, and what project commands share: the settled-run shortcut, dry runs and running the sync loop | `sync`, `lock`, `sync_all` | `Report`, `Outcome`, `Run`, `preview_all`, `selected`, `known`, `register` |
+| `src/cli/project/find.rs` | finding the project around the current folder, and refusing a path in a project that a command must not write | `find`, `refuse_own_file` | `projects_below`, `named_below`, `refuse_unstorable` |
+| `src/cli/project/hold.rs` | taking the project lock, waiting while another fetchloom holds it | `hold`, `hold_until` | `Waited` |
 | `src/cli/project/conflicts.rs` | `lock` on files a git merge left with conflict lines, merged a dataset at a time | `merge` |  |
 | `src/cli/add.rs` | `add`: the dataset's name, every byte cached before data.toml or data.lock is written, and a later failure puts back what the add wrote | `add`, `sync_add` | `AddProject`, `BeforeAdd`, `restore`, `again`, `choose_name` |
 | `src/cli/add/stated.rs` | `add --no-sync`: a dataset pinned in data.lock by the size and SHA-256 or MD5 its source states, nothing downloaded | `pinned`, `write` | `refused_path`, `again` |

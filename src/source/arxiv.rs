@@ -24,7 +24,7 @@ const PDFS: &str = "https://export.arxiv.org/pdf/";
 /// arXiv's OAI-PMH interface, the one place a program can read a paper's license.
 const OAI: &str = "https://oaipmh.arxiv.org/oai";
 /// cornell's public mirror of arXiv's pdfs on google cloud storage, which anyone may read for
-/// free, every version of a paper in the folder of the month its id was given.
+/// free. it keeps every version of a paper in the folder of the month its id was given.
 const MIRROR: &str = "arxiv-dataset";
 
 /// arXiv's terms ask a program for one request every three seconds, on one connection, across

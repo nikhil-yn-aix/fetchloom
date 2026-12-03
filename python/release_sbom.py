@@ -4,9 +4,9 @@ whole release."""
 
 import argparse
 import json
-from pathlib import Path
 import re
 import zipfile
+from pathlib import Path
 
 from check_artifacts import TARGETS
 from ci_journey import require, wheel_version

@@ -152,7 +152,7 @@ impl Repo {
 
     /// the error for a repository the hub refused to show, alike for a private one and a typo.
     /// asked without a key, the answer names no refusal of a key, so the reference is what is
-    /// unresolved; a key that went may be the one refused.
+    /// unresolved. a key that went may be the one refused.
     fn unseen(&self, refused: &Error) -> Error {
         let word = kind_word(self.kind);
         let sent = sent_key();
@@ -346,8 +346,9 @@ impl Info {
 const TOKENS: &str = "https://huggingface.co/settings/tokens";
 
 /// how a person lets the mirror `endpoint` read what hugging face keeps from those without a
-/// token: hugging face's own token never goes to a mirror, so the mirror gets one only when the
-/// person saves it for the mirror's host, over https alone. `signed` says one went and was refused.
+/// token. hugging face's own token never goes to a mirror, so the mirror gets one only when the
+/// person saves it for the mirror's host, over https alone. `signed` says one went and was
+/// refused.
 fn mirror_help(endpoint: &Endpoint, signed: bool) -> String {
     let host = endpoint.host();
     if !endpoint.is_https() {

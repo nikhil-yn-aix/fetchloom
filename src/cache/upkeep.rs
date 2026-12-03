@@ -1981,8 +1981,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_download_another_program_holds_is_swept_once_it_lets_go() {
+        use crate::volume::win32::FILE_SHARE_READ;
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
         let (_dir, cache) = cache();
         let key = "cd".repeat(32);
         let shard = cache.partial_folder(&key);
@@ -2377,8 +2377,8 @@ mod tests {
         let object = cache.object_path(&stored.digest);
         #[cfg(windows)]
         let held = {
+            use crate::volume::win32::FILE_SHARE_DELETE;
             use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_DELETE: u32 = 4;
             fs::OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_DELETE)

@@ -38,8 +38,8 @@ pub(crate) fn seal(path: &Path) {
 /// keeps `path` from being removed while the result lives.
 #[cfg(windows)]
 pub(crate) fn hold(path: &Path) -> impl Sized {
+    use crate::volume::win32::FILE_SHARE_READ;
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 1;
     fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)

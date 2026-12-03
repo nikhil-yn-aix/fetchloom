@@ -85,7 +85,7 @@ fn lists_a_runs_fastq_with_the_md5_and_size_ena_states() {
     );
 }
 
-/// an experiment, a sample or a study may hold several runs, so each run's files sit in a
+/// an experiment, a sample or a study may hold several runs. each run's files then sit in a
 /// folder named by its run, in the order of their accessions, whatever order ENA sends.
 #[test]
 fn several_runs_each_get_a_folder_named_by_the_run() {

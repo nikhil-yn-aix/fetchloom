@@ -213,8 +213,8 @@ fn an_object_link_names_the_bucket_holding_it() {
     }
 }
 
-/// a single object's link, and a link to a storage service no bucket is read at, stays a plain
-/// link, or a folder a web server lists when it ends in `/`.
+/// a link to a single object, or to a storage service where no bucket is read, stays a plain
+/// link. when it ends in `/` it is a folder a web server lists.
 #[test]
 fn single_objects_and_other_storage_links_are_no_buckets() {
     for text in [
@@ -649,8 +649,8 @@ fn a_signed_listing_states_no_md5_and_links_objects_in_the_region_it_was_signed_
     assert_eq!(listing.files[0].md5, None);
 }
 
-/// a bucket S3 listed only to a signature, which it gets only once S3 refused the same listing
-/// without one, records `login`, the access a teammate needs too; one listed to anyone records
+/// a bucket S3 listed only to a signature records `login`, the access a teammate needs too. the
+/// signature goes only once S3 refused the same listing without one. one listed to anyone records
 /// nothing, as before.
 #[test]
 fn a_bucket_listed_only_when_signed_records_login() {

@@ -2,12 +2,13 @@
 
 a ```text block of fetchloom output becomes spans whose classes name the cli's tones, which the
 site's stylesheet maps to the palette of src/output/style.rs. the rules are those of
-src/output.rs; a line they do not cover stays as it is."""
+src/output.rs. a line they do not cover stays as it is.
+"""
 
 import html
 import re
 
-# verb_color: what step gives a verb
+# the verbs verb_color in src/output.rs gives each tone
 WORK = {"Downloading", "Unpacking", "Waiting", "Resolving", "Checking", "Searching"}
 WARN = {"Missing", "Extra", "Kept", "Edited", "Unlocked", "Untracked", "Outdated"}
 FAIL = {"Failed", "Damaged", "Blocked"}
@@ -24,7 +25,7 @@ LABELS = {"Cache", "Copies", "Machine", "Needed", "Resources", "Settings", "Unfi
 # status's report rows, whose -v rows under them are report rows too, not dim details
 REPORTS = WARN | FAIL | {"Removed", "Unchecked"}
 
-# the verbs a function other than step tells with the same words, known by what follows them
+# the verbs a function other than step writes with the same words, known by what follows them
 CONTEXT = [
     ("Found", re.compile(r"[\d,]+ differences? from data\.lock$"), "warn"),
     ("Replaced", re.compile(r" on the mirror$| · discarding "), "warn"),
@@ -39,6 +40,7 @@ BLOCK = re.compile(r'<div class="language-text highlight"><pre><span></span><cod
 
 
 def span(tone, text):
+    """``text`` escaped inside a span of the tone's class, or nothing for empty text."""
     return f'<span class="fl-{tone}">{html.escape(text, quote=False)}</span>' if text else ""
 
 
@@ -54,7 +56,7 @@ def accented(text, around=None):
 
 
 def subject(text):
-    """what a step is about in bold, its facts after ` · ` dim, as subject() in src/output.rs."""
+    """what a step is about in bold and its facts after ` · ` dim, as subject() in src/output.rs."""
     name, dot, facts = text.partition(" · ")
     if dot:
         return span("bold", name) + f'<span class="fl-dim"> · {accented(facts)}</span>'
@@ -64,7 +66,7 @@ def subject(text):
 
 
 def tone_of(verb, text):
-    """the tone a verb is told in, or none for a line say() writes."""
+    """the tone a verb is written in, or None for a line say() writes."""
     for known, pattern, tone in CONTEXT:
         if verb == known and pattern.search(text):
             return tone
@@ -84,8 +86,10 @@ def tone_of(verb, text):
 
 
 def verb_line(line):
-    """(verb, its padding, the rest) when ``line`` has a verb right-aligned in the 11 columns steps
-    use, then a space and its text."""
+    """the (verb, padding, text) of ``line``, or None when it is not a verb line.
+
+    a verb line has its verb right-aligned in the 11 columns steps use, then a space and its text.
+    """
     column, gap, text = line[:11], line[11:12], line[12:]
     verb = column.lstrip()
     if gap != " " or not text[:1].strip() or not VERB.fullmatch(verb):
@@ -98,8 +102,8 @@ def is_transcript(text):
     for line in text.splitlines():
         if line.startswith(("$ fetchloom", "warning: ", "error: ")) or re.match(r"  (help|hint|next): ", line):
             return True
-        told = verb_line(line)
-        if told and tone_of(told[0], told[2]):
+        parts = verb_line(line)
+        if parts and tone_of(parts[0], parts[2]):
             return True
     return False
 
@@ -108,20 +112,21 @@ def render(text):
     """the lines of a transcript as html, each in the colors fetchloom gives it."""
     out, context = [], None
     for line in text.split("\n"):
-        out.append(drawn(line, context))
-        told = verb_line(line)
+        out.append(line_html(line, context))
+        parts = verb_line(line)
         if line.startswith("error: "):
             context = "error"
-        elif told:
-            tone = tone_of(told[0], told[2])
-            context = "found" if told[0] == "Found" and tone == "done" and " datasets" in told[2] else (
-                "report" if told[0] in REPORTS and tone in ("warn", "fail") else "step")
+        elif parts:
+            verb, _, rest = parts
+            tone = tone_of(verb, rest)
+            context = "found" if verb == "Found" and tone == "done" and " datasets" in rest else (
+                "report" if verb in REPORTS and tone in ("warn", "fail") else "step")
         elif not line.startswith("  "):
             context = None
     return "\n".join(out)
 
 
-def drawn(line, context):
+def line_html(line, context):
     """one line as html, given what kind of line came before it."""
     if line.startswith("$ "):
         return span("dim", "$") + " " + span("typed", line[2:])
@@ -140,10 +145,10 @@ def drawn(line, context):
             return " " * 12 + span("accent", typed) + html.escape(gap + rest, quote=False)
         if context == "step":
             return " " * 12 + accented(line[12:], "dim")
-    told = verb_line(line)
-    if not told:
+    parts = verb_line(line)
+    if not parts:
         return html.escape(line, quote=False)
-    verb, padding, text = told
+    verb, padding, text = parts
     tone = tone_of(verb, text)
     if tone is None:
         return html.escape(line, quote=False)

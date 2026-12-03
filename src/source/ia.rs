@@ -1,7 +1,8 @@
 //! the internet archive: an item's files by its identifier, listed from archive.org's metadata
-//! api with the size and MD5 it states for each, and downloaded from archive.org, which sends each
-//! download on to a server that holds the item. a file the item keeps private is left out, and so
-//! are archive.org's own records of the item, which it remakes whenever the item changes.
+//! api with the size and MD5 it states for each. they are downloaded from archive.org, which
+//! sends each download on to a server that holds the item. a file the item keeps private is left
+//! out, and so are archive.org's own records of the item, which it remakes whenever the item
+//! changes.
 
 use std::fmt;
 

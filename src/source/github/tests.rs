@@ -211,7 +211,7 @@ fn a_repository_github_does_not_show_may_be_private() {
 }
 
 /// a key that can read a private repository gets its release's assets at github's api, by their
-/// ids, which github sends on to its storage without the key; a public repository's stay on
+/// ids, which github sends on to its storage without the key. a public repository's stay on
 /// github.com. the access is what github states, and none is stated without a key.
 #[test]
 fn a_private_repository_release_pins_its_assets_at_the_api() {

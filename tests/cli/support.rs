@@ -68,6 +68,8 @@ pub(crate) struct Sandbox {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Links {
     pub(crate) reflink: bool,
+    /// the drive links, and removes a read-only file, which a placed link shares with the cache,
+    /// as `ReFS` on windows server 2022 does not, so fetchloom places no hardlink there.
     pub(crate) hardlink: bool,
 }
 
@@ -136,11 +138,12 @@ impl Sandbox {
         let probe = self.folder(".links")?;
         let original = probe.join("original");
         std::fs::write(&original, b"links")?;
+        let hardlink = std::fs::hard_link(&original, probe.join("hardlink")).is_ok();
         let links = Links {
             reflink: reflink_copy::reflink(&original, probe.join("reflink")).is_ok(),
-            hardlink: std::fs::hard_link(&original, probe.join("hardlink")).is_ok(),
+            hardlink: hardlink && removes_read_only(&probe.join("read-only"))?,
         };
-        std::fs::remove_dir_all(&probe)?;
+        delete_folder(&probe)?;
         Ok(links)
     }
 
@@ -798,6 +801,19 @@ pub(crate) fn marker(path: &Path) -> Result<Vec<u8>> {
         String::from_utf8_lossy(&text)
     );
     Ok(rest)
+}
+
+/// whether the drive removes a new read-only file made at `path`, which [`delete`] then deletes.
+fn removes_read_only(path: &Path) -> Result<bool> {
+    std::fs::write(path, b"read-only")?;
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(path, permissions)?;
+    let removed = std::fs::remove_file(path).is_ok();
+    if !removed {
+        delete(path)?;
+    }
+    Ok(removed)
 }
 
 /// deletes the file at `path` as a person can, clearing its read-only flag only where removal

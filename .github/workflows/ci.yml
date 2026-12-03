@@ -319,6 +319,16 @@ jobs:
           trap 'sudo umount /mnt/fetchloom-fat' EXIT
           test "$(findmnt -no FSTYPE /mnt/fetchloom-fat)" = vfat
           FETCHLOOM_TEST_NOOP_CHMOD=/mnt/fetchloom-fat FETCHLOOM_TEST_REQUIRE=noop-chmod python3 python/ci_tests.py run chmod --chmod
+      - name: names a FAT drive takes for a file's own
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          truncate -s 64M "$RUNNER_TEMP/names.img"
+          mkfs.vfat "$RUNNER_TEMP/names.img" > /dev/null
+          sudo mkdir -p /mnt/fetchloom-names
+          sudo mount -o "loop,uid=$(id -u),gid=$(id -g)" "$RUNNER_TEMP/names.img" /mnt/fetchloom-names
+          trap 'sudo umount /mnt/fetchloom-names' EXIT
+          test "$(findmnt -no FSTYPE /mnt/fetchloom-names)" = vfat
+          TMPDIR=/mnt/fetchloom-names FETCHLOOM_TEST_REQUIRE=short-names python3 python/ci_tests.py run short-names --short-names
       - name: alias tests in a folder that ignores case
         if: matrix.os == 'ubuntu-24.04'
         run: |
@@ -383,7 +393,7 @@ jobs:
         run: python python/ci_tests.py record
       - name: nextest
         env:
-          FETCHLOOM_TEST_REQUIRE: git,hardlinks,permissions,pwsh
+          FETCHLOOM_TEST_REQUIRE: git,hardlinks,permissions,pwsh,short-names
         run: python python/ci_tests.py run native
       - run: python -m unittest discover -s python
       - name: keep test reports

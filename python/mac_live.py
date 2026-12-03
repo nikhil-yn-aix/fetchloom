@@ -3,9 +3,9 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 from ci_journey import environment, remove_tree, require
 
@@ -40,8 +40,7 @@ def check(binary):
         require(all((project / 'data' / path).read_bytes() == body for path, body in first.items()),
                 'sync did not restore the public dataset bytes')
         require(run('get', 'zenodo:3608990', '--dir', str(root / 'got'))['files'], 'get placed no files')
-        # every site, ENA, dandi, arXiv and semantic scholar among them, which a search asks only
-        # when named
+        # a search asks ena, dandi, arxiv and s2 only when they are named
         every = 'hf,kaggle,zenodo,ena,geo,dandi,openneuro,arxiv,s2'
         require(run('search', 'iris', '--source', every)['candidates'], 'search found no candidates')
 

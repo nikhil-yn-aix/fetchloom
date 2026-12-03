@@ -19,7 +19,6 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 REFUSED = "FETCHLOOM_DOWNLOAD_URL must be https, or plain http to this machine (127.0.0.1, localhost or [::1])"
 # the programs install.sh runs. a test's PATH holds their folders and nothing else, so a

@@ -1,4 +1,4 @@
-//! DOIs: doi.org is asked where one points, and the host it names picks the source; only kaggle's
+//! DOIs: doi.org is asked where one points, and the host it names picks the source. only kaggle's
 //! short version links are followed. a DOI's prefix is never trusted, since every dataverse
 //! install and repository registers its own.
 

@@ -205,7 +205,7 @@ fn in_no_folder(project: &Project, manifest: &Manifest, target: &str) -> Option<
             rest if rest.is_empty() => dataset.clone(),
             rest => format!("{dataset}/{rest}"),
         };
-        let instead = format!("fetchloom path {}", super::shell_word(&meant));
+        let instead = format!("fetchloom path {}", crate::suggested::shell_word(&meant));
         return Some(error.help(format!(
             "did you mean `{}`?",
             super::meant(&[target], &[&meant], instead)
@@ -218,7 +218,7 @@ fn in_no_folder(project: &Project, manifest: &Manifest, target: &str) -> Option<
         .map_or("iris", String::as_str);
     Some(error.help(format!(
         "name a dataset, as in `{}`",
-        super::project::command(&format!("path {example}"))
+        crate::suggested::command(&format!("path {example}"))
     )))
 }
 
@@ -242,7 +242,7 @@ fn held_by(project: &Project, manifest: &Manifest, target: &str) -> Option<Strin
         return None;
     }
     let meant = format!("{dataset}/{typed}");
-    let instead = format!("fetchloom path {}", super::shell_word(&meant));
+    let instead = format!("fetchloom path {}", crate::suggested::shell_word(&meant));
     Some(format!(
         "did you mean `{}`?",
         super::meant(&[target], &[&meant], instead)
@@ -269,8 +269,8 @@ fn named(manifest: &Manifest, target: &str) -> Result<(), Error> {
         .map_or("iris", String::as_str);
     Err(Error::new(Kind::Usage, message).help(format!(
         "name a dataset, with a file or folder in it after a / if you like, as in `{}` or `{}`",
-        super::project::command(&format!("path {example}")),
-        super::project::command(&format!("path {example}/<file>"))
+        crate::suggested::command(&format!("path {example}")),
+        crate::suggested::command(&format!("path {example}/<file>"))
     )))
 }
 
@@ -386,7 +386,7 @@ fn planned_path(
         )
         .help(format!(
             "set extract = false on {name} in data.toml, then run `{}` to keep the packed archive",
-            super::project::command("sync")
+            crate::suggested::command("sync")
         )));
     }
     let folder = plan::folder(manifest, name);
@@ -439,7 +439,7 @@ fn not_in(name: &str, file: &str, inside: &[&str]) -> Error {
     let typed = format!("{name}/{file}");
     let shown = |near: &str| {
         let meant = format!("{name}/{near}");
-        let instead = format!("fetchloom path {}", super::shell_word(&meant));
+        let instead = format!("fetchloom path {}", crate::suggested::shell_word(&meant));
         super::meant(&[&typed], &[&meant], instead)
     };
     if let Some(best) = name::closest(file, inside.iter().copied()) {

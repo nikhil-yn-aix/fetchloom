@@ -5,12 +5,12 @@ import contextlib
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import ci_tests
@@ -19,6 +19,7 @@ from ci_tests import require_same, selected
 CHMOD = "place::tests::a_writable_copy_works_where_the_mount_refuses_chmod"
 LIB_ALIAS = "cli::sync::disk::tests::a_name_listed_in_another_case_stays_apart_until_a_record_joins_them"
 CLI_ALIAS = "placing::a_file_renamed_in_another_case_still_matches_its_pin"
+SHORT_NAME = "get::o_never_writes_a_projects_files_by_a_short_name_or_a_trailing_dot"
 # each test binary's tests, with whether each is ignored. the chmod and alias runs take only
 # their own tests, not others whose names begin with theirs
 SUITES = {
@@ -26,6 +27,7 @@ SUITES = {
                   "net::tests::a_reset_is_tried_again": False, f"{CHMOD}_through_a_link": False,
                   "source::zenodo::tests::live_zenodo": True},
     "fetchloom::cli": {CLI_ALIAS: False, f"{CLI_ALIAS}_offline": False, "basics::get_has_its_own_help": False,
+                       SHORT_NAME: False,
                        **{f"placing::places_file_{number}": False for number in range(8)}},
 }
 NATIVE = sorted(f"{binary}::{name}" for binary, tests in SUITES.items() for name, ignored in tests.items()
@@ -35,6 +37,7 @@ SELECTIONS = {
     "native": NATIVE,
     "disk": [name for name in NATIVE if not name.startswith(("fetchloom::net::", "fetchloom::cli::basics::"))],
     "chmod": [f"fetchloom::{CHMOD}"],
+    "short-names": [f"fetchloom::cli::{SHORT_NAME}"],
     "aliases": sorted([f"fetchloom::{LIB_ALIAS}", f"fetchloom::cli::{CLI_ALIAS}"]),
     "placing": [name for name in NATIVE if name.startswith("fetchloom::cli::placing::")],
 }
@@ -175,7 +178,7 @@ class RecordAndRun(unittest.TestCase):
         return json.loads((self.root / "target/ci/selection.json").read_text(encoding="utf-8"))
 
     def test_record_keeps_what_libtest_selects_for_each_run(self):
-        self.assertEqual(self.main("record"), (0, "libtest selections: {'native': 16, 'disk': 14, 'chmod': 1, 'aliases': 2, 'placing': 10}\n"))
+        self.assertEqual(self.main("record"), (0, "libtest selections: {'native': 17, 'disk': 15, 'chmod': 1, 'short-names': 1, 'aliases': 2, 'placing': 10}\n"))
         self.assertEqual(self.recorded(), SELECTIONS)
 
     def test_record_refuses_test_binaries_cargo_and_nextest_list_apart(self):
@@ -186,7 +189,7 @@ class RecordAndRun(unittest.TestCase):
 
     def test_record_refuses_a_selection_nextest_makes_apart(self):
         self.workspace.hidden.add("fetchloom::cli::placing::places_file_3")
-        with self.assertRaisesRegex(RuntimeError, r"native: 15 tests; missing \['fetchloom::cli::placing::places_file_3'\]"):
+        with self.assertRaisesRegex(RuntimeError, r"native: 16 tests; missing \['fetchloom::cli::placing::places_file_3'\]"):
             self.main("record")
 
     def test_each_run_selects_what_record_kept_and_keeps_its_reports(self):
@@ -194,8 +197,8 @@ class RecordAndRun(unittest.TestCase):
         snapshot = self.root / "tests/cli/snapshots/basics__help.snap"
         # windows names a snapshot with its long-path prefix
         self.workspace.snapshots = [str(snapshot), "\\\\?\\" + str(self.root / "tests/cli/snapshots/get__one.snap")]
-        for scope, flags in [("native", []), ("xfs", ["--disk"]), ("chmod", ["--chmod"]), ("aliases", ["--aliases"]),
-                             ("exfat", ["--placing"])]:
+        for scope, flags in [("native", []), ("xfs", ["--disk"]), ("chmod", ["--chmod"]), ("fat", ["--short-names"]),
+                             ("aliases", ["--aliases"]), ("exfat", ["--placing"])]:
             with self.subTest(scope=scope):
                 code, printed = self.main("run", scope, *flags)
                 kind = flags[0][2:] if flags else "native"
@@ -216,11 +219,11 @@ class RecordAndRun(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
             self.main("run", "native")
         lines = summary.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(lines[:5], ["earlier steps", "### native: 16 tests match libtest", "", "| test | seconds |", "|---|---:|"])
+        self.assertEqual(lines[:5], ["earlier steps", "### native: 17 tests match libtest", "", "| test | seconds |", "|---|---:|"])
         rows = [line.split(" | ") for line in lines[5:]]
         self.assertEqual(len(rows), 10)
         # the stand-in's last test takes longest
-        self.assertEqual(rows[0], ["| placing::places_file_7", "15.5 |"])
+        self.assertEqual(rows[0], ["| placing::places_file_7", "16.5 |"])
         seconds = [float(row[1].removesuffix(" |")) for row in rows]
         self.assertEqual(seconds, sorted(seconds, reverse=True))
 
@@ -234,7 +237,7 @@ class RecordAndRun(unittest.TestCase):
     def test_a_passing_run_must_have_executed_every_selected_test(self):
         self.main("record")
         self.workspace.unrun.add("fetchloom::cli::placing::places_file_0")
-        with self.assertRaisesRegex(RuntimeError, r"xfs executed: 13 tests; missing \['fetchloom::cli::placing::places_file_0'\]"):
+        with self.assertRaisesRegex(RuntimeError, r"xfs executed: 14 tests; missing \['fetchloom::cli::placing::places_file_0'\]"):
             self.main("run", "xfs", "--disk")
         # a failed run reports its failure through its exit code
         self.workspace.code = 100

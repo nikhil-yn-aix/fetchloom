@@ -2,8 +2,8 @@
 
 import argparse
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 from ci_journey import digest, require, wheel_version
 
@@ -19,6 +19,7 @@ TARGETS = {
 
 
 def archive_name(target, version):
+    """the file name of the release archive for ``target``: a zip on windows, else a tar.gz."""
     extension = ".zip" if "windows" in target else ".tar.gz"
     return f"fetchloom-{version}-{target}{extension}"
 
@@ -40,9 +41,11 @@ def stages(target):
 
 
 def inventory(folder, proofs, version, commit):
-    """each release asset in ``folder`` with its SHA-256, refused unless each target's proof lists
-    exactly its own packages, all its checks passed on one executable of ``version`` and
-    ``commit``, and the source package passed too."""
+    """each release asset in ``folder`` with its SHA-256, once every target's proof is checked.
+
+    each target's proof must list exactly its own packages, and all its checks must have passed
+    on one executable of ``version`` and ``commit``. the source package must have passed too.
+    """
     documents = [json.loads(path.read_text(encoding="utf-8")) for path in proofs.rglob("verified.json")]
     names = [document["target"] for document in documents]
     require(len(names) == len(set(names)) and set(names) == set(TARGETS), f"target inventory differs: {sorted(names)}")

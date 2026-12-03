@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::site;
 use crate::space::Filesystem;
 use crate::stop::Stop;
 use crate::threads::Threads;
@@ -113,6 +114,9 @@ pub(crate) struct Placer {
     /// the volume under the root, which may refuse to remove a read-only file.
     #[cfg(windows)]
     volume: Volume,
+    /// whether that volume refuses to remove a read-only file, once a hardlink needs to know.
+    #[cfg(windows)]
+    keeps_read_only: OnceLock<bool>,
     parents: Parents,
     links: OnceLock<bool>,
     filesystem: OnceLock<Filesystem>,
@@ -297,7 +301,8 @@ impl Unlinked {
                     "the cache is not on the drive that holds {place}, so {subject} copied"
                 ),
                 help: Some(format!(
-                    "to link files instead, set FETCHLOOM_CACHE to a folder on the drive that holds {place}. see https://nikhil-yn-aix.github.io/fetchloom/user/concepts/cache-and-placement/#links-need-one-drive"
+                    "to link files instead, set FETCHLOOM_CACHE to a folder on the drive that holds {place}. see {}",
+                    site!("user/concepts/cache-and-placement/#links-need-one-drive")
                 )),
             },
         }
@@ -356,6 +361,8 @@ impl Placer {
         Placer {
             #[cfg(windows)]
             volume: Volume::new(root.clone()),
+            #[cfg(windows)]
+            keeps_read_only: OnceLock::new(),
             parents: Parents::default(),
             links: OnceLock::new(),
             filesystem: OnceLock::new(),
@@ -631,6 +638,8 @@ impl Placer {
             Some(handles) => self.location_kept(handles, destination)?,
             None => self.location(destination, false)?,
         });
+        #[cfg(windows)]
+        self.drop_hardlinks_where_read_only_stays(&location);
         let early_hardlink = cfg!(windows)
             && !writable
             && self.synced.is_none()
@@ -1151,6 +1160,8 @@ impl Placer {
     ) -> io::Result<Option<StagedLink>> {
         self.stop.check_io()?;
         let location = Arc::new(self.location(destination, false)?);
+        #[cfg(windows)]
+        self.drop_hardlinks_where_read_only_stays(&location);
         let hardlinks = self.synced.is_none();
         let early_hardlink = cfg!(windows) && hardlinks;
         let mut failed = None;
@@ -1371,6 +1382,27 @@ impl Placer {
         let root = self.opened_at.as_deref().unwrap_or(&self.root);
         self.parents
             .locate_kept(handles, root, &below, self.checks_root)
+    }
+
+    /// places no more hardlinks on a volume that refuses to remove a read-only file, as `ReFS` on
+    /// windows server 2022 does: a placed link shares the cache's read-only flag, which fetchloom
+    /// then could not clear for either name, so neither could be removed.
+    #[cfg(windows)]
+    fn drop_hardlinks_where_read_only_stays(&self, location: &Location) {
+        if self.synced.is_some() || !self.can_hardlink.load(Ordering::Relaxed) {
+            return;
+        }
+        let keeps = self.keeps_read_only.get_or_init(|| {
+            let keeps = self.volume.keeps_read_only(location.root_path());
+            tracing::debug!(
+                ?keeps,
+                "whether the volume keeps a read-only file it is asked to remove"
+            );
+            keeps == Some(true)
+        });
+        if *keeps {
+            self.can_hardlink.store(false, Ordering::Relaxed);
+        }
     }
 
     fn can_hardlink(&self) -> Option<bool> {

@@ -3,20 +3,28 @@
 import contextlib
 import io
 import json
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import check_coverage
+import run_mutants
 from check_coverage import summary
 from ci_journey import ROOT
-import run_mutants
-from run_mutants import (arguments, exactly, marked, mutation_run, named, require_selection, selection,
-                         source_file)
+from run_mutants import (
+    exactly,
+    marked,
+    mutation_run,
+    named,
+    parse_arguments,
+    require_selection,
+    selection,
+    source_file,
+)
 
 
 def coverage(root, main=1, lib=1):
@@ -145,7 +153,7 @@ class MutationTests(unittest.TestCase):
         ])
 
     def test_lib_tests_judge_each_mutant_unless_every_target_is_asked_for(self):
-        self.assertEqual(arguments(['src/place.rs']).tests, 'lib')
+        self.assertEqual(parse_arguments(['src/place.rs']).tests, 'lib')
         for tests, wanted, unwanted in [('lib', '--lib', '--all-targets'), ('all', '--all-targets', '--lib')]:
             with self.subTest(tests=tests):
                 command = mutation_run(['cargo', 'mutants'], tests, Path('out'))
@@ -173,9 +181,12 @@ class MutationTests(unittest.TestCase):
 
 
 class MutationRun(unittest.TestCase):
-    """run_mutants.py against a stand-in for cargo-mutants 27.1, which deep.yml pins: its slice k
-    of n is the k-th run of the listing's first ceil(total / n) mutants, then the next, and its
-    --re lets through the struct-field mutants it does not name."""
+    """run_mutants.py against a stand-in for cargo-mutants 27.1, which deep.yml pins.
+
+    its k-th of n slices is the k-th run of mutants from the listing, each run as long as the
+    total divided by n, rounded up. its --re lets through the struct-field mutants it does not
+    name.
+    """
 
     FILE = 'src/place.rs'
 

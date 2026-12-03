@@ -401,7 +401,7 @@ fn broken(name: &str, why: &str) -> Error {
     )
     .help(format!(
         "restore data.lock from git, or run `{}`, which resolves it again and may pin newer data",
-        crate::cli::project::command(&format!("lock --upgrade {name}"))
+        crate::suggested::command(&format!("lock --upgrade {name}"))
     ))
 }
 

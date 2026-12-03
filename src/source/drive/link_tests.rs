@@ -188,7 +188,7 @@ fn download_plans_read_confirmation_and_refusal_pages() {
     }
 }
 
-/// gdown's public test slides, read for real from the link drive shares them by: the reference
+/// gdown's public test slides, read for real from the link drive shares them by. the reference
 /// names the file by its id, drive names it as it sends it, and the bytes are the ones pinned here
 /// from a download on 2026-11-13, 34,667 bytes.
 #[test]

@@ -236,7 +236,7 @@ impl Lasting {
     }
 }
 
-/// the document `--json` prints, described in docs/user/reference/json-output.md.
+/// the document `--json` prints, described in the JSON reference.
 #[derive(Serialize)]
 struct Document<'a, T> {
     schema: u32,

@@ -97,10 +97,10 @@ fn index(folder: &str, entries: &[&str]) -> Vec<u8> {
     .into_bytes()
 }
 
-/// each file goes by its path below the series' folder, in index order. NCBI's indexes round sizes
-/// from 973 bytes up, as `1.3M`, so a file's size comes from `suppl/filelist.txt`, which states the
-/// tar of every sample's files exactly, or from an index that states it in bytes, as the
-/// filelist's own `621`; any other is left for its download to tell.
+/// each file goes by its path below the series' folder, in index order. NCBI's indexes round
+/// sizes from 973 bytes up, as `1.3M`. so a file's size comes from `suppl/filelist.txt`, which
+/// states the tar of every sample's files exactly, or from an index that states it in bytes, as
+/// the filelist's own `621`. any other is left for its download to tell.
 #[test]
 fn lists_a_series_files_with_the_sizes_its_filelist_states() {
     let recorded = series();
@@ -145,9 +145,9 @@ fn lists_a_series_files_with_the_sizes_its_filelist_states() {
     );
 }
 
-/// NCBI refuses a program the listing of its folders at times while it serves their files, so a
-/// refused series is listed by the names GEO gives every series and the tar its filelist names,
-/// which for GSE1000 are every file it keeps, and says what such a listing may leave out.
+/// NCBI refuses a program the listing of its folders at times while it serves their files. a
+/// refused series is then listed by the names GEO gives every series and the tar its filelist
+/// names, which for GSE1000 are every file it keeps. the listing says what it may leave out.
 #[test]
 fn a_refused_listing_lists_the_files_geo_names_for_every_series() {
     let recorded = refused_series();
@@ -179,8 +179,8 @@ fn a_refused_listing_lists_the_files_geo_names_for_every_series() {
     );
 }
 
-/// a series of several platforms has a matrix for each, under names no rule gives, so the one
-/// name a series of one platform has is left out when its first byte is not there.
+/// a series of several platforms has a matrix for each, under names no rule gives. the one name a
+/// series of one platform has is left out when its first byte is not there.
 #[test]
 fn a_name_the_file_server_does_not_serve_is_left_out() {
     let matrix = format!("{SERIES}matrix/GSE1000_series_matrix.txt.gz");
@@ -491,7 +491,7 @@ fn an_index_that_cannot_be_trusted_says_why() {
 }
 
 /// an index row ends with the size of its file, in bytes under 973 bytes and rounded from there,
-/// as `34M`, so only a size in bytes is the file's own; a folder's row states none.
+/// as `34M`, so only a size in bytes is the file's own. a folder's row states none.
 #[test]
 fn an_index_row_states_a_size_in_bytes_alone() {
     let folder = Url::parse("https://ftp.ncbi.nlm.nih.gov/p/x/").unwrap();
@@ -513,7 +513,7 @@ fn an_index_row_states_a_size_in_bytes_alone() {
     );
 }
 
-/// an index writes `&`, `<`, `>` and quotes in a link as html does, so `a&amp;b.csv` is the file
+/// an index writes `&`, `<`, `>` and quotes in a link as html does. so `a&amp;b.csv` is the file
 /// `a&b.csv`, by its name and its link alike, and `&#63;` is a `?` like any other.
 #[test]
 fn a_link_is_read_with_its_character_references_undone() {

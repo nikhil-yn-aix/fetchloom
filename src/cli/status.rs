@@ -258,7 +258,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
             };
             output.hint(&format!(
                 "{then}`{}` {does}{online}",
-                super::project::command("sync")
+                crate::suggested::command("sync")
             ));
         }
         tell_imported_elsewhere(output, &status, &manifest);
@@ -275,7 +275,7 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
                 "unfinished copy",
                 "unfinished copies"
             ),
-            super::project::command("sync")
+            crate::suggested::command("sync")
         ));
     }
     if strict {
@@ -315,7 +315,7 @@ pub(super) fn shared_hint(projects: &[PathBuf]) -> String {
     format!(
         "{} {places} the same files from this cache, so a link {there} may hold the changed bytes too: `{}` {there} puts them back",
         units::listed(&named, "and"),
-        super::project::command("sync")
+        crate::suggested::command("sync")
     )
 }
 
@@ -330,7 +330,7 @@ fn tell_repairs(output: &Output, status: &Status, strict: bool) {
     if !status.hashed_only.is_empty() {
         output.hint(&format!(
             "{first}`{}` checks every file the same way and puts back those whose bytes changed",
-            super::project::command("sync --verify")
+            crate::suggested::command("sync --verify")
         ));
     }
     // an output's rerun is pinned as it is, which comes first; --force discards it
@@ -348,7 +348,7 @@ fn tell_repairs(output: &Output, status: &Status, strict: bool) {
     {
         output.hint(&format!(
             "{first}save any changes you need, then use `{}` to replace edited or conflicting files at paths in data.lock",
-            super::project::command("sync --force")
+            crate::suggested::command("sync --force")
         ));
     }
     if !strict && !status.unreadable.is_empty() {
@@ -364,7 +364,7 @@ fn tell_repairs(output: &Output, status: &Status, strict: bool) {
         };
         output.hint(&format!(
             "this account cannot read {files}: check {its} permissions, then {first}run `{}`",
-            super::project::command("sync")
+            crate::suggested::command("sync")
         ));
     }
 }
@@ -425,11 +425,11 @@ pub(super) fn brief(context: &Context, project: &Project) -> Result<Status, Erro
     if !sum_up(output, &status) {
         return Ok(status);
     }
-    let status_command = super::project::command("status");
+    let status_command = crate::suggested::command("status");
     if status.sync_repairs_all() {
         output.hint(&format!(
             "`{}` puts the pinned files in {}/; `{status_command}` lists them",
-            super::project::command("sync"),
+            crate::suggested::command("sync"),
             manifest.data_dir
         ));
     } else {
@@ -495,7 +495,7 @@ fn warn_unnamed(output: &Output, project: &Project, named: Option<&[String]>) {
         let words = |parts: &[String]| {
             parts
                 .iter()
-                .map(|part| super::shell_word(part).into_owned())
+                .map(|part| crate::suggested::shell_word(part).into_owned())
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -514,12 +514,12 @@ fn warn_unnamed(output: &Output, project: &Project, named: Option<&[String]>) {
             (true, true) => format!("run `{}`, then commit", rm(&words(&parts))),
             (true, false) => format!(
                 "run `git rm` with their paths, as `{}`, then commit",
-                rm(&super::shell_word(first))
+                rm(&crate::suggested::shell_word(first))
             ),
             (false, true) => format!("delete {}", parts.join(", ")),
             (false, false) => format!(
                 "delete {them}; `{}` names each",
-                super::project::command("status -v")
+                crate::suggested::command("status -v")
             ),
         };
         output.warn_detailed(
@@ -1587,7 +1587,7 @@ impl Status {
         if self.sync_refused {
             "a sync".to_owned()
         } else {
-            format!("`{}`", super::project::command("sync"))
+            format!("`{}`", crate::suggested::command("sync"))
         }
     }
 
@@ -1682,7 +1682,7 @@ fn tell_dropped(output: &Output, status: &Status) {
                 "Dropped",
                 &format!(
                     "{name} · a drop cut short left {left} in {folder}; `{}` finishes it",
-                    super::project::command(&format!("drop {name}"))
+                    crate::suggested::command(&format!("drop {name}"))
                 ),
             );
             continue;
@@ -1692,7 +1692,7 @@ fn tell_dropped(output: &Output, status: &Status) {
                 "Dropped",
                 &format!(
                     "{name} · a drop cut short before it freed the cache; `{}` frees what the cache still holds of it",
-                    super::project::command(&format!("drop {name}"))
+                    crate::suggested::command(&format!("drop {name}"))
                 ),
             );
             continue;
@@ -1701,12 +1701,12 @@ fn tell_dropped(output: &Output, status: &Status) {
         let back = if status.dropped_owned.contains(name) {
             format!(
                 "`{}` brings it back from a folder mirror that holds it",
-                super::project::command(&format!("sync {name} --mirror <folder>"))
+                crate::suggested::command(&format!("sync {name} --mirror <folder>"))
             )
         } else {
             format!(
                 "`{}` brings it back",
-                super::project::command(&format!("sync {name}"))
+                crate::suggested::command(&format!("sync {name}"))
             )
         };
         output.faint_step(
@@ -1750,7 +1750,7 @@ fn tell_not_downloaded(output: &Output, status: &Status) {
             "To download",
             &format!(
                 "{name} · pinned by its source's {by}, not downloaded yet; `{}` {does}",
-                super::project::command(&format!("sync {name}"))
+                crate::suggested::command(&format!("sync {name}"))
             ),
         );
     }
@@ -1946,7 +1946,7 @@ fn report_more(output: &Output, hidden: u64, detail: bool) {
     let text = format!(
         "and {} more · `{} | less` shows all",
         units::grouped(hidden),
-        super::project::command("status")
+        crate::suggested::command("status")
     );
     if detail {
         report_detail(output, &text);

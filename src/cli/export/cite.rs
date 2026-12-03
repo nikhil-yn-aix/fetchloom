@@ -401,12 +401,8 @@ async fn records(
     }
     let mut records = Vec::new();
     while let Some(joined) = tasks.join_next().await {
-        let (at, record) = joined.map_err(|err| {
-            Error::new(
-                Kind::LocalIo,
-                format!("a question to doi.org stopped unexpectedly: {err}"),
-            )
-        })?;
+        let (at, record) =
+            joined.map_err(|err| Error::task_ended("a question to doi.org", &err))?;
         if let Err(error) = &record
             && error.kind == Kind::Interrupted
         {

@@ -1,5 +1,5 @@
-//! requests a walk of folders asks before their turn, a few at once, whose answers it reads in
-//! the order it asked them, so it finds, warns of and stops at what it would asking one at a time.
+//! a walk of folders asks a few requests before their turn. it reads their answers in the order
+//! it asked them, so it finds, warns of and stops at what it would asking one at a time.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -29,8 +29,8 @@ impl Pending<'_> {
     }
 }
 
-/// up to `window` requests at once, each with what the walk keeps beside it, `K`, handed back in
-/// the order they were asked.
+/// up to `window` requests at once, handed back in the order they were asked. each comes with
+/// `K`, what the walk keeps beside it.
 pub(super) struct Ahead<'a, K> {
     window: usize,
     asked: VecDeque<(K, Pending<'a>)>,
@@ -60,14 +60,14 @@ impl<'a, K> Ahead<'a, K> {
         ));
     }
 
-    /// keeps `answer` in turn, as a request that ends at once: a refusal the walk finds before
-    /// asking, told only after every answer asked before it.
+    /// keeps `answer` in turn, as a request that ends at once. it suits a refusal the walk finds
+    /// before asking, which is told only after every answer asked before it.
     pub(super) fn answered(&mut self, kept: K, answer: Answer) {
         self.ask(kept, std::future::ready(answer));
     }
 
     /// waits for `asking`, a request the walk needs before its next turn, as a folder's next page,
-    /// while the requests asked ahead go on: one that holds its host's slot must keep moving, or
+    /// while the requests asked ahead go on. one that holds its host's slot must keep moving, or
     /// `asking` could wait for that slot forever. `asking` is polled first, so where its host has
     /// one slot free it takes it before any request asked ahead.
     pub(super) async fn meanwhile<T>(&mut self, asking: impl Future<Output = T>) -> T {
@@ -84,8 +84,8 @@ impl<'a, K> Ahead<'a, K> {
         .await
     }
 
-    /// the request asked first, with its answer, once that answer comes, the others making
-    /// progress meanwhile; none when nothing is asked.
+    /// the request asked first, with its answer, once that answer comes. the others make
+    /// progress meanwhile. none when nothing is asked.
     pub(super) async fn next(&mut self) -> Option<(K, Answer)> {
         if self.asked.is_empty() {
             return None;

@@ -445,7 +445,7 @@ fn tell_changed_outputs(
             } else {
                 format!(
                     "run `{}` first to pin what it holds now",
-                    super::project::command(&crate::source::local::output_pin(
+                    crate::suggested::command(&crate::source::local::output_pin(
                         name,
                         &changed.shown
                     ))
@@ -629,7 +629,7 @@ fn tell_unfetched(output: &Output, unfetched: &[&Stated]) {
         &format!("{}, so the push leaves {them} out", error.message),
         Some(&format!(
             "run `{}` where the data can download, then push again",
-            super::project::command(&format!("sync {}", names.join(" ")))
+            crate::suggested::command(&format!("sync {}", names.join(" ")))
         )),
         &names,
     );
@@ -1603,7 +1603,7 @@ fn other_bytes(label: &str) -> Error {
     .help(format!(
         "run `{}`, which notes it, then `{}` to fetch it again",
         crate::suggested::anywhere("cache verify"),
-        super::project::command("sync")
+        crate::suggested::command("sync")
     ))
 }
 

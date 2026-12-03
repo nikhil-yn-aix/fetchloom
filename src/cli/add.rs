@@ -345,8 +345,8 @@ fn request(args: &mut Add, project: &Project, mirrored: bool) -> Result<Request,
         return Err(
             Error::new(Kind::Usage, "add needs a link, or a list of links with -i").help(format!(
                 "run `{}`, or `{}`",
-                super::project::command("add <link>"),
-                super::project::command("add -i links.txt")
+                crate::suggested::command("add <link>"),
+                crate::suggested::command("add -i links.txt")
             )),
         );
     };
@@ -482,7 +482,7 @@ fn list_in_project(path: &Path, root: &Path, here: &Path) -> Result<String, Erro
         Error::new(Kind::Usage, what).help(format!(
             "put the list in the project folder, {}, then run `{}`, so data.toml can name it for whoever clones the project",
             units::path(root),
-            super::project::command("add -i <file> --as <name>")
+            crate::suggested::command("add -i <file> --as <name>")
         ))
     };
     if path == Path::new("-") {
@@ -527,8 +527,10 @@ fn named_as(asked: &str, typed: &[String]) -> Result<(), Error> {
         && (asked.contains(':') || local::is_path(asked))
     {
         let shown = crate::shown::mask_reference(asked);
-        let instead =
-            super::project::command(&format!("add {} --as {word}", super::shell_word(&shown)));
+        let instead = crate::suggested::command(&format!(
+            "add {} --as {word}",
+            crate::suggested::shell_word(&shown)
+        ));
         let line = super::typed::meant(&["--as", asked, word], &[asked, "--as", word], instead);
         return Err(Error::new(
             Kind::Usage,
@@ -567,7 +569,7 @@ fn several(args: &Add, links: Vec<String>) -> Result<Several, Error> {
         )
         .help(format!(
             "add the link to name on its own, as in `{}`",
-            super::project::command("add <link> --as <name>")
+            crate::suggested::command("add <link> --as <name>")
         )));
     }
     if !args.filter.select.is_empty() || !args.filter.exclude.is_empty() {
@@ -579,7 +581,7 @@ fn several(args: &Add, links: Vec<String>) -> Result<Several, Error> {
         )
         .help(format!(
             "add the link whose files to choose on its own, as in `{}`",
-            super::project::command("add <link> --select \"*.csv\"")
+            crate::suggested::command("add <link> --select \"*.csv\"")
         )));
     }
     let links = links::typed(links)?
@@ -1266,7 +1268,7 @@ fn typed_help(help: &str, several: bool) -> Option<String> {
     Some(match (moved, several) {
         (true, false) => format!(
             "check the link in a browser. if it moved, run `{}`",
-            super::project::command("add <new link>")
+            crate::suggested::command("add <new link>")
         ),
         (true, true) => {
             "check the link in a browser. if it moved, run the add again with the new link in its place"
@@ -1274,7 +1276,7 @@ fn typed_help(help: &str, several: bool) -> Option<String> {
         }
         (false, false) => format!(
             "check the id in a browser, then run `{}` with the right one. a dataset that was removed cannot be fetched",
-            super::project::command("add <id>")
+            crate::suggested::command("add <id>")
         ),
         (false, true) => {
             "check the id in a browser, then run the add again with the right one in its place. a dataset that was removed cannot be fetched"
@@ -1807,7 +1809,7 @@ fn close(work: &Loop<'_>, private: &[url::Origin], list: Option<&str>, imported:
         };
         context.output.next(&format!(
             "commit {committed}; the files of {name} are in this machine's cache only, so to share them, push them to a mirror with `{}`",
-            super::project::command(&format!("push {name}{to}"))
+            crate::suggested::command(&format!("push {name}{to}"))
         ));
         return;
     }
@@ -2080,7 +2082,7 @@ fn tell_added(
             .done("Added", &format!("{name}, its files are in {folder}"));
         work.context.output.hint(&format!(
             "scripts can find it with `{}`",
-            super::project::command(&format!("path {name}"))
+            crate::suggested::command(&format!("path {name}"))
         ));
         if starting {
             tell_read_only(&work.context.output, manifest, name, copied);
@@ -2117,7 +2119,7 @@ fn tell_read_only(output: &Output, manifest: &Manifest, name: &str, copied: bool
     };
     output.hint(&format!(
         "{why}: to edit them, set copy = true for {name} in data.toml; to delete them, run `{}`",
-        super::project::command(&format!("remove {name}"))
+        crate::suggested::command(&format!("remove {name}"))
     ));
 }
 
@@ -2409,7 +2411,7 @@ fn taken(name: &str) -> Error {
     )
     .help(format!(
         "give this one another name with --as <name>, or run `{}` first",
-        super::project::command(&format!("remove {name}"))
+        crate::suggested::command(&format!("remove {name}"))
     ))
 }
 

@@ -1,8 +1,9 @@
 //! gitlab: the links of a release on gitlab.com or another gitlab server, at a tag or the newest,
-//! each downloaded from its own address, and the commits and trees a folder of a project is listed
-//! from. gitlab states no size or hash, so the lock's SHA-256 names the bytes; source archives are
-//! left out. a key goes to its own server only: gitlab.com's from `GITLAB_TOKEN` or `auth login
-//! gitlab`, another server's from `auth login <host>`, which saves it for that host alone.
+//! each downloaded from its own address. it also reads the commits and trees a folder of a
+//! project is listed from. gitlab states no size or hash, so the lock's SHA-256 names the bytes.
+//! source archives are left out. a key goes to its own server only: gitlab.com's from
+//! `GITLAB_TOKEN` or `auth login gitlab`, another server's from `auth login <host>`, which saves
+//! it for that host alone.
 
 use std::fmt;
 
@@ -374,10 +375,10 @@ impl Project {
         }
     }
 
-    /// gitlab's answer that it shows no project of this path, which may be private: a key that
-    /// can read it lifts that, to read its `what`. a key that went is named by where it comes
-    /// from, as hugging face's refusal names its own; asked without one, a typo is as likely, so
-    /// the path is what is unresolved.
+    /// gitlab's answer that it shows no project of this path, which may be private. a key that can
+    /// read it lifts that, to read its `what`. a key that went is named by where it comes from, as
+    /// hugging face's refusal names its own. asked without a key, a typo is as likely, so the path
+    /// is what is unresolved.
     fn hidden(&self, signed_in: bool, what: &str) -> Error {
         let page = self.page();
         let host = self.host();
@@ -658,9 +659,9 @@ fn token_command(host: &str) -> String {
     format!("{} --token", Account::Login(host.to_owned()).command())
 }
 
-/// `error`, a rate limit that stopped a request to `url` that went with no key, naming the key
-/// that lifts it when `url` is gitlab.com's or another gitlab server's: gitlab counts requests
-/// without a key by the address they come from, which everyone behind it shares, and a key's by
+/// `error`, a rate limit that stopped a request to `url` sent with no key, naming the key that
+/// lifts it when `url` is gitlab.com's or another gitlab server's. gitlab counts requests without
+/// a key by the address they come from, which everyone behind it shares, and a key's requests by
 /// its account.
 pub(super) fn keyless_limit(url: &Url, error: Error) -> Error {
     if url.host_str() == Some(GITLAB_COM) {

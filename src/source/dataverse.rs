@@ -139,7 +139,7 @@ impl Dataset {
         crate::auth::typed_host(&self.host).unwrap_or_else(|| self.host_name().to_ascii_lowercase())
     }
 
-    /// the error for a refusal that a key for this install could lift, saying how to save one;
+    /// the error for a refusal that a key for this install could lift, saying how to save one.
     /// one refused with a key already says that key was refused.
     pub(super) fn needs_key(&self, error: Error, keyed: bool) -> Error {
         let host = self.key_host();

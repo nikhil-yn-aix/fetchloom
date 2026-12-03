@@ -217,7 +217,7 @@ fn habit(command: &str) -> Option<String> {
         ),
         "show" | "info" => format!(
             "`{}` shows the project's datasets; `fetchloom list <name>` one",
-            super::project::command("list")
+            crate::suggested::command("list")
         ),
         _ => return None,
     })
@@ -234,7 +234,10 @@ fn key_and_value(parent: Option<&str>, line: &[String]) -> Option<String> {
         .iter()
         .find(|word| !word.starts_with('-') && word.contains('='))?;
     let (key, value) = joined.split_once('=')?;
-    let shown = format!("fetchloom settings set {key} {}", super::shell_word(value));
+    let shown = format!(
+        "fetchloom settings set {key} {}",
+        crate::suggested::shell_word(value)
+    );
     let retyped = super::meant(&[joined], &[key, value], shown);
     Some(format!(
         "write the key and its value apart, as in `{retyped}`"
@@ -274,7 +277,10 @@ fn several_keys(err: &clap::Error, parent: Option<&str>, line: &[String]) -> Opt
         )
         .help(format!(
             "run `{}`, then unset the next",
-            crate::suggested::anywhere(&format!("settings unset {}", super::shell_word(first)))
+            crate::suggested::anywhere(&format!(
+                "settings unset {}",
+                crate::suggested::shell_word(first)
+            ))
         )),
     )
 }
@@ -298,7 +304,7 @@ fn dashed_revision(err: &clap::Error, parent: Option<&str>, line: &[String]) -> 
     {
         return None;
     }
-    let shown = format!("fetchloom diff {}", super::shell_word(revision));
+    let shown = format!("fetchloom diff {}", crate::suggested::shell_word(revision));
     let retyped = super::meant(&[word], &[revision], shown);
     Some(
         Error::new(
@@ -536,7 +542,10 @@ fn dataset_meant(err: &clap::Error, parent: Option<&str>) -> Option<String> {
         !super::typed::may_hold_secret(&word) && crate::shown::mask_reference(&word) == word;
     let line = |command: &str| {
         let instead = if repeated {
-            format!("fetchloom {command} {}", super::shell_word(&word))
+            format!(
+                "fetchloom {command} {}",
+                crate::suggested::shell_word(&word)
+            )
         } else {
             format!("fetchloom {command} <link>")
         };

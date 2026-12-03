@@ -1,6 +1,6 @@
 //! text that names something on this machine: a path such as `./x.csv` or `C:\data`, a `file:`
 //! link, or a bare word naming a file here. fetchloom never searches for these or sends them
-//! anywhere; `fetchloom add <path>` imports them under the ref [`IMPORTED`].
+//! anywhere. `fetchloom add <path>` imports them under the ref [`IMPORTED`].
 
 use std::path::Path;
 
@@ -27,8 +27,8 @@ pub(crate) fn unlisted() -> Error {
     ))
 }
 
-/// the words of the add that pins the output `name` from `folder`, its folder as a command run
-/// here names it, written as a path, as `./data/processed`, so add never takes the folder for
+/// the words of the add that pins the output `name` from `folder`. the folder is written as a
+/// path, as `./data/processed`, the way a command run here names it, so add never takes it for
 /// words to search with, even once it is gone.
 pub(crate) fn output_pin(name: &str, folder: &str) -> String {
     let path = if is_path(folder) {
@@ -39,10 +39,10 @@ pub(crate) fn output_pin(name: &str, folder: &str) -> String {
     format!("add {} --as {name}", crate::suggested::shell_word(&path))
 }
 
-/// what became of an output's folder since it was pinned, as the ways on from it differ. `yes`
-/// when the add that pins what it holds must say yes ahead, as a run that cannot ask a person
-/// does, and `reach` whether a `sync --force` here can write the pinned files it lacks or holds
-/// changed, so none is offered that would put nothing back.
+/// what became of an output's folder since it was pinned. the ways on from it differ with each
+/// case. `yes` is true when the add that pins what the folder holds must say yes ahead, as a run
+/// that cannot ask a person does. `reach` says whether a `sync --force` here can write the pinned
+/// files the folder lacks or holds changed, so no way is offered that would put nothing back.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Since<'a> {
     /// it holds other files than the pin.
@@ -53,14 +53,14 @@ pub(crate) enum Since<'a> {
     /// still holds the pin.
     Left { from: &'a str, reach: Reach },
     /// it holds other files than the pin, and this machine placed none of the output there, as a
-    /// clone whose data.toml may name a folder of code: nothing offered deletes them.
+    /// clone whose data.toml may name a folder of code. nothing offered deletes them.
     Unplaced { yes: bool },
     /// it holds other files than the pin, and git tracks `files` of them, which `--force` leaves as
-    /// they are; `yes` as for [`Since::Changed`].
+    /// they are. `yes` is as for [`Since::Changed`].
     Tracked { files: &'a [String], yes: bool },
     /// files of it git tracks differ from the pin only in their line ends, `ends` here, in the
-    /// folder whose files `.gitattributes` names by `pattern`, and when others differ too, `rest`
-    /// says how, as the ways on from them once those line ends are fixed.
+    /// folder whose files `.gitattributes` names by `pattern`. when other files differ too,
+    /// `rest` gives the ways on from them once those line ends are fixed.
     LineEnds {
         pattern: &'a str,
         ends: &'a LineEnds,
@@ -76,23 +76,23 @@ pub(crate) enum Reach {
     Reachable,
     /// no cache here holds one of them and no mirror is set, so no sync writes it.
     Lost,
-    /// no cache here holds one of them, and the mirrors set lacked one when a sync here asked, so
-    /// none writes it until a machine that has them pushes them there.
+    /// no cache here holds one of them, and the mirrors set lacked one when a sync here asked.
+    /// no sync writes it until a machine that has them pushes them there.
     Lacked,
 }
 
 /// the files git tracks in an output's folder that differ from the pin only in their line ends, as
-/// git converts them when it checks a file out or keeps it, each by its path in the project and in
-/// path order, by the kind they hold where the pin holds the other.
+/// git converts them when it checks a file out or keeps it. each is listed by its path in the
+/// project, in path order, under the kind of line end it holds where the pin holds the other.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LineEnds {
     /// CRLF where the pin has LF, as a checkout writes them where git converts line ends.
     pub(crate) crlf: Vec<String>,
-    /// the git commands that write those of `crlf` whose blob in git's index and last commit is
-    /// the pinned bytes fresh from that commit, if any: unstaging them first, so git holds no
-    /// record of the file it could skip one by.
+    /// the two git commands that write those of `crlf` whose blob in git's index and last commit
+    /// is the pinned bytes, fresh from that commit, if there are any. the first unstages them, so
+    /// git holds no record of the file it could skip one by.
     pub(crate) restore: Option<[String; 2]>,
-    /// those of `crlf` whose blob is not, which no checkout gives back.
+    /// those of `crlf` whose blob is not the pinned bytes, so no checkout gives them back.
     pub(crate) stale: Vec<String>,
     /// LF where the pin has CRLF, as git keeps the CRLF file it was given where it converts them.
     pub(crate) lf: Vec<String>,
@@ -105,11 +105,12 @@ impl LineEnds {
     }
 }
 
-/// that files git tracks in the folder of the output `name`, whose files `.gitattributes` names by
-/// `pattern`, differ from the pin only in their line ends, as `ends` holds them, with the fix: git
-/// keeping that folder's bytes as they are, committed, then a fresh checkout of just the files
-/// whose blob git keeps is the pinned bytes, and LF line ends for the rest, which no command writes
-/// for them, or, where git kept them as LF, a commit of the pinned bytes where they are.
+/// the line that says files git tracks in the folder of the output `name`, whose files
+/// `.gitattributes` names by `pattern`, differ from the pin only in their line ends, as `ends`
+/// holds them. the fix is a committed rule that makes git keep the folder's bytes as they are.
+/// next comes a fresh checkout of just the files whose blob git keeps is the pinned bytes. the
+/// rest need LF line ends, which no command writes for them. where git kept the files as LF, the
+/// fix is a commit of the pinned bytes where they are.
 fn line_ends_said(name: &str, pattern: &str, ends: &LineEnds) -> String {
     let named = |files: &[String]| match files {
         [one] => one.clone(),
@@ -154,9 +155,10 @@ fn line_ends_said(name: &str, pattern: &str, ends: &LineEnds) -> String {
     said.join("; ")
 }
 
-/// `paths`, files in the project, as the words a git command a person runs names them by: each a
-/// word of the shell, with `--literal-pathspecs ` to give git ahead of the command where one holds
-/// a character git reads as a pattern or a leading `:`, which would name other files too.
+/// `paths`, files in the project, as the words a git command a person runs names them by. each
+/// is a word of the shell. `--literal-pathspecs ` is given to git ahead of the command where a
+/// path holds a character git reads as a pattern or a leading `:`, which would name other files
+/// too.
 pub(crate) fn git_paths(paths: &[String]) -> (&'static str, String) {
     let patterned = paths
         .iter()
@@ -201,8 +203,8 @@ pub(crate) fn git_ways(name: &str, shown: &str, yes: bool) -> String {
 }
 
 /// the ways on from the other changes in the folder of the output `name`, `shown` as a command
-/// names it, beside files that differ from its pin only in their line ends, once those are fixed,
-/// as `since` tells them: such a file shows the folder is the output's, so `at` is not in doubt,
+/// names it, once the files that differ from its pin only in their line ends are fixed. `since`
+/// tells those changes. such a file shows the folder is the output's, so `at` is not in doubt,
 /// and the lines that tell of the files git tracks say they stay.
 fn after_line_ends(name: &str, shown: &str, since: Since<'_>) -> String {
     match since {
@@ -213,9 +215,9 @@ fn after_line_ends(name: &str, shown: &str, since: Since<'_>) -> String {
 }
 
 /// the ways on for the output `name`, whose folder, `shown` as a command names it, is not as it
-/// was pinned: what it holds now pinned again, or the files it pins put back, which only its
-/// pipeline makes again once they are lost; a folder that is gone is moved from where it was
-/// left, else put back or named where it went.
+/// was pinned. they are to pin what the folder holds now, or to put the pinned files back, which
+/// only its pipeline makes again once they are lost. a folder that is gone is moved from where it
+/// was left, else put back or named where it went.
 pub(crate) fn ways_on(name: &str, shown: &str, since: Since<'_>) -> String {
     let force = crate::suggested::command(&format!("sync --force {name}"));
     let pin = |yes: bool| pinned(name, shown, yes);
@@ -313,9 +315,9 @@ fn pinned(name: &str, at: &str, yes: bool) -> String {
     }
 }
 
-/// the refusal of a changed data.toml entry of `name`: an import, which only importing the files
-/// again can pin other ones of, or an output, whose folder `at`, as a command names it, is pinned
-/// again by the new entry.
+/// the refusal of a changed data.toml entry of `name`. for an import, only importing the files
+/// again can pin other files. for an output, the new entry pins its folder `at`, as a command
+/// names it, again.
 pub(crate) fn changed(name: &str, at: Option<&str>) -> Error {
     if let Some(at) = at {
         return Error::new(
@@ -340,9 +342,9 @@ pub(crate) fn changed(name: &str, at: Option<&str>) -> Error {
     ))
 }
 
-/// the refusal of `name` that data.lock holds no pin of: an import, which nothing tells the files
-/// of, not even a rename, since every import's table reads the same, or an output, whose folder
-/// `at`, as a command names it, holds them.
+/// the refusal of `name`, which data.lock holds no pin of. for an import, nothing says which
+/// files it had, not even a rename, since every import's table reads the same. for an output, its
+/// folder `at`, as a command names it, holds the files.
 pub(crate) fn unpinned(name: &str, at: Option<&str>) -> Error {
     if let Some(at) = at {
         return Error::new(
@@ -406,8 +408,8 @@ pub(crate) fn imported_elsewhere(name: &str, folder: &str, mirrored: bool) -> Er
     ))
 }
 
-/// the error for the outputs of `made`, each with its folder as a command run here names it,
-/// whose pinned files no cache or mirror here holds, in the words every command tells it with.
+/// the error for the outputs in `made`, each a name with its folder as a command run here names
+/// it, whose pinned files no cache or mirror here holds. every command words it this way.
 pub(crate) fn out_of_reach(made: &[(&str, &str)]) -> Error {
     let names: Vec<&str> = made.iter().map(|(name, _)| *name).collect();
     let pin = match made {
@@ -420,8 +422,8 @@ pub(crate) fn out_of_reach(made: &[(&str, &str)]) -> Error {
     Error::new(Kind::ReferenceUnresolved, unreached(&names)).help(reach_ways(&pin))
 }
 
-/// that no cache or mirror here holds the files the outputs `names` pin, which says nothing of
-/// the machine that made them.
+/// the message that no cache or mirror here holds the files the outputs `names` pin. it says
+/// nothing of the machine that made them.
 fn unreached(names: &[&str]) -> String {
     let pin = if names.len() == 1 { "pins" } else { "pin" };
     format!(
@@ -430,8 +432,9 @@ fn unreached(names: &[&str]) -> String {
     )
 }
 
-/// the two ways on from pinned files [`unreached`] names, `pin` the add that pins what a pipeline
-/// makes: a machine that has them pushes them to a mirror added here, or the pipeline runs here.
+/// the two ways on from the pinned files [`unreached`] names. a machine that has them pushes them
+/// to a mirror added here, or the pipeline runs here and then `pin`, the add that pins what a
+/// pipeline makes.
 fn reach_ways(pin: &str) -> String {
     format!(
         "push them from a machine that has them with `{}` and add that mirror here with `{}`, or run your pipeline here, then {pin}",
@@ -440,9 +443,9 @@ fn reach_ways(pin: &str) -> String {
     )
 }
 
-/// what `sync --force` does once the files are pushed, `what` saying it, when the mirrors set
-/// lacked them as `reach` says: no sync asks them again for a folder it leaves whole, so the way
-/// back is named rather than offered.
+/// what `sync --force` does once the files are pushed, as `what` says it. it applies when the
+/// mirrors set lacked the files, as `reach` says. no sync asks them again for a folder it leaves
+/// whole, so the way back is named rather than offered.
 fn way_back(reach: Reach, what: &str) -> String {
     if reach == Reach::Lacked {
         format!("; once the files are pushed, {what}")
@@ -451,8 +454,8 @@ fn way_back(reach: Reach, what: &str) -> String {
     }
 }
 
-/// where files no link fetches are not, `files` naming them: this machine's cache, and every
-/// mirror too when `mirrored`, as a run that asked them knows.
+/// where files no link fetches are not. `files` names them. they are not in this machine's cache,
+/// nor in any mirror when `mirrored`, as a run that asked for them knows.
 fn lacking(mirrored: bool, files: &str) -> String {
     if mirrored {
         format!("neither this machine's cache nor a mirror holds {files}")
@@ -461,8 +464,8 @@ fn lacking(mirrored: bool, files: &str) -> String {
     }
 }
 
-/// [`imported_elsewhere`] for several imports, `names`, whose files this machine lacks, in one
-/// error, so a teammate supplies them all in one round rather than learn of one a run.
+/// [`imported_elsewhere`] for several imports, `names`, whose files this machine lacks, all in
+/// one error, so a teammate supplies them in one round rather than learning of one per run.
 pub(crate) fn several_imported_elsewhere(names: &[&str], mirrored: bool) -> Error {
     Error::new(
         Kind::ReferenceUnresolved,

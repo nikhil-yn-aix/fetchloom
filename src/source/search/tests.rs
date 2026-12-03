@@ -448,7 +448,7 @@ fn a_failed_source_warns_without_discarding_the_others() {
     assert_eq!(result.warnings[0].help, None);
 }
 
-/// a search every site failed names each site and what went wrong there, keeping the first
+/// a search every site failed names each site and what went wrong there. it keeps the first
 /// failure's kind for the exit and the account a sign-in could lift its refusal with.
 #[test]
 fn a_search_every_site_failed_names_each_one() {

@@ -1,5 +1,5 @@
-//! the papers of a month, from the mirror's folder for the month, and the papers of one category
-//! first submitted in a month, through arXiv's API, each at its newest version.
+//! the papers of a month, from the mirror's folder for the month. also the papers of one
+//! category first submitted in a month, through arXiv's API. each paper is at its newest version.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -280,7 +280,7 @@ struct Found {
 }
 
 /// each paper's pdf at its version: the mirror's where it holds that version, else the one at
-/// export.arxiv.org. the mirror's folder for each month of their ids is listed whole; a paper
+/// export.arxiv.org. the mirror's folder for each month of their ids is listed whole. a paper
 /// the mirror holds at an earlier version only may have been withdrawn since, which arXiv's
 /// record of it tells, and a withdrawal has no pdf.
 async fn pdfs(api: &impl Api, papers: Vec<(Id, u32)>) -> Result<Found, Error> {

@@ -105,7 +105,7 @@ pub(super) fn tell(
             "this folder is an R package, whose data/ holds the datasets R loads, and R CMD check refuses other files there",
             &format!(
                 "set data_dir = \"data-raw\" under [project] in data.toml, then run `{}` to place the files there",
-                crate::cli::project::command("sync")
+                crate::suggested::command("sync")
             ),
         );
     }
@@ -198,14 +198,14 @@ fn unreached_said(found: &plan::Unreached) -> (String, String) {
     };
     let first = found.paths.first().map_or("", String::as_str);
     let command =
-        crate::cli::project::command(&format!("exclude {}", crate::cli::shell_word(first)));
+        crate::suggested::command(&format!("exclude {}", crate::suggested::shell_word(first)));
     let (what, help) = match found.paths.len() {
         1 => ("a file".to_owned(), format!("run `{command}`")),
         count => (
             format!("{} files", units::grouped(count as u64)),
             format!(
                 "run `{}` with their paths, as `{command}`",
-                crate::cli::project::command("exclude")
+                crate::suggested::command("exclude")
             ),
         ),
     };
@@ -285,7 +285,7 @@ fn tell_put_back(output: &Output, placement: &Placement, verb: &str) {
         };
         output.hint(&format!(
             "to leave a {what} out for good, run `{}`",
-            crate::cli::project::command(&format!("exclude {}", crate::cli::shell_word(name)))
+            crate::suggested::command(&format!("exclude {}", crate::suggested::shell_word(name)))
         ));
     }
     for path in paths {
@@ -696,7 +696,7 @@ fn tell_refilled(output: &Output, manifest: &Manifest, placement: &Placement) {
                 .is_some_and(crate::project::manifest::Entry::is_output)
         });
     for (datasets, outputs) in [(others, false), (outputs, true)] {
-        let drop = crate::cli::project::command(&format!("drop {}", datasets.join(" ")));
+        let drop = crate::suggested::command(&format!("drop {}", datasets.join(" ")));
         let moved = |name: &str| crate::source::local::set_moved(name, outputs);
         output.hint(&match datasets.as_slice() {
             [] => continue,
@@ -739,7 +739,7 @@ fn tell_removed(output: &Output, manifest: &Manifest, verbs: [&str; 2], placemen
         let names: Vec<&str> = placement.cut_short.keys().map(String::as_str).collect();
         output.hint(&format!(
             "`{}` frees what the cache still holds of {}",
-            crate::cli::project::command(&format!("drop {}", names.join(" "))),
+            crate::suggested::command(&format!("drop {}", names.join(" "))),
             if names.len() == 1 { "it" } else { "them" }
         ));
     }
@@ -1125,7 +1125,7 @@ fn keeping_edits(manifest: &Manifest, dataset: &str, force: &str) -> String {
 /// kept datasets, so it replaces nothing else, or every placed one when it cannot tell.
 fn forcing(manifest: &Manifest, scope: &Scope, datasets: &BTreeSet<&str>) -> String {
     let Scope::Only(names) = scope else {
-        return crate::cli::project::command("sync --force");
+        return crate::suggested::command("sync --force");
     };
     let placed = |name: &&str| {
         manifest
@@ -1141,7 +1141,7 @@ fn forcing(manifest: &Manifest, scope: &Scope, datasets: &BTreeSet<&str>) -> Str
     if chosen.is_empty() {
         chosen = names.iter().map(String::as_str).filter(placed).collect();
     }
-    crate::cli::project::command(&format!("sync --force {}", chosen.join(" ")))
+    crate::suggested::command(&format!("sync --force {}", chosen.join(" ")))
 }
 
 /// what clears an entry in the way holding files of `dataset`, which a sync of others leaves alone.
@@ -1149,13 +1149,13 @@ fn left_alone(manifest: &Manifest, dataset: &str) -> String {
     if manifest.datasets.contains_key(dataset) {
         format!(
             "it belongs to {dataset}: run `{}` first, or `{}` for every dataset",
-            crate::cli::project::command(&format!("sync {dataset}")),
-            crate::cli::project::command("sync")
+            crate::suggested::command(&format!("sync {dataset}")),
+            crate::suggested::command("sync")
         )
     } else {
         format!(
             "it belongs to {dataset}, which data.toml no longer has: `{}` syncs every dataset and removes it",
-            crate::cli::project::command("sync")
+            crate::suggested::command("sync")
         )
     }
 }

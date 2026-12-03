@@ -6,6 +6,7 @@ use clap::error::ErrorKind;
 use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use crate::digest::Sha256;
+use crate::error::{SITE, site};
 use crate::output::{ColorChoice, Style};
 
 const TEMPLATE: &str = "{about}\n\nusage: {usage}\n\n{all-args}{after-help}";
@@ -230,7 +231,8 @@ pub(crate) const PURPOSE: &str = "exact research data for every project, on ever
 
 /// what a bare `fetchloom` shows outside a project, below its name: where to start, what it writes
 /// and where to read more, each by its own name, since the analogy belongs to `help concepts`.
-pub(crate) const WELCOME: &str = "start in a folder for your project:
+pub(crate) const WELCOME: &str = concat!(
+    "start in a folder for your project:
   mkdir iris-study && cd iris-study
   fetchloom add iris              pick an iris dataset online and pin its files
   fetchloom add ../measurements   copy this machine's files, no network needed
@@ -244,7 +246,9 @@ what fetchloom writes:
   the cache   one copy of each file, shared by all your projects
 
 more: `fetchloom --help` lists every command
-docs: https://nikhil-yn-aix.github.io/fetchloom/";
+docs: ",
+    site!("")
+);
 
 /// put the exact data a project needs onto any machine with one command
 #[derive(Debug, Parser)]
@@ -440,8 +444,6 @@ fn repeatable(command: clap::Command) -> clap::Command {
         })
         .mut_subcommands(repeatable)
 }
-
-const SITE: &str = "https://nikhil-yn-aix.github.io/fetchloom/";
 
 /// every command's help ends with its page on the docs site, and the top one with where to
 /// report a bug.

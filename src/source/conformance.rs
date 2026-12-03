@@ -1,8 +1,9 @@
 //! the conformance suite every built-in adapter runs. a row is a source's reference and the
 //! answers its own tests recorded. each property resolves every row, on those answers as they
-//! were or made hostile, and holds what any adapter must keep: the origins it asks, the work it
-//! bounds, the names it refuses, errors that say what to do, sizes and digests read strictly,
-//! and keys read by its own code alone. a new source adds its descriptor and a row.
+//! were or made hostile. together the properties hold what any adapter must keep: the origins it
+//! asks, the work it bounds, the names it refuses, errors that say what to do, sizes and digests
+//! read strictly, and keys read by its own code alone. a new source adds its descriptor and a
+//! row.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -806,7 +807,7 @@ fn subjects() -> Vec<Subject> {
 
 /// findings in sources other builders are changing, handed to them: the property, the row, a
 /// part of the change and the start of the problem. a fix deletes its line, which the property
-/// then holds; a line no finding matches fails, so it cannot outlive its fix.
+/// then holds. a line no finding matches fails, so it cannot outlive its fix.
 const HANDED_OFF: [(&str, &str, &str, &str); 0] = [];
 
 /// what a property found wrong, one line each, told together so one run shows them all.
@@ -1451,8 +1452,8 @@ fn every_adapter_lists_at_most_the_files_a_run_allows() {
 }
 
 /// (a) an answer the network would not read, as one past 64 MiB or past ten redirects, ends
-/// the listing in the network's own error, or leaves out only what the listing can do without,
-/// and one that came from another host after redirects ends in an error with help or a listing.
+/// the listing in the network's own error, or leaves out only what the listing can do without.
+/// one that came from another host after redirects ends in an error with help or a listing.
 #[test]
 fn every_adapter_ends_in_the_error_the_network_gives() {
     let mut found = Found::of("network refusals");
@@ -1489,10 +1490,10 @@ fn every_adapter_ends_in_the_error_the_network_gives() {
 /// answer's own body.
 const STATUSES: [u16; 8] = [400, 401, 403, 404, 410, 418, 451, 501];
 
-/// (c) an answer of the wrong shape, as a sign-in page sent with 200, json cut short or of
-/// another kind, a value missing, null or of another kind, or a status the network does not
-/// try again, ends in an error that says what to do, never a panic or a loop, and a sign-in
-/// page is never read as a listing.
+/// (c) an answer of the wrong shape ends in an error that says what to do, never a panic or a
+/// loop. the shapes are a sign-in page sent with 200 and json cut short or of another kind. they
+/// also include a value missing, null or of another kind, and a status the network does not try
+/// again. a sign-in page is never read as a listing.
 #[test]
 fn every_adapter_ends_a_wrong_answer_in_an_error_with_help() {
     let mut found = Found::of("wrong answers");
@@ -1557,10 +1558,10 @@ fn every_adapter_reads_sizes_and_digests_strictly() {
 }
 
 /// (b) a name no file may be placed at, written in an answer where it gives a file's name, is
-/// refused with an error that says what to do, or listed as written for the checks before
-/// placing to refuse, never changed into another name or left out without a word. written
-/// inside the answer's links instead, it may also come back as the name the links themselves
-/// give, as a source that names a file by its link does.
+/// refused with an error that says what to do. it may instead be listed as written, for the
+/// checks before placing to refuse. it is never changed into another name or left out without a
+/// word. written inside the answer's links instead, it may also come back as the name the links
+/// themselves give, as a source that names a file by its link does.
 #[test]
 fn every_adapter_refuses_a_hostile_name() {
     let mut found = Found::of("hostile names");
@@ -1608,9 +1609,9 @@ fn every_adapter_refuses_a_hostile_name() {
     found.none();
 }
 
-/// the values an answer may name a page or a folder by: each recorded link, each value in their
-/// queries, each id inside a value, as a graphql query names a folder's, and each part of their
-/// paths long enough to be an id, and one no page has.
+/// the values an answer may name a page or a folder by. they are each recorded link, each value
+/// in their queries, and each id inside a value, as a graphql query names a folder's. they also
+/// include each part of their paths long enough to be an id, and one no page has.
 fn page_names(subject: &Subject) -> Vec<String> {
     let mut names = vec!["zz-loop".to_owned()];
     for link in subject.recorded.links() {
@@ -1639,9 +1640,9 @@ fn page_names(subject: &Subject) -> Vec<String> {
 }
 
 /// the link's answer made to name a page of its listing again, each on a server that sends
-/// the first page of a link's path for any page it lacks: by another page's link, token or id
-/// in its place, as its own next page, with a count past any page, and in its json values or
-/// the xml and html text that names a next page.
+/// the first page of a link's path for any page it lacks. the page is named by another page's
+/// link, token or id in its place, as its own next page. it is also named with a count past any
+/// page, and in its json values or the xml and html text that names a next page.
 fn page_loops(subject: &Subject, link: &str, names: &[String]) -> Vec<(String, Recorded)> {
     let body = subject.recorded.body(link).to_vec();
     let text = String::from_utf8_lossy(&body).into_owned();
@@ -1741,9 +1742,9 @@ fn page_loops(subject: &Subject, link: &str, names: &[String]) -> Vec<(String, R
     changes
 }
 
-/// (a) a page that names itself or a page before it, by link, by token or by a count past
-/// any page the source has, on a server that sends its first page for any page it lacks, ends
-/// the listing, never a loop.
+/// (a) a page that names itself or a page before it ends the listing, never a loop. the page may
+/// be named by link, by token or by a count past any page the source has, on a server that sends
+/// its first page for any page it lacks.
 #[test]
 fn every_adapter_stops_at_a_page_it_was_sent_before() {
     let mut found = Found::of("pages");
@@ -1761,9 +1762,9 @@ fn every_adapter_stops_at_a_page_it_was_sent_before() {
     found.none();
 }
 
-/// (e) keys have readers: every source a reference names is a built-in one, each key goes only
+/// (e) keys have readers: every source a reference names is a built-in one. each key goes only
 /// to the hosts its own source asks or links its files at, never to a host another source's
-/// resolver asks, and each account's key is the one its source's descriptor names.
+/// resolver asks. each account's key is the one its source's descriptor names.
 #[test]
 fn every_key_is_read_by_its_own_source_alone() {
     let built_in = |access: &Access| ALL.iter().any(|known| std::ptr::eq(*known, access));
@@ -1834,8 +1835,8 @@ const HOSTILE_LINKS: [&str; 6] = [
 ];
 
 /// (e) a link an answer gives for a file, made one no file may come from, ends in an error with
-/// help, or a listing whose every link is http or https, carries no login and lies where its
-/// source's files are kept.
+/// help. it may instead end in a listing whose every link is http or https, carries no login and
+/// lies where its source's files are kept.
 #[test]
 fn every_adapter_refuses_a_hostile_link() {
     let mut found = Found::of("hostile links");
@@ -1897,7 +1898,7 @@ fn told(outcome: &Outcome) -> String {
 
 /// a walk of folders that asks for several at once ends as the walk one folder at a time does,
 /// on every network a property makes: as recorded, past the most files, each link failing as
-/// the network fails it, answering each status, or answering wrong, so the answers it reads
+/// the network fails it, answering each status, or answering wrong. the answers it reads
 /// ahead change no listing, error or the order errors are told in.
 #[test]
 fn a_walk_asking_folders_together_ends_as_one_asking_one_at_a_time() {

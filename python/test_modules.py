@@ -1,11 +1,11 @@
 """the modules under src/ keep their layers: only cli uses cli and output, and no modules use one
 another in a circle."""
 
-from pathlib import Path
 import functools
 import re
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORDS = re.compile(r'//[^\n]*|/\*.*?\*/|(?<!\w)b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|b?\'(?:\\.|[^\'\\])\'', re.S)
@@ -64,8 +64,10 @@ def test_only(code):
 
 
 def production(src):
-    """{file: its code} for each file a build outside tests compiles, found from lib.rs, with
-    comments, strings and test-only code blanked."""
+    """a dict from each file a build outside tests compiles to its code, found from lib.rs.
+
+    comments, strings and test-only code are blanked.
+    """
     found, todo = {}, [src / "lib.rs"]
     while todo:
         path = todo.pop()

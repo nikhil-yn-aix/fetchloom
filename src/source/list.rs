@@ -1,9 +1,10 @@
-//! lists of files, each one dataset: a `SHA256SUMS` or `MD5SUMS` file, a pooch registry or a list
-//! of links names files at their own links or below the list's folder, with the MD5 or SHA-256 a
-//! line states, which the first download checks. one reader takes every line form, told apart by
-//! which field is a hash. a list is text anyone could have written, so it is read to its end and
-//! strictly before any file is asked for, and the links it gives are trusted no more than others.
-//! it is read a line at a time, as long as the files it names are no more than a dataset may hold.
+//! a list of files is one dataset: a `SHA256SUMS` or `MD5SUMS` file, a pooch registry or a list
+//! of links. it names files at their own links or below the list's folder, with the MD5 or
+//! SHA-256 a line states, which the first download checks. one reader takes every line form,
+//! told apart by which field is a hash. a list is text anyone could have written, so it is read
+//! strictly, to its end, before any file is asked for, and the links it gives are trusted no more
+//! than others. it is read a line at a time, as long as the files it names are no more than a
+//! dataset may hold.
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::fmt;
@@ -277,8 +278,9 @@ fn summed(at: &str, folder: Option<&Url>) -> Error {
     }
 }
 
-/// the list at `path` in the project at `root`, opened to read, refused when a folder on the way
-/// or the list itself is a link, since a cloned project's link could take the reading anywhere.
+/// the list at `path` in the project at `root`, opened to read. it is refused when a folder on
+/// the way or the list itself is a link, since a cloned project's link could take the reading
+/// anywhere.
 fn open(root: &Path, path: &str) -> Result<std::fs::File, Error> {
     let shown = crate::name::escaped(path);
     let mut at = root.to_path_buf();
@@ -324,10 +326,10 @@ pub(crate) fn read(name: &str, reading: impl Read, most: usize) -> Result<Vec<En
     lines.finish()
 }
 
-/// a list read a piece at a time as its bytes come, holding only its entries, at most `most`, and
-/// the line whose end has not come yet, at most [`LONGEST_LINE`] bytes. a line in no known form,
-/// a hash fetchloom does not check, or a path that could leave its folder is refused, naming the
-/// line. a line naming a file at a hash an earlier line gave counts once.
+/// a list read a piece at a time as its bytes come. it holds only its entries, at most `most`,
+/// and the line whose end has not come yet, at most [`LONGEST_LINE`] bytes. a line in no known
+/// form, a hash fetchloom does not check, or a path that could leave its folder is refused,
+/// naming the line. a line naming a file at a hash an earlier line gave counts once.
 pub(crate) struct Lines<'a> {
     name: &'a str,
     most: usize,
@@ -872,7 +874,7 @@ pub(crate) fn no_folder(name: &str, entry: &Entry, path: &str) -> Error {
     ))
 }
 
-/// the link `text` a line gives a file, refused when it is no plain link, holds a control
+/// the link `text` a line gives a file. it is refused when it is no plain link, holds a control
 /// character a link parser would hide, or carries a secret data.lock would keep.
 fn file_link(text: &str, at: &str) -> Result<Url, Error> {
     if text.contains(crate::name::is_control) {

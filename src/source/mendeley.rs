@@ -168,9 +168,9 @@ impl Dataset {
         Ok(paths)
     }
 
-    /// the files of the top folder, then of each of `folders`, asking for the first part of up
-    /// to `window` folders at once and reading them in the order it asked, each folder's later
-    /// parts in its turn, so it refuses and stops at what the walk one part at a time does.
+    /// the files of the top folder, then of each of `folders`. it asks for the first part of up
+    /// to `window` folders at once and reads them in the order it asked, each folder's later
+    /// parts in its turn. so it refuses and stops at what the walk one part at a time does.
     async fn files_together(
         &self,
         api: &impl Api,

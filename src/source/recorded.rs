@@ -236,8 +236,8 @@ impl Recorded {
         self
     }
 
-    /// answers every link `hold` after it is asked, on tokio's clock, which a paused test runtime
-    /// moves on at once, so a test counts the requests that waited on each other.
+    /// answers every link `hold` after it is asked, on tokio's clock. a paused test runtime moves
+    /// that clock on at once, so a test counts the requests that waited on each other.
     pub(crate) fn holding(mut self, hold: std::time::Duration) -> Recorded {
         self.hold = Some(hold);
         self

@@ -49,7 +49,6 @@ use crate::threads::Threads;
 use crate::units;
 use crate::work::Work;
 
-pub(in crate::cli) use crate::suggested::shell_word;
 pub(crate) use typed::judged;
 pub(in crate::cli) use typed::meant;
 use typed::{TYPED, command_line, moved_command};

@@ -191,7 +191,7 @@ pub(super) fn on_line(mut error: Error, at: &str) -> Error {
 fn one_at_a_time() -> String {
     format!(
         "add files on this machine one file or folder at a time, as in `{}`",
-        super::project::command("add ./flowers")
+        crate::suggested::command("add ./flowers")
     )
 }
 
@@ -211,7 +211,7 @@ pub(super) fn typed(links: Vec<String>) -> Result<Vec<(String, Parsed)>, Error> 
         .detail("several links add a dataset each, so each one names its data")
         .help(format!(
             "quote the words of one search, as in `{}`, or add one dataset at a time",
-            super::project::command(&format!("add \"{example}\""))
+            crate::suggested::command(&format!("add \"{example}\""))
         )));
     }
     let mut seen: HashMap<(String, Option<String>, Option<String>), String> = HashMap::new();

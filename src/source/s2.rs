@@ -1,7 +1,7 @@
 //! semantic scholar: papers of its academic graph by any id its API takes, pinned at the
 //! open-access pdf it knows, and the datasets of its releases, whose files it links for a key
-//! alone. its API answers one request at a time, a second apart with a key and three without one,
-//! and is asked less often after it refuses one for load, as the network paces any host whose
+//! alone. its API answers one request at a time, a second apart with a key and three without one.
+//! it is asked less often after it refuses one for load, as the network paces any host whose
 //! source spaces its requests.
 
 mod dataset;
@@ -28,9 +28,9 @@ const FORMS: &str = "s2:<paper id>, or an id from another index after its prefix
 /// what to give for a page of semantic scholar's that is no paper's, as its search page.
 pub(super) const PAGES: &str = "paste a paper's page, as https://www.semanticscholar.org/paper/12b056fd90c1300c44c4a8cff9f01f0c7a75cab4, or write its id, as s2:DOI:10.1371/journal.pcbi.1003285";
 
-/// how far apart requests to semantic scholar's API start: it takes one a second from a key, its
-/// documented rate, and fetchloom asks three seconds apart without one, since every program
-/// without a key shares one pool.
+/// how far apart requests to semantic scholar's API start. it takes one a second from a key, its
+/// documented rate. without a key fetchloom asks three seconds apart, since every program without
+/// a key shares one pool.
 pub(super) fn spacing_now() -> Duration {
     spaced(keyed())
 }

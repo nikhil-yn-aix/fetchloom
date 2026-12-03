@@ -501,12 +501,7 @@ async fn listings(net: &Arc<Net>, asks: &[(usize, Asked)]) -> Result<Vec<Listed>
         }
     }
     while let Some(joined) = tasks.join_next().await {
-        let (at, asking) = joined.map_err(|err| {
-            Error::new(
-                Kind::LocalIo,
-                format!("a check of a source stopped unexpectedly: {err}"),
-            )
-        })?;
+        let (at, asking) = joined.map_err(|err| Error::task_ended("a check of a source", &err))?;
         if let Asking::Now(Err(error))
         | Asking::Newest(Err(error))
         | Asking::Latest(Some(Err(error))) = &asking
@@ -728,7 +723,7 @@ fn tell_modified(output: &Output, report: &Report) {
             ),
             Some(&format!(
                 "`{}` pins the bytes its source serves now; check the change before you commit data.lock",
-                super::project::command(&format!("lock --upgrade {}", dataset.name))
+                crate::suggested::command(&format!("lock --upgrade {}", dataset.name))
             )),
             &dataset.modified,
         );
@@ -1014,7 +1009,7 @@ fn tell_dataset(output: &Output, dataset: &Dataset, shown: Option<usize>) {
                 &format!(
                     "and {} more · `{}` names each",
                     units::grouped(hidden as u64),
-                    super::project::command("audit -v")
+                    crate::suggested::command("audit -v")
                 ),
             );
         }
@@ -1061,7 +1056,7 @@ fn tell_dataset(output: &Output, dataset: &Dataset, shown: Option<usize>) {
 fn next(report: &Report) -> String {
     let push = format!(
         "`{}` from a machine whose cache holds them keeps a copy on a mirror",
-        super::project::command("push")
+        crate::suggested::command("push")
     );
     let moved: Vec<&str> = report
         .datasets
@@ -1079,7 +1074,7 @@ fn next(report: &Report) -> String {
     }
     format!(
         "{push}, or `{}` pins what the source serves now",
-        super::project::command(&format!("lock --upgrade {}", moved.join(" ")))
+        crate::suggested::command(&format!("lock --upgrade {}", moved.join(" ")))
     )
 }
 
@@ -1087,7 +1082,7 @@ fn next(report: &Report) -> String {
 fn upgrade(moved: &[&str]) -> String {
     format!(
         "`{}` pins what their sources list now; check the change before you commit data.lock",
-        super::project::command(&format!("lock --upgrade {}", moved.join(" ")))
+        crate::suggested::command(&format!("lock --upgrade {}", moved.join(" ")))
     )
 }
 

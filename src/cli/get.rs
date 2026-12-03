@@ -196,7 +196,7 @@ async fn run_links(context: &Context, args: Get) -> Result<Report, Error> {
             )
             .help(format!(
                 "run one `{}` for each file to check",
-                super::project::command("get --sha256")
+                crate::suggested::command("get --sha256")
             )));
         };
         if let Some(listed) = &one.expected
@@ -234,7 +234,7 @@ fn unprojected(offline: net::Offline, mut error: Error) -> Error {
             Some(format!(
                 "{} to download it once. after that, `{}` reuses it",
                 offline.retry(),
-                super::project::command("get <link> --offline")
+                crate::suggested::command("get <link> --offline")
             ))
         } else if help.contains(archive::FILE_PACKED_HELP) {
             Some(help.replace(archive::FILE_PACKED_HELP, KEEP_PACKED))
@@ -358,7 +358,10 @@ async fn links(context: &Context, args: &Get) -> Result<Vec<Asked>, Error> {
         if links.len() == 1 {
             return Err(error.help(format!(
                 "find its id with `{}`, then pass that",
-                crate::suggested::anywhere(&format!("search {}", super::shell_word(word)))
+                crate::suggested::anywhere(&format!(
+                    "search {}",
+                    crate::suggested::shell_word(word)
+                ))
             )));
         }
         let example = if links.iter().all(|link| is_search(link)) {
@@ -368,7 +371,7 @@ async fn links(context: &Context, args: &Get) -> Result<Vec<Asked>, Error> {
         };
         return Err(error.help(format!(
             "quote the words of one search, as in `{}`, or get one dataset at a time",
-            super::project::command(&format!("get \"{example}\""))
+            crate::suggested::command(&format!("get \"{example}\""))
         )));
     }
     let mut asked = Vec::with_capacity(links.len());
@@ -695,12 +698,8 @@ async fn resolve_all(
         )),
     };
     while let Some(joined) = tasks.join_next().await {
-        let (index, parsed, resolved) = joined.map_err(|err| {
-            Error::new(
-                Kind::LocalIo,
-                format!("resolving stopped unexpectedly: {err}"),
-            )
-        })?;
+        let (index, parsed, resolved) =
+            joined.map_err(|err| Error::task_ended("resolving", &err))?;
         let resolved = match resolved {
             Err(error) if error.kind == Kind::Interrupted => {
                 tasks.abort_all();
@@ -1544,7 +1543,7 @@ fn pin_command(args: &Get, link: &str) -> Option<String> {
     };
     let mut parts = vec![
         "fetchloom add".to_owned(),
-        super::shell_word(link).into_owned(),
+        crate::suggested::shell_word(link).into_owned(),
     ];
     for (flag, patterns) in [
         ("--select", &args.filter.select),
@@ -1552,7 +1551,7 @@ fn pin_command(args: &Get, link: &str) -> Option<String> {
     ] {
         for pattern in patterns {
             parts.push(flag.to_owned());
-            parts.push(super::shell_word(pattern).into_owned());
+            parts.push(crate::suggested::shell_word(pattern).into_owned());
         }
     }
     if args.no_extract {

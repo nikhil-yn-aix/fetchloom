@@ -86,8 +86,8 @@ fn a_prefix_naming_a_blob_is_that_one_file() {
     assert_eq!(paths(&listing), ["t10k-labels-idx1-ubyte.gz"]);
 }
 
-/// a folder listed in two pages: the second is asked for by the first's marker, and a blob that
-/// marks a folder on the first page is dropped once the second shows what is in that folder.
+/// a folder listed in two pages: the second is asked for by the first's marker. a blob that marks
+/// a folder on the first page is dropped once the second shows what is in that folder.
 #[test]
 fn a_folder_in_pages_follows_each_marker() {
     let first = format!("{LISTING}&prefix=processedManifest%2F");

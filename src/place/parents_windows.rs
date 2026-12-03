@@ -12,6 +12,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::volume::stall::naming;
+use crate::volume::win32::{
+    FILE_ATTRIBUTE_READONLY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ_WRITE, FILE_WRITE_ATTRIBUTES,
+};
 
 #[derive(Default)]
 pub(super) struct Parents {
@@ -279,7 +283,6 @@ impl Location {
     }
 
     pub(super) fn create_file(&self, readonly: bool) -> io::Result<File> {
-        const FILE_ATTRIBUTE_READONLY: u32 = 1;
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
         if readonly {
@@ -330,9 +333,6 @@ impl Location {
         object: &Path,
         writable: bool,
     ) -> io::Result<Metadata> {
-        const FILE_READ_ATTRIBUTES: u32 = 0x80;
-        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let (staged, file) = self.claim(|path| {
             reflink_copy::reflink(object, path)?;
             fs::OpenOptions::new()
@@ -457,7 +457,6 @@ impl Staged {
     }
 }
 
-const FILE_READ_ATTRIBUTES: u32 = 0x80;
 /// a folder's execute access. the system counts an open in sharing only when it asks to read,
 /// write, execute or delete, so only a hold that asks for it keeps the delete sharing it withholds.
 const FILE_TRAVERSE: u32 = 0x20;
@@ -482,9 +481,6 @@ fn lock_above(path: &Path, make: bool, allow_link: bool) -> io::Result<File> {
 /// opens the folder at `path` with `access`, sharing reads and writes but not deletes, as itself
 /// when it is a link, which only `allow_link` lets through; with `make`, a missing one is made.
 fn open_folder(path: &Path, make: bool, allow_link: bool, access: u32) -> io::Result<File> {
-    const FILE_SHARE_READ_WRITE: u32 = 3;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let open = || {
         fs::OpenOptions::new()
             .access_mode(access)

@@ -8,7 +8,6 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import platform
 import shlex
 import shutil
@@ -19,24 +18,35 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
 import urllib.error
 import urllib.request
 import warnings
 import zipfile
+from pathlib import Path
+from unittest.mock import patch
 
 import check_archive
-from check_archive import SHIPPED, check_machine, unpack
 import check_artifacts
-from check_artifacts import TARGETS, archive_name, inventory, record, stages
 import check_installer
 import check_rar
-from check_rar import extraction
 import check_wheel
-from check_wheel import inspect_wheel
 import ci_journey
-from ci_journey import DATA, DIGEST, Journey, Server, check_version, environment, fixtures, remove_tree, wheel_version
 import release_sbom
+from check_archive import SHIPPED, check_machine, unpack
+from check_artifacts import TARGETS, archive_name, inventory, record, stages
+from check_rar import extraction
+from check_wheel import inspect_wheel
+from ci_journey import (
+    DATA,
+    DIGEST,
+    Journey,
+    Server,
+    check_version,
+    environment,
+    fixtures,
+    remove_tree,
+    wheel_version,
+)
 
 VERSION = '0.1.0'
 COMMIT = 'a' * 40

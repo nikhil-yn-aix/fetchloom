@@ -31,7 +31,7 @@ restart windows, then run the command again. the files fetchloom finished before
 
 ## ReFS on windows server 2022
 
-windows server 2022's ReFS, version 3.7, refuses the flag that lets a program delete a read-only file in one step, which later versions accept. fetchloom clears a file's read-only mark first where it can, so adding and placing work there. it can't for a file with a second name: the mark belongs to the file, not the name, and a file placed as a link to the cache shares it with the cache's copy. so `copy = true`, `remove` and `cache gc` can stop there with `permission was denied`. keep the cache and the project on NTFS there, or use the ReFS of windows 11 or windows server 2025.
+windows server 2022's ReFS, version 3.7, refuses the flag that lets a program delete a read-only file in one step, which later versions accept. fetchloom clears a file's read-only mark first, which is safe for a file with one name. a hardlink would give a cached file a second name, and the mark belongs to the file, not the name, so clearing it for one would clear it for the cache's copy too. so on a drive that refuses, which fetchloom tests with a hidden file of its own, it places files as reflinks or copies, never as hardlinks, and `remove` and `cache gc` can remove them. that ReFS also keeps a removed file's name while a program, fetchloom included, still holds the file open, and refuses to rename a file over one that is open, which NTFS allows. so `push` to a folder mirror, and replacing a file already in the data folder, as `copy = true` over a read-only file does, can still stop there with `permission was denied`. keep the cache, the project and folder mirrors on NTFS there, or use the ReFS of windows 11 or windows server 2025.
 
 ## short name
 

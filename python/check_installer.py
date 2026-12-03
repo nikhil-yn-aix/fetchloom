@@ -2,29 +2,43 @@
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
+from pathlib import Path
 
 from check_artifacts import archive_name
-from ci_journey import ROOT, Journey, Server, check_version, digest, environment, fixtures, require
+from ci_journey import (
+    ROOT,
+    Journey,
+    Server,
+    check_version,
+    digest,
+    environment,
+    fixtures,
+    require,
+)
+
+if sys.platform == 'win32':
+    import winreg
 
 
 @contextlib.contextmanager
 def user_path():
-    """on windows, the registry key holding the user's Path and FETCHLOOM_INSTALL with both
-    values, which it puts back afterwards; elsewhere None."""
+    """on windows, yield the user's registry key and the saved Path and FETCHLOOM_INSTALL values.
+
+    it puts both values back afterwards. elsewhere it yields None.
+    """
     if sys.platform != 'win32':
         yield None
         return
-    import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment', 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
         saved = {}
         for name in ['Path', 'FETCHLOOM_INSTALL']:
@@ -62,11 +76,12 @@ def invalid_archive(target, version):
 
 
 def check(args):
-    """run the installer ``args.shell`` names against a loopback copy of the release and return
-    the journey's proof: it installs the checked bytes, a run again changes nothing, a wrong
-    checksum, an empty SHA256SUMS or a broken archive leaves the install and profiles as they
-    were, and it adds the folder to PATH once."""
-    import hashlib
+    """run the installer ``args.shell`` names against a loopback copy of the release.
+
+    it returns the journey's proof. the installer installs the checked bytes, and a run again
+    changes nothing. a wrong checksum, an empty SHA256SUMS or a broken archive leaves the install
+    and profiles as they were. it adds the folder to PATH once.
+    """
     archive = args.dist / archive_name(args.target, args.version)
     body = archive.read_bytes()
     sums = f'{hashlib.sha256(body).hexdigest()}  {archive.name}\n'.encode()
@@ -118,7 +133,6 @@ def check(args):
             invoke(True)
             require(profile.read_text(encoding='utf-8') == '# existing profile\n', 'no-modify-path changed a profile')
             if registry is not None:
-                import winreg
                 key, saved = registry
                 try:
                     value = winreg.QueryValueEx(key, 'Path')

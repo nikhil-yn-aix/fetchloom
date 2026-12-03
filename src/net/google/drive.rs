@@ -14,12 +14,12 @@ use super::{Bearer, Net, insufficient_scope};
 use crate::auth::google::{Credentials, DRIVE_READ};
 use crate::auth::lease::Lease;
 use crate::cache::{Cache, UrlRecord};
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, site};
 use crate::net::download::{Fetch, Fetched, Listener};
 use crate::net::failure::{self, Failure};
 
 /// where fetchloom's docs say how to let it read private drive items.
-const GUIDE: &str = "https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-google-drive-files";
+const GUIDE: &str = site!("user/guides/private-cloud-storage/#private-google-drive-files");
 /// the login that grants the drive scope, which google keeps gcloud's own oauth client from.
 const LOGIN: &str = "`gcloud auth application-default login --client-id-file=CLIENT_FILE --scopes=https://www.googleapis.com/auth/drive.readonly,https://www.googleapis.com/auth/cloud-platform`";
 

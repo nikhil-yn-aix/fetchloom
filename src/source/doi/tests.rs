@@ -153,8 +153,8 @@ fn resolving_the_result_skips_the_handle_and_keeps_the_record() {
     assert_eq!(recorded.asked(), [HANDLE, RECORD, RECORD]);
 }
 
-/// a handle is asked for with the DOI's punctuation encoded as text, and the link it holds
-/// decides the source, not the registrant the DOI's prefix names.
+/// a handle is asked for with the DOI's punctuation encoded as text. the link it holds decides
+/// the source, not the registrant the DOI's prefix names.
 #[test]
 fn a_doi_is_asked_for_as_written_and_goes_where_its_handle_points() {
     for (doi, handle) in [

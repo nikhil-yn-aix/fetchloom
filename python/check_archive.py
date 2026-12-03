@@ -1,9 +1,11 @@
 """unpack only the expected release files, then run the packaged executable."""
 
 import argparse
-from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import zipfile
+from pathlib import Path
 
 from check_artifacts import archive_name
 from ci_journey import ROOT, digest, require
@@ -16,8 +18,11 @@ LARGEST = 256 * 1024 * 1024
 
 
 def unpack(archive, target, version, destination):
-    """write ``archive``'s release files into ``destination`` and return its program, refused for
-    any other entry, a link, a file twice or of ``LARGEST`` bytes, or a file missing."""
+    """write ``archive``'s release files into ``destination`` and return its program.
+
+    it refuses any other entry, a link, a file twice, a file of ``LARGEST`` bytes or more, and a
+    missing file.
+    """
     program = "fetchloom.exe" if "windows" in target else "fetchloom"
     folder = f"fetchloom-{version}-{target}"
     expected = {f"{folder}/{name}" for name in [program, *SHIPPED]}
@@ -69,8 +74,6 @@ def check_machine(binary, target):
 
 
 def main():
-    import subprocess
-    import sys
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
     parser.add_argument("--version", required=True)

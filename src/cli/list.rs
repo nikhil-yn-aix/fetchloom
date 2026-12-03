@@ -111,7 +111,7 @@ pub(super) fn run(context: &Context, name: Option<&str>) -> Result<Report, Error
         output.done("Ok", "data.toml has no datasets yet");
         output.hint(&format!(
             "add one with `{}`, or find one with `fetchloom search <words>`",
-            super::project::command("add <link>")
+            crate::suggested::command("add <link>")
         ));
     } else {
         let marks = Marks {
@@ -143,7 +143,7 @@ fn one(output: &crate::output::Output, dataset: &Listed) {
             );
             output.hint(&format!(
                 "run `{}` to lock it and fetch its files",
-                super::project::command("sync")
+                crate::suggested::command("sync")
             ));
         }
         return;
@@ -160,7 +160,7 @@ fn one(output: &crate::output::Output, dataset: &Listed) {
             &format!(
                 "{} · pinned by its source's {by}, not downloaded yet; `{}` downloads and checks it",
                 dataset.name,
-                super::project::command(&format!("sync {}", dataset.name))
+                crate::suggested::command(&format!("sync {}", dataset.name))
             ),
         );
     }

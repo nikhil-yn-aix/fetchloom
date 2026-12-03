@@ -307,12 +307,7 @@ async fn resolve_links(
     let mut listings: Vec<Option<Listing>> = several.links.iter().map(|_| None).collect();
     let mut failed: Option<(usize, Error)> = None;
     while let Some(joined) = tasks.join_next().await {
-        let (index, listing) = joined.map_err(|err| {
-            Error::new(
-                Kind::LocalIo,
-                format!("resolving stopped unexpectedly: {err}"),
-            )
-        })?;
+        let (index, listing) = joined.map_err(|err| Error::task_ended("resolving", &err))?;
         match listing {
             Ok(listing) => {
                 engine::tell_resolved(&context.output, &listing);
@@ -392,11 +387,11 @@ fn tell_several(
         [] => return,
         [name] => output.hint(&format!(
             "scripts can find it with `{}`",
-            crate::cli::project::command(&format!("path {name}"))
+            crate::suggested::command(&format!("path {name}"))
         )),
         _ => output.hint(&format!(
             "scripts can find each with `{}`",
-            crate::cli::project::command("path <name>")
+            crate::suggested::command("path <name>")
         )),
     }
     close(work, private, None, None);

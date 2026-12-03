@@ -455,8 +455,7 @@ fn create_sealed(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_ATTRIBUTE_READONLY: u32 = 1;
-        options.attributes(FILE_ATTRIBUTE_READONLY);
+        options.attributes(crate::volume::win32::FILE_ATTRIBUTE_READONLY);
     }
     #[cfg(unix)]
     {

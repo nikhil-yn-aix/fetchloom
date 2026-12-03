@@ -8,7 +8,7 @@ use url::Url;
 
 use super::download::{Event, Fetch, Listener};
 use super::{Net, Notice, Offline, address, host, pace};
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, site};
 use crate::shown::Shown;
 use crate::units;
 use crate::work::Work;
@@ -24,11 +24,11 @@ pub(crate) const MOST_RETRIES: u32 = 20;
 const MOST_TRIES: u32 = 50;
 /// how much further than any try before a try must take its file to count toward no limit, so a
 /// download that keeps moving keeps going. on a 2 Mbit/s link a connection that lasts five
-/// seconds moves this much, while a server that breaks after a few kilobytes never does; a server
+/// seconds moves this much, while a server that breaks after a few kilobytes never does. a server
 /// that breaks after just this much costs one request a MiB, as aria2's 1 MiB pieces do.
 pub(super) const MOVING: u64 = 1 << 20;
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
-/// the most the wait before a first retry takes; each retry after it may wait twice as long.
+/// the most the wait before a first retry takes. each retry after it may wait twice as long.
 pub(super) const FIRST_WAIT: Duration = Duration::from_secs(1);
 /// how many times a request waits for a rate limit to reset before those waits spend retries.
 const LIMITED: u32 = 10;
@@ -62,7 +62,8 @@ pub(super) enum Cut {
     Host,
 }
 
-/// what a cut shows this machine cannot reach, which waiting does not bring where nobody watches.
+/// what a cut shows this machine cannot reach. waiting does not bring it back where nobody
+/// watches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unreached {
     /// anything: it has no route out of itself.
@@ -72,10 +73,10 @@ enum Unreached {
 }
 
 impl Cut {
-    /// what the cut shows this machine cannot reach, `routed` telling whether it has a route out
-    /// of itself, if it can tell. no route to the host's network is the kernel's own verdict on
-    /// the host; a failed lookup, or a proxy out of reach, shows nothing unless this machine has
-    /// no route at all, since a lookup fails for now on a network too, as on a lab's own.
+    /// what the cut shows this machine cannot reach. `routed` tells whether it has a route out of
+    /// itself, if it can tell. no route to the host's network is the kernel's own verdict on the
+    /// host. a failed lookup, or a proxy out of reach, shows nothing unless this machine has no
+    /// route at all, since a lookup fails for now on a network too, as on a lab's own.
     fn unreached(self, routed: fn() -> Option<bool>) -> Option<Unreached> {
         match self {
             Cut::Host => None,
@@ -164,10 +165,10 @@ impl<'a> Retry<'a> {
         }
     }
 
-    /// which try comes next, of how many it may get while none makes progress: the retries
-    /// left, and once it waited for the host's rate limit, the waits for it left too, so the
-    /// count never drops between a wait and a broken try. a host refusing for load is asked
-    /// nothing more after a few refusals in a row, which caps it.
+    /// which try comes next, of how many it may get while none makes progress. the count is the
+    /// retries left and, once it waited for the host's rate limit, the waits for it left too, so
+    /// it never drops between a wait and a broken try. a host refusing for load is asked nothing
+    /// more after a few refusals in a row, which caps it.
     fn numbered(&self) -> (u32, u32) {
         let retries = (self.net.retries + 1).saturating_sub(self.attempt);
         let waits = if self.limited > 0 {
@@ -198,7 +199,7 @@ impl<'a> Retry<'a> {
         }
     }
 
-    /// the last try took the download `gained` bytes further than any before: any gain makes the
+    /// the last try took the download `gained` bytes further than any before. any gain makes the
     /// tries count again from the first, and [`MOVING`] or more counts the try toward no limit.
     pub(super) fn moved(&mut self, gained: u64) {
         if gained > 0 {
@@ -220,10 +221,10 @@ impl<'a> Retry<'a> {
 
     /// a try got no answer for a reason this machine gave, `cut`, as [`Failure::Transient`] marks
     /// it. when [`Outage`]'s rule finds the network gone, the request waits for it and spends no
-    /// try; otherwise the try is spent as [`Retry::wait`] spends any other. a machine that cannot
-    /// reach the host, as [`Cut::unreached`] tells, ends with an error that names offline mode, at
-    /// once where nobody watches and nothing answered this run, since a job's node that has no
-    /// route there gets none by waiting.
+    /// try. otherwise the try is spent as [`Retry::wait`] spends any other. a machine that cannot
+    /// reach the host, as [`Cut::unreached`] tells, ends with an error that names offline mode.
+    /// where nobody watches and nothing answered this run, that happens at once, since a job's
+    /// node that has no route there gets none by waiting.
     pub(super) async fn unreachable(
         &mut self,
         cut: Cut,
@@ -382,7 +383,7 @@ impl<'a> Retry<'a> {
     }
 
     /// `error`, in its source's words when it is a rate limit that stopped a request no key went
-    /// with, which may name the key that lifts it.
+    /// with. those words may name the key that lifts it.
     fn limit_said(&self, error: Error) -> Error {
         if error.kind != Kind::NetworkRateLimited || self.net.sends_key(self.url) {
             return error;
@@ -449,8 +450,8 @@ impl Net {
     }
 
     /// how long requests wait for a lost network before their tries count again: minutes when a
-    /// person `watched`, at a laptop joining wifi, and moments in a script or CI, which nobody
-    /// watches wait. there a run that heard from no host on a machine with no route to it ends at
+    /// person `watched`, as at a laptop joining wifi, and moments in a script or CI, where nobody
+    /// watches. there a run that heard from no host on a machine with no route to it ends at
     /// once.
     pub(crate) fn with_watched(mut self, watched: bool) -> Net {
         self.watched = watched;
@@ -472,8 +473,8 @@ impl Net {
 }
 
 /// what a retry line names a request by when its caller names none: its link's last part, as a
-/// file's name or an api's endpoint, so lines for several requests to one host tell their counts
-/// apart.
+/// file's name or an api's endpoint. lines for several requests to one host then tell their
+/// counts apart.
 fn tried(url: &Url) -> String {
     url.path_segments()
         .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
@@ -526,7 +527,7 @@ pub(super) fn broke(url: &Url, what: &str, err: &reqwest::Error) -> Failure {
 }
 
 /// a status that ends the download, or a transient failure to retry. a 429 whose limit resets
-/// soon is waited out; one that resets later asks for that wait, which fails as a rate limit. a
+/// soon is waited out. one that resets later asks for that wait, which fails as a rate limit. a
 /// 403 whose rate-limit headers say none remain is one too, as github answers a used-up limit.
 pub(super) fn refusal(
     url: &Url,
@@ -617,8 +618,8 @@ pub(super) fn refusal(
     Failure::Final(error)
 }
 
-/// the refusal of `answered`, on another host or port than `link`, which a redirect led to: it
-/// names where the refusal came from, and offers the sign-in for that host with its own link to
+/// the refusal of `answered`, which a redirect from `link` led to, on another host or port. it
+/// names where the refusal came from and offers the sign-in for that host, with its own link to
 /// ask for, since a website's key goes only with a request that starts at its host. `carried`
 /// says a key saved for the link's host went with the request before the redirect.
 pub(super) fn moved_refusal(
@@ -677,9 +678,10 @@ pub(super) fn moved_refusal(
     ))
 }
 
-/// a proxy on the way to `url`, `carrier` as this machine names it, asked for a login, which no
-/// other try would give it. a `scheme` but basic most likely wants a windows sign-in. a tunnel's
-/// refusal names no scheme, so a relay for that sign-in is offered then on windows alone.
+/// the error for a proxy on the way to `url`, `carrier` as this machine names it, that asked for
+/// a login no other try would give it. a `scheme` other than basic most likely means a windows
+/// sign-in. a tunnel's refusal names no scheme, so a relay for that sign-in is offered then on
+/// windows alone.
 fn proxy_login(url: &Url, carrier: Option<&address::Carrier>, scheme: Option<&str>) -> Error {
     const RELAY: &str = "it likely wants your windows sign-in, which fetchloom cannot send: run a local relay such as px or cntlm, and point HTTPS_PROXY and HTTP_PROXY at it";
     let given = carrier
@@ -1009,9 +1011,10 @@ fn deepest(err: &reqwest::Error) -> String {
     }
 }
 
-/// how `err` came from this machine having no network: no route or network, an address it no
-/// longer has, or a lookup DNS could not answer for now. a refusal or a silence could be one host's.
-/// a request a proxy `carried` connects to the proxy alone, so a route it lacks is the proxy's.
+/// the cut `err` shows when this machine has no network: no route or network, an address it no
+/// longer has, or a lookup DNS could not answer for now. a refusal or a silence could be one
+/// host's. a request a proxy `carried` connects to the proxy alone, so a route it lacks is the
+/// proxy's.
 fn cut_off(err: &reqwest::Error, carried: bool) -> Option<Cut> {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(current) = cause {
@@ -1045,8 +1048,8 @@ fn cut_by(kind: std::io::ErrorKind, carried: bool) -> Option<Cut> {
     }
 }
 
-/// why no connection to `url`'s host and port was made, naming both, since the port is often
-/// the clue: one that refused it has nothing listening there, or a firewall turns it away.
+/// why no connection to `url`'s host and port was made, naming both, since the port is often the
+/// clue. a refusal means nothing listens there, or a firewall turns the connection away.
 fn unconnected(url: &Url, err: &reqwest::Error) -> String {
     let at = match url.port_or_known_default() {
         Some(port) => format!("{}:{port}", host(url)),
@@ -1065,8 +1068,8 @@ fn unconnected(url: &Url, err: &reqwest::Error) -> String {
     format!("could not connect to {at}")
 }
 
-/// a reply that is not valid HTTP, with what the parser `said` of it: final from a server, which
-/// sends the same reply every time, but tried again through a proxy, which can recover.
+/// a reply that is not valid HTTP, with what the parser `said` of it. it is final from a server,
+/// which sends the same reply every time, but tried again through a proxy, which can recover.
 fn garbled(url: &Url, carrier: Option<&address::Carrier>, said: &str) -> Failure {
     if let Some(carrier) = carrier {
         return transient(format!(
@@ -1134,8 +1137,8 @@ pub(crate) fn offline(url: &Url, mode: Offline, pinned: bool) -> Error {
     .help(mode.missing_help("it"))
 }
 
-/// offline, a link whose bytes a cache others write holds only by a download that may be
-/// someone else's, who could have said any bytes came from it.
+/// the error offline for a link a cache others write holds only by a download that may be someone
+/// else's. whoever writes that cache could have said any bytes came from the link.
 pub(crate) fn offline_unvouched(url: &Url, mode: Offline) -> Error {
     Error::new(
         Kind::OfflineMissing,
@@ -1191,13 +1194,21 @@ pub(super) fn refused(url: &Url, reason: &address::Refused) -> Error {
     error.help(format!("to reach it too, {remedy}"))
 }
 
-/// the help for a link-local or metadata address: a cloned project may have asked for it, so no
+/// the help for a link-local or metadata address. a cloned project may have asked for it, so no
 /// command a person could paste lists it.
-pub(crate) const METADATA_HELP: &str = "that is a link-local or cloud metadata address, where a cloud machine gives out its own keys, never a dataset, so fetchloom offers no command to let it through. to reach your own server there, list its origin in allowed_origins yourself, as https://nikhil-yn-aix.github.io/fetchloom/user/reference/environment/ says";
+pub(crate) const METADATA_HELP: &str = concat!(
+    "that is a link-local or cloud metadata address, where a cloud machine gives out its own keys, never a dataset, so fetchloom offers no command to let it through. to reach your own server there, list its origin in allowed_origins yourself, as ",
+    site!("user/reference/environment/"),
+    " says"
+);
 
-/// the help for a name of a private network only the proxy can look up, which may lead to a
-/// cloud's metadata service, so no command a person could paste lists it.
-const UNSEEN_HELP: &str = "it may lead to a cloud's metadata service, where a cloud machine gives out its own keys, so fetchloom offers no command to let it through. to reach your own server there, list its origin in allowed_origins yourself, as https://nikhil-yn-aix.github.io/fetchloom/user/reference/environment/ says";
+/// the help for a name of a private network only the proxy can look up. it may lead to a cloud's
+/// metadata service, so no command a person could paste lists it.
+const UNSEEN_HELP: &str = concat!(
+    "it may lead to a cloud's metadata service, where a cloud machine gives out its own keys, so fetchloom offers no command to let it through. to reach your own server there, list its origin in allowed_origins yourself, as ",
+    site!("user/reference/environment/"),
+    " says"
+);
 
 pub(super) fn interrupted(url: &Url) -> Error {
     Error::new(
@@ -1218,9 +1229,9 @@ pub(super) fn interrupted_unanswered(url: &Url, connecting: bool) -> Error {
     Error::new(Kind::Interrupted, format!("stopped while {doing}"))
 }
 
-/// the error once the `tries` for `url` ran out, of the `retries` it may get, each of which may
-/// last the `timeout`, `through` the proxy that carries it, if one does. `silent` says no host
-/// answered or sent a byte this run, as on a network that drops what it does not let out, where
+/// the error for `url` once its `tries` used up the `retries` it may get. each try may last the
+/// `timeout`. `through` is the proxy that carries the request, if one does. `silent` says no host
+/// answered or sent a byte this run, as on a network that drops what it does not let out. there
 /// more tries reach nothing and what the cache holds is all there is.
 fn gave_up(
     url: &Url,
@@ -1391,12 +1402,12 @@ const TELL_OUTAGE_AFTER: Duration = Duration::from_secs(5);
 /// the rule: a try that got no answer for a reason this machine gave, such as no route, no
 /// network, an address it no longer has or a lookup DNS could not answer for now, finds the
 /// network gone when no host answered or sent a byte since the request's last try ended. that
-/// try spends none of the request's tries: the request waits, each wait a random part of a
+/// try spends none of the request's tries. the request waits, each wait a random part of a
 /// ceiling that doubles from a second up to 15 s, and goes on at once when any host answers.
-/// waiting ends [`LONGEST_OUTAGE`] after the first such failure, after which tries count as before; the
-/// person hears of the wait once the network has been silent for [`TELL_OUTAGE_AFTER`]. a host that
-/// refused a connection answered, and a host that cannot be reached while others answer is down
-/// alone, so both spend tries as before.
+/// waiting ends [`LONGEST_OUTAGE`] after the first such failure, after which tries count as
+/// before. the person hears of the wait once the network has been silent for
+/// [`TELL_OUTAGE_AFTER`]. a host that refused a connection answered, and a host that cannot be
+/// reached while others answer is down alone, so both spend tries as before.
 #[derive(Default)]
 pub(super) struct Outage {
     /// answers from any host this run.

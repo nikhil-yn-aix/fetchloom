@@ -254,7 +254,7 @@ fn a_zenodo_record_keeps_the_license_id_zenodo_states() {
 }
 
 /// a DOI zenodo registered since it moved to invenioRDM leads to zenodo's `/doi/` page, which
-/// names the record after `zenodo.`, so it resolves with no request to that page.
+/// names the record after `zenodo.`. it resolves with no request to that page.
 #[test]
 fn a_doi_that_leads_to_zenodos_doi_page_names_the_record() {
     let handle = "https://doi.org/api/handles/10.5281%2Fzenodo.18149369";
@@ -364,7 +364,7 @@ fn references_name_a_record_on_zenodo_or_another_install() {
 }
 
 /// a record's page, or a DOI's page the install registered, on another host is known as the
-/// record by exactly one request for it at that origin, which lists it too.
+/// record by exactly one request for it at that origin. that request lists the record too.
 #[test]
 fn a_record_page_on_another_install_is_known_by_one_request() {
     for page in [

@@ -235,7 +235,7 @@ fn tell_imported(output: &crate::output::Output, report: &Report, format: Format
         ),
         &format!(
             "share {them} through a folder mirror, which `{}` fills",
-            super::project::command("push --to <folder>")
+            crate::suggested::command("push --to <folder>")
         ),
     );
 }
@@ -516,7 +516,7 @@ fn complete(report: &Report, format: Format) -> Result<(), Error> {
             .fold(error, |error, line| error.detail(line.clone()))
             .help(format!(
                 "run `{}` and commit data.lock, then export again",
-                super::project::command("lock")
+                crate::suggested::command("lock")
             )));
     }
     match format {
@@ -537,7 +537,7 @@ fn complete(report: &Report, format: Format) -> Result<(), Error> {
             };
             Err(error.help(format!(
                 "run `{}` to unpack them here, then export again",
-                super::project::command("sync")
+                crate::suggested::command("sync")
             )))
         }
         Format::Links | Format::Aria2 if !report.refused.is_empty() => {

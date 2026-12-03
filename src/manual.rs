@@ -4,6 +4,8 @@
 use clap_mangen::Man;
 use roff::{Roff, bold, roman};
 
+use crate::error::SITE;
+
 /// the page as the definition renders it: the top command's synopsis, description and options,
 /// then each command. it names no version, so only a change to the help changes it.
 fn rendered() -> String {
@@ -44,7 +46,7 @@ fn rendered() -> String {
         roman(" lists what a command takes, and "),
         bold("fetchloom help <topic>"),
         roman(" explains concepts, the environment and exit codes. the guide is at "),
-        roman("https://nikhil-yn-aix.github.io/fetchloom/"),
+        roman(SITE),
     ]);
     String::from_utf8(page).unwrap() + &rest.to_roff()
 }

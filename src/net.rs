@@ -5,6 +5,8 @@ mod address;
 mod api;
 mod azure;
 mod cookies;
+#[cfg(test)]
+mod credential_tests;
 mod download;
 mod endpoint;
 pub(crate) mod estimate;
@@ -20,10 +22,14 @@ mod relink;
 mod roots;
 mod rules;
 pub(crate) mod s3;
+#[cfg(test)]
+mod scripted;
 pub(crate) mod sign;
 pub(crate) mod site;
 pub(crate) mod speeds;
 mod unkeyed;
+#[cfg(test)]
+mod waits_tests;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -68,15 +74,15 @@ use crate::work::Work;
 
 /// how long a connection may take to open, unless `FETCHLOOM_TIMEOUT` asks for longer.
 const CONNECT: Duration = Duration::from_secs(45);
-/// the header lines of an answer the http client reads, hyper's own count, named so that a reply
-/// with more says so.
+/// the most header lines the http client reads in one answer. this is hyper's own count, named so
+/// that a reply with more says so.
 pub(crate) const MOST_HEADERS: usize = 100;
 const REDIRECTS: usize = 10;
 /// the most of a refusal's body read to learn why it refused: S3's error documents take a few
 /// hundred bytes.
 const LARGEST_REFUSAL: usize = 64 << 10;
-/// an error's text with the causes beneath it, which some errors, such as reqwest's builder
-/// error, leave out of their own.
+/// an error's text followed by its causes. some errors, such as reqwest's builder error, leave
+/// their causes out of their own text.
 fn with_causes(err: &dyn std::error::Error) -> String {
     let mut text = err.to_string();
     let mut cause = err.source();
@@ -95,9 +101,9 @@ static UNSENDABLE_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 /// something the person watching should hear about while the network works.
 pub(crate) enum Notice {
-    /// a request to `host` for `what`, the name a file's progress line shows when the caller gave
-    /// one, else its link's last part, failed for `reason` and goes out again after `wait`, as try
-    /// `next` of `of`, `waited` of the tries before it having waited for the host's rate limit.
+    /// a request to `host` failed for `reason` and goes out again after `wait`, as try `next` of
+    /// `of`. `what` is the name a file's progress line shows when the caller gave one, else its
+    /// link's last part. `waited` counts the earlier tries that waited for the host's rate limit.
     Retrying {
         host: String,
         what: String,
@@ -106,8 +112,8 @@ pub(crate) enum Notice {
         next: u32,
         of: u32,
         waited: u32,
-        /// the file came on in an earlier try, which earned the tries back, so more follow
-        /// while it keeps coming and `of` counts only those without progress.
+        /// the file came on in an earlier try, which earned the tries back. more tries follow
+        /// while it keeps coming, and `of` counts only those without progress.
         open: bool,
     },
     /// requests to `host` wait for its rate limit to reset. `quota` and `window` are the limit,
@@ -156,8 +162,8 @@ impl Offline {
         }
     }
 
-    /// what to do offline about a new link, whose SHA-256 only a download can teach, as a
-    /// project or a command line gives links. `get`, which pins nothing, words its own.
+    /// what to do offline about a new link, given by a project or the command line, whose SHA-256
+    /// only a download can teach. `get` pins nothing and words its own.
     pub(crate) fn unlearned_help(self) -> String {
         format!(
             "{} to pin it. `{}` reuses a file fetched before",
@@ -271,7 +277,7 @@ pub(crate) struct Net {
     /// which requests to azure containers carry a SAS.
     azure: Azure,
     /// buckets that refused an old version this run, though the object as it is now matched its
-    /// pin: they likely refuse every old version, so their objects are asked for as they are now.
+    /// pin. they likely refuse every old version, so their objects are asked for as they are now.
     refuse_versions: Mutex<std::collections::HashSet<s3::Bucket>>,
     /// the repositories asked without a key for files their source shows to a key alone, whose
     /// first answer holds for the rest of their files.
@@ -295,9 +301,9 @@ pub(crate) struct Net {
     outage: failure::Outage,
     /// how long requests wait for a lost network before their tries count again.
     outage_wait: Duration,
-    /// a person watches the run, who may bring the network back, as a job's node will not.
+    /// a person watches the run and may bring the network back, as a job's node will not.
     watched: bool,
-    /// whether this machine has a route out of itself, if it can tell, which tells a machine
+    /// whether this machine has a route out of itself, if it can tell. it separates a machine
     /// without a network from a lookup that failed for now.
     routed: fn() -> Option<bool>,
     rate: Option<Arc<Rate>>,
@@ -656,7 +662,7 @@ impl Net {
         self
     }
 
-    /// sends every request for huggingface.co to `endpoint` instead, whose origin is trusted as a
+    /// sends every request for huggingface.co to `endpoint` instead. its origin is trusted as a
     /// mirror a person named is: on a private address, and in mirror-only mode. a request there
     /// carries only the keys saved for its own host, never hugging face's.
     pub(crate) fn with_hf_endpoint(mut self, endpoint: Option<Endpoint>) -> Net {
@@ -761,14 +767,14 @@ impl Net {
         Ok(response)
     }
 
-    /// one request a push sends to an S3 bucket a person named, and its answer, whose body may
-    /// hold at most `most` bytes. `make` builds the request on the client for `url`, or in debug
-    /// builds for the test server standing in for it, and signs it for that link. no redirect is
-    /// followed and no stored credential added. the request fails once `moved`, the bytes of its
-    /// body sent so far, stays still as long as an answer may take, so a large body may take its
-    /// time. a failure a retry may get past is tried again, as a download's is, and a stop ends
-    /// it; unless `heeding` is false, as for the request that cleans up after a stop, which goes
-    /// once whatever is asked and leaves its answer unread.
+    /// sends one request of a push to an S3 bucket a person named and returns its answer, whose
+    /// body may hold at most `most` bytes. `make` builds the request on the client for `url`, or
+    /// in debug builds for the test server standing in for it, and signs it for that link. no
+    /// redirect is followed and no stored credential added. the request fails once `moved`, the
+    /// bytes of its body sent so far, stays still as long as an answer may take, so a large body
+    /// may take its time. a failure a retry may get past is tried again, as a download's is, and
+    /// a stop ends it. when `heeding` is false, as for the request that cleans up after a stop,
+    /// the request goes once whatever is asked and its answer is left unread.
     ///
     /// # Errors
     ///
@@ -882,9 +888,9 @@ impl Net {
 
     /// a GET to `url`, shaped by `shape`, following redirects one checked hop at a time and
     /// waiting out its host's rate limit. a credential goes to its own host alone, and past a
-    /// redirect only when it answers every hop, as a saved login does; the answer is marked
+    /// redirect only when it answers every hop, as a saved login does. the answer is marked
     /// [`Carried`] when one went with any hop. the trust boundaries section of
-    /// docs/dev/architecture/network.md has the rest.
+    /// the network page, which the code map leads to, has the rest.
     #[expect(
         clippy::too_many_lines,
         reason = "each hop's checks, credentials and answer stay in order in one loop"
@@ -1087,8 +1093,8 @@ impl Net {
         Ok(Some((next.clone(), next)))
     }
 
-    /// sends `request` for `hop`, which `carrier` carries when a proxy does: the answer, or why
-    /// none came. a proxy that cannot be reached is named rather than the site behind it.
+    /// sends `request` for `hop`, through `carrier` when a proxy carries it, and returns the answer
+    /// or why none came. a proxy that cannot be reached is named rather than the site behind it.
     async fn sent(
         &self,
         wire: &Wire,
@@ -1127,10 +1133,10 @@ impl Net {
         Ok(response)
     }
 
-    /// the request for `hop`, as `shape` makes it: signed by `signer`, or else with the stored
-    /// credential of its host as `written` names it while on the `first_origin`, a google token
-    /// and an azure credential, and in the media type its source serves the link's bytes in, and
-    /// whether any credential of this machine goes with it.
+    /// the request for `hop`, as `shape` makes it, and whether any credential of this machine goes
+    /// with it. `signer` signs it when there is one. otherwise it carries the stored credential
+    /// of its host as `written` names it while on the `first_origin`, a google token and an azure
+    /// credential, and the media type its source serves the link's bytes in.
     fn hop_request(
         &self,
         client: &reqwest::Client,
@@ -1172,8 +1178,9 @@ impl Net {
         ))
     }
 
-    /// whether S3 refused `response` because the keys a program gave for `signer` expired, which
-    /// are then forgotten. the refusal's body is read to learn why, then put back to read again.
+    /// whether S3 refused `response` because the keys a program gave for `signer` expired. the
+    /// keys are then forgotten. the refusal's body is read to learn why, then put back to read
+    /// again.
     async fn keys_expired(
         &self,
         signer: Option<&s3::Signer>,
@@ -1200,8 +1207,9 @@ impl Net {
         Ok(true)
     }
 
-    /// the body of `response`, up to `most` bytes, and `response` made again around them with its
-    /// status, headers and extensions, so whoever reads it next reads the same answer, cut there.
+    /// the body of `response`, up to `most` bytes, and `response` made again around those bytes
+    /// with its status, headers and extensions. whoever reads it next reads the same answer, cut
+    /// there.
     async fn read_back(
         &self,
         mut response: reqwest::Response,
@@ -1246,13 +1254,13 @@ impl Net {
         Ok((reqwest::Response::from(again), body))
     }
 
-    /// a GET for `url` with, when `credentials` allows, the credential for this exact host and
-    /// port, over https, or plain http where [`Net::carries`] allows, so a key for port 443 never
-    /// reaches another port (curl's CVE-2022-27776); only a `.netrc` line without a port answers
-    /// every port, as curl reads one. a website's own saved credential wins over a stored one for
-    /// the same header. a stored key is judged on `written`, the link as written, which a test
-    /// server's stand-in replaces in debug builds. it says whether a stored credential or a
-    /// website's went with the request.
+    /// a GET for `url` and whether a stored credential or a website's went with it. when
+    /// `credentials` allows, it carries the credential for this exact host and port, over https or
+    /// over plain http where [`Net::carries`] allows. a key for port 443 never reaches another
+    /// port (curl's CVE-2022-27776); only a `.netrc` line without a port answers every port, as
+    /// curl reads one. a website's own saved credential wins over a stored one for the same
+    /// header. a stored key is judged on `written`, the link as written, which a test server's
+    /// stand-in replaces in debug builds.
     fn request(
         &self,
         client: &reqwest::Client,
@@ -1275,8 +1283,8 @@ impl Net {
         (request, carried)
     }
 
-    /// the stored keys a request for `url` carries, when `credentials` allows, beside `site`, the
-    /// headers a website's saved credential adds, whose names win.
+    /// the stored keys a request for `url` carries when `credentials` allows. `site` holds the
+    /// headers a website's saved credential adds, and their names win.
     fn stored_keys(
         &self,
         url: &Url,
@@ -1450,9 +1458,9 @@ async fn watched<'c>(
     }
 }
 
-/// resolves once the answer to a request `asked` then is overdue, `idle` after its connection
-/// opened as `opening` tells, and never while that connection is still opening, which the
-/// connect time bounds. a connection opening is looked at again each second.
+/// resolves once the answer to a request made at `asked` is overdue: `idle` after its connection
+/// opened, as `opening` tells. it never resolves while that connection is still opening, which
+/// the connect time bounds. an opening connection is checked again each second.
 async fn overdue(opening: &opened::Opening, asked: tokio::time::Instant, idle: Duration) {
     loop {
         match opening.answer_by(asked, idle) {
@@ -1499,8 +1507,8 @@ async fn unanswered(
 #[derive(Clone, Debug)]
 struct RedirectName(String);
 
-/// the link an answer came from as written, before a test server stood in for its host, which
-/// links the answer names are read against, as on the host itself.
+/// the link an answer came from as written, before a test server stood in for its host. links
+/// the answer names are read against it, as on the host itself.
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
 struct Written(Url);
@@ -1517,13 +1525,13 @@ fn answered(response: &reqwest::Response) -> Url {
 
 /// marks an answer whose request, or a hop before it, carried a credential of this machine: a
 /// saved key, a `.netrc` login, a site's sign-in or the cookies it set, an S3 signature or a
-/// google or azure credential. a download it brings is marked in the cache, so push and the web
-/// archives treat its file as one that may not be public.
+/// google or azure credential. a download it brings is marked in the cache. push and the web
+/// archives then treat its file as one that may not be public.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Carried;
 
-/// the host of a URL as people say it, for messages, and as requests to it are counted, paced and
-/// grouped: without the closing dot a fully qualified name may end with, which names the same
+/// the host of a URL as people say it in messages and as requests to it are counted, paced and
+/// grouped. it drops the closing dot a fully qualified name may end with, which names the same
 /// host, so `export.arxiv.org.` is paced as arXiv.
 pub(crate) fn host(url: &Url) -> &str {
     url.host_str()
@@ -1545,8 +1553,8 @@ fn redirect_target(from: &Url, response: &reqwest::Response) -> Option<Url> {
 }
 
 /// the refusal of a redirect from `hop` to `next`, a link that is not http or https, such as
-/// file:// or data:, which no try would follow. the link it names is left out, as a data: link
-/// may hold a whole file.
+/// file:// or data:. no try would follow it. the link it names is left out, as a data: link may
+/// hold a whole file.
 fn elsewhere(hop: &Url, next: &Url) -> Error {
     let slashes = if next.has_authority() { "//" } else { "" };
     Error::new(
@@ -1560,11 +1568,6 @@ fn elsewhere(hop: &Url, next: &Url) -> Error {
     )
     .help("open the link in a browser to see where it leads, or ask its owner for a direct download link")
 }
-
-#[cfg(test)]
-mod credential_tests;
-#[cfg(test)]
-mod scripted;
 
 #[cfg(test)]
 mod tests {
@@ -1957,6 +1960,3 @@ mod tests {
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 }
-
-#[cfg(test)]
-mod waits_tests;

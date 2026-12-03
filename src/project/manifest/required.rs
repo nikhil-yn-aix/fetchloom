@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use super::INSTALL;
+use crate::error::INSTALL;
 
 /// the key, at the top of data.toml.
 pub(crate) const KEY: &str = "required_version";

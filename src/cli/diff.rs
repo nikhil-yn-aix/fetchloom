@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::{Context, args, shell_word};
+use super::{Context, args};
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
 use crate::output::plain;
 use crate::project::git::{self, Unnamed};
 use crate::project::lock::{self, Lock, Locked, LockedFile, Stated, StatedFile, lists};
 use crate::project::manifest::{self, Manifest};
+use crate::suggested::shell_word;
 use crate::units;
 
 /// what `fetchloom diff` found, as `--json` reports it.
@@ -260,10 +261,10 @@ fn report(context: &Context, args: &args::Diff) -> Result<Report, Error> {
         [args.from.as_deref(), args.to.as_deref()]
             .into_iter()
             .flatten()
-            .map(|revision| super::shell_word(revision).into_owned()),
+            .map(|revision| crate::suggested::shell_word(revision).into_owned()),
     );
     again.push("-v".to_owned());
-    let again = super::project::command(&again.join(" "));
+    let again = crate::suggested::command(&again.join(" "));
     tell(context, &datasets, (&plain(from), &to_shown), &again);
     tell_sides(context, root, &before, &after, &plain(from), &to_shown);
     if to_commit.is_none() {
@@ -335,7 +336,7 @@ fn tell_unpinned(context: &Context, project: &crate::project::Project, now: &Loc
             "them",
         )
     };
-    let command = super::project::command("lock");
+    let command = crate::suggested::command("lock");
     context.output.hint(&format!(
         "data.toml names {named} that data.lock does not pin yet, so diff cannot show {them}: `{command}` pins {them}"
     ));
@@ -366,7 +367,7 @@ fn commit(git: &Path, root: &Path, revision: &str) -> Result<String, Error> {
                 let to = if to.is_empty() { "HEAD" } else { to };
                 return error.help(format!(
                     "diff takes two commits, not a range: `{}`",
-                    super::project::command(&format!(
+                    crate::suggested::command(&format!(
                         "diff {} {}",
                         shell_word(from),
                         shell_word(to)

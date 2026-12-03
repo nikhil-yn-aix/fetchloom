@@ -1,9 +1,9 @@
 """links in the docs and the files around them reach their files and headings."""
 
-from pathlib import Path
 import re
 import tempfile
 import unittest
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import docs_index

@@ -98,8 +98,8 @@ fn a_file_linked_outside_its_sources_files_is_refused() {
     );
 }
 
-/// a refusal from a source's own host names its account, and only from where its key goes or
-/// its own site, so a sign-in it offers can lift it.
+/// a refusal from a source's own host names its account. it does so only from where its key goes
+/// or its own site, so a sign-in it offers can lift the refusal.
 #[test]
 fn a_refusal_names_the_account_whose_key_reaches_its_host() {
     for (host, account) in [

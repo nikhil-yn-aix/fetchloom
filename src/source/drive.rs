@@ -1,5 +1,5 @@
 //! google drive: shared files and folders, pasted as links. a file comes from drive's download
-//! host, which may first send a page that confirms or refuses it; an item shared with an account
+//! host, which may first send a page that confirms or refuses it. an item shared with an account
 //! goes through drive's api, once refused without a token, when `drive_folders` names it.
 
 mod folder;

@@ -78,7 +78,7 @@ fn a_hardlink_is_chosen_on_one_volume() {
     let (folder, object) = cache(true);
     let destination = folder.path().join("placed.csv");
     let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
-    let expected = if makes_hardlinks(folder.path()) {
+    let expected = if places_hardlinks(folder.path()) {
         Method::Hardlink
     } else {
         Method::Copy
@@ -183,8 +183,8 @@ fn a_copy_is_made_read_only() {
     // the copy is staged in a hidden file, and a placed file must not stay hidden
     #[cfg(windows)]
     {
+        use crate::volume::win32::FILE_ATTRIBUTE_HIDDEN;
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
         let attributes = fs::metadata(&destination).unwrap().file_attributes();
         assert_eq!(attributes & FILE_ATTRIBUTE_HIDDEN, 0);
     }
@@ -364,6 +364,10 @@ fn not_supported() -> io::Error {
 /// while one that fails for now, as on a full disk, is tried again by the next sync.
 #[test]
 fn a_failed_link_leaves_the_copy_unread() {
+    // a disk that keeps read-only files is asked for no hardlink to refuse
+    if !places_hardlinks(TempDir::new().unwrap().path()) {
+        return crate::test_skips::skip("hardlinks", "this disk places no hardlinks");
+    }
     for (failure, refusal, for_good) in [
         (
             "denied",
@@ -857,9 +861,9 @@ fn passed(folder: &std::path::Path, time: std::time::SystemTime) {
 #[cfg(windows)]
 #[test]
 fn a_writable_copy_needs_no_permission_change() {
+    use crate::volume::win32::FILE_READ_ATTRIBUTES;
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_WRITE_DATA: u32 = 2;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
 
     let (folder, object) = cache(true);
     let destination = folder.path().join("placed.csv");
@@ -1439,7 +1443,7 @@ fn a_method_the_filesystem_refuses_is_not_tried_again() {
 fn a_link_refused_for_one_file_only_is_tried_for_the_next() {
     let (folder, object) = cache(true);
     // FAT32 and exFAT link nothing, so there no refusal is for one file only
-    if !makes_hardlinks(folder.path()) {
+    if !places_hardlinks(folder.path()) {
         return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
     }
     let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
@@ -1499,8 +1503,8 @@ fn a_read_only_cache_is_told_apart_from_another_drive() {
 fn too_many_links_copies_that_file_alone() {
     let (folder, object) = cache(true);
     // FAT32 and exFAT make no hardlinks to fall back from
-    if !makes_hardlinks(folder.path()) {
-        return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
+    if !places_hardlinks(folder.path()) {
+        return crate::test_skips::skip("hardlinks", "this disk places no hardlinks");
     }
     let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
     placer.link_refusal = Some(|| io::ErrorKind::TooManyLinks.into());
@@ -1612,6 +1616,26 @@ fn a_link_the_disk_cannot_make_is_not_asked_for_again() {
     }
 }
 
+/// whether a placer places a read-only file in `folder` as a hardlink: the filesystem makes them
+/// and removes a read-only file, which a placed link shares with the cache, as `ReFS` on windows
+/// server 2022 does not.
+fn places_hardlinks(folder: &Path) -> bool {
+    if !makes_hardlinks(folder) {
+        return false;
+    }
+    let probe = folder.join("read-only-probe");
+    fs::write(&probe, CONTENTS).unwrap();
+    let mut permissions = fs::metadata(&probe).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&probe, permissions).unwrap();
+    let removed = fs::remove_file(&probe).is_ok();
+    if !removed {
+        crate::volume::set_read_only(&probe, false).unwrap();
+        fs::remove_file(&probe).unwrap();
+    }
+    removed
+}
+
 /// whether the filesystem holding `folder` makes hardlinks, as NTFS and ext4 do and FAT
 /// and exFAT do not.
 pub(super) fn makes_hardlinks(folder: &Path) -> bool {
@@ -1628,7 +1652,7 @@ pub(super) fn makes_hardlinks(folder: &Path) -> bool {
 #[test]
 fn many_files_are_placed_on_several_threads_and_reported_in_order() {
     let (folder, object) = cache(true);
-    let expected = if makes_hardlinks(folder.path()) {
+    let expected = if places_hardlinks(folder.path()) {
         Method::Hardlink
     } else {
         Method::Copy
@@ -2004,6 +2028,32 @@ fn a_recorded_hardlink_keeps_its_flag_even_on_fat() {
     assert!(is_read_only(&destination));
 }
 
+/// a volume that links but refuses to remove a read-only file, as `ReFS` on windows server 2022
+/// does, gets no hardlink, which would share the cache's read-only flag, so the placed file is
+/// removed again and the probe leaves nothing behind.
+#[test]
+#[cfg(windows)]
+fn a_volume_that_keeps_read_only_files_gets_no_hardlinks() {
+    let (folder, object) = cache(true);
+    let root = folder.path().join("data");
+    let mut placer = Placer::starting_at(root.clone(), Method::Hardlink, None);
+    placer.volume = Volume::refusing(folder.path().to_path_buf(), true);
+    let destination = root.join("placed.csv");
+
+    let method = placer.place(&object, &destination, false).unwrap();
+
+    assert_eq!(method, Method::Copy);
+    assert!(!has_other_names(&object));
+    assert!(is_read_only(&destination));
+    placer.remove(&destination, false, Some(method)).unwrap();
+    assert!(!destination.exists());
+    assert_eq!(
+        fs::read_dir(&root).unwrap().count(),
+        0,
+        "the probe leaves nothing"
+    );
+}
+
 #[test]
 fn refused_placement_workers_keep_borrowed_and_owned_results() {
     let _refusing = crate::threads::refuse_after(0);
@@ -2307,8 +2357,8 @@ fn pipelined_copy_keeps_all_bytes_when_its_reader_is_refused() {
 #[test]
 fn readonly_windows_placement_tries_hardlinks_before_clones() {
     let (folder, object) = cache(true);
-    if !makes_hardlinks(folder.path()) {
-        return crate::test_skips::skip("hardlinks", "this disk makes no hardlinks");
+    if !places_hardlinks(folder.path()) {
+        return crate::test_skips::skip("hardlinks", "this disk places no hardlinks");
     }
     let root = folder.path().join("data");
     // a sync client's folder around the test's own would rule hardlinks out
@@ -2516,9 +2566,8 @@ fn a_placed_file_made_read_only_keeps_no_setuid_bit() {
 #[cfg(windows)]
 #[test]
 fn a_file_with_read_only_as_its_only_attribute_is_made_writable() {
+    use crate::volume::win32::{FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("placed.csv");
     std::fs::write(&path, b"a,b\n").unwrap();

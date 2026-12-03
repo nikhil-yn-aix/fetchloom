@@ -1,7 +1,7 @@
 //! GEO, NCBI's gene expression omnibus: the files of a series, a sample or a platform, as NCBI's
 //! file server indexes list them. NCBI states no hashes and its indexes round sizes from 973 bytes
-//! up, so the lock's SHA-256 names the bytes, and only a series' `suppl/filelist.txt` states other
-//! sizes, its tars'; GEO remakes a series' SOFT, `MINiML` and matrix files, so a pin can go stale.
+//! up, so the lock's SHA-256 names the bytes. only a series' `suppl/filelist.txt` states other
+//! sizes, its tars'. GEO remakes a series' SOFT, `MINiML` and matrix files, so a pin can go stale.
 //! NCBI refuses a program the listing of its folders at times while it serves their files, so a
 //! refused folder is listed by the names GEO gives every accession's files.
 
@@ -327,10 +327,10 @@ impl Accession {
         }
     }
 
-    /// whether NCBI's search of GEO finds the accession, asked once its file server refused to
-    /// list its folder and served none of the files GEO names alike for every accession, as it
-    /// answers for one that never existed: false when the search finds none, and true when it
-    /// finds it or cannot tell, which leaves the refusal NCBI's own.
+    /// whether NCBI's search of GEO finds the accession. it is asked once the file server refused
+    /// to list the accession's folder and served none of the files GEO names alike for every
+    /// accession, as it answers for one that never existed. false when the search finds none, and
+    /// true when it finds it or cannot tell, which leaves the refusal NCBI's own.
     async fn searched(&self, api: &impl Api) -> Result<bool, Error> {
         #[derive(serde::Deserialize)]
         struct Found {
@@ -480,7 +480,7 @@ fn remote(path: String, url: Url) -> Remote {
 
 /// the tars a filelist names, each once with its size in bytes: its `Archive` rows below the
 /// header GEO writes. a row that names no file or no whole size names none, nor does one a line
-/// break does not end, as an answer cut short leaves its last; a text in another form is no
+/// break does not end, as an answer cut short leaves its last. a text in another form is no
 /// filelist.
 fn archives(text: &str) -> Option<Vec<(String, u64)>> {
     let mut lines = text

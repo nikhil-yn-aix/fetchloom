@@ -3,9 +3,9 @@
 import argparse
 import itertools
 import json
-from pathlib import Path
 import re
 import subprocess
+from pathlib import Path
 
 from ci_journey import ROOT, require
 
@@ -31,20 +31,24 @@ def listed_names(file, text):
     return names
 
 
-def selection(file, text, slice=0):
-    """slice ``slice`` of the mutants ``text`` lists, cut into slices of at most ten as cargo-mutants
-    cuts them, and that slice as its ``--shard`` names it; refused unless each mutant is ``file``'s
-    own, once and plain, and the file has that slice."""
+def selection(file, text, index=0):
+    """slice ``index`` of the mutants ``text`` lists, and that slice as cargo-mutants' ``--shard`` names it.
+
+    cargo-mutants cuts the mutants into slices of at most ten. it refuses unless each mutant is
+    ``file``'s own, once and plain, and the file has that slice.
+    """
     names = listed_names(file, text)
     shards = (len(names) + 9) // 10
     size = (len(names) + shards - 1) // shards
-    require(0 <= slice < shards, f'{file} has {shards} slices of mutants: choose a slice from 0 to {shards - 1}')
-    return names[slice * size:(slice + 1) * size], f'{slice}/{shards}'
+    require(0 <= index < shards, f'{file} has {shards} slices of mutants: choose a slice from 0 to {shards - 1}')
+    return names[index * size:(index + 1) * size], f'{index}/{shards}'
 
 
 def named(file, text, pattern):
-    """the mutants ``text`` lists whose names the python regex ``pattern`` finds; refused unless
-    each mutant is ``file``'s own, once and plain, and one to ten are found."""
+    """the mutants ``text`` lists whose names the python regex ``pattern`` finds.
+
+    it refuses unless each mutant is ``file``'s own, once and plain, and one to ten are found.
+    """
     names = listed_names(file, text)
     found = [name for name in names if re.search(pattern, name)]
     require(0 < len(found) <= 10,
@@ -61,8 +65,10 @@ def exactly(names):
 
 def marked(file, source, names):
     """a diff that adds, to the text ``source`` of ``file``, the line each of ``names`` starts on.
+
     cargo-mutants' ``--re`` lets through struct-field mutants it does not name, and its
-    ``--in-diff`` keeps out those on other lines."""
+    ``--in-diff`` keeps out those on other lines.
+    """
     lines = source.split('\n')
     numbers = sorted({int(name[len(file) + 1:].split(':', 1)[0]) for name in names})
     diff = [f'--- a/{file}', f'+++ b/{file}']
@@ -89,7 +95,7 @@ def mutation_run(command, tests, output):
             '--output', str(output), '--', '--locked', TESTS[tests]]
 
 
-def arguments(argv=None):
+def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('file')
     parser.add_argument('--tests', choices=sorted(TESTS), default='lib',
@@ -103,14 +109,14 @@ def arguments(argv=None):
 
 
 def main():
-    args = arguments()
+    args = parse_arguments()
     file = source_file(ROOT, args.file)
     require(not (args.mutants and args.slice), 'name mutants or choose a slice, not both')
     args.output.mkdir(parents=True, exist_ok=True)
     command = ['cargo', 'mutants', '--file', file, '--colors', 'never']
 
-    def listing(arguments):
-        listed = subprocess.run([*arguments, '--list', '--json'], cwd=ROOT,
+    def listing(base):
+        listed = subprocess.run([*base, '--list', '--json'], cwd=ROOT,
                                 capture_output=True, text=True, encoding='utf-8', check=True, timeout=120)
         document = json.loads(listed.stdout)
         require(all(mutant['file'] == file for mutant in document), 'mutation listing escaped the requested file')

@@ -1,5 +1,8 @@
-"""fill the docs' generated index pages: below the marker, a table of the pages SUMMARY.md nests
-under each one, by label, with the first sentence of each page's opening paragraph."""
+"""fill the docs' generated index pages.
+
+below the marker, each page gets a table of the pages SUMMARY.md nests under it, by label, with
+the first sentence of each page's opening paragraph.
+"""
 
 import argparse
 import posixpath
@@ -13,13 +16,15 @@ ITEM = re.compile(r"^( *)- \[([^\]]+)\]\(([^)\s]+)\)")
 
 
 def children(summary):
-    """each page of ``summary``, SUMMARY.md's text, with the (label, page) of the items one level
-    below it."""
+    """a dict from each page ``summary`` lists to the (label, page) of the items one level below it.
+
+    ``summary`` is the text of SUMMARY.md.
+    """
     items = [(len(found[1]), found[2], found[3]) for found in map(ITEM.match, summary.splitlines()) if found]
     nested = {}
-    for at, (indent, _, page) in enumerate(items):
+    for position, (indent, _, page) in enumerate(items):
         below = []
-        for deeper, label, child in items[at + 1:]:
+        for deeper, label, child in items[position + 1:]:
             if deeper <= indent:
                 break
             if not below or deeper == below[0][0]:
@@ -29,10 +34,12 @@ def children(summary):
 
 
 def first_sentence(page):
-    """the first sentence of the paragraph right below the H1 of ``page``'s text, its links as
-    their text, or nothing when the page opens with something else."""
+    """the first sentence of the paragraph right below the H1 of ``page``'s text, or nothing.
+
+    links in it read as their text. a page that opens with something else gives nothing.
+    """
     lines = page.splitlines()
-    start = next((at + 1 for at, line in enumerate(lines) if line.startswith("# ")), 0)
+    start = next((position + 1 for position, line in enumerate(lines) if line.startswith("# ")), 0)
     paragraph = []
     for line in lines[start:]:
         if line.strip():
@@ -50,8 +57,10 @@ def first_sentence(page):
 
 
 def generate(docs):
-    """{page: its text with the index below the marker} for each page of ``docs`` holding the
-    marker on a line of its own."""
+    """a dict from each page of ``docs`` holding the marker on a line of its own to its new text.
+
+    the new text has the index below the marker.
+    """
     pages = {}
     for page, below in children((docs / "SUMMARY.md").read_text(encoding="utf-8")).items():
         lines = (docs / page).read_text(encoding="utf-8").split("\n")

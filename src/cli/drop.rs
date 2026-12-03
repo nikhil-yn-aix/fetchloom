@@ -312,7 +312,7 @@ fn tell_back(
         match folder.filter(|_| named.owned()) {
             Some(folder) => output.next(&format!(
                 "`{}` brings it back from the folder mirror that holds it",
-                super::project::command(&format!(
+                crate::suggested::command(&format!(
                     "sync {} --mirror {}",
                     named.name,
                     crate::suggested::shell_word(folder)
@@ -322,16 +322,16 @@ fn tell_back(
         }
     }
     if !sourced.is_empty() {
-        let sync = super::project::command(&format!("sync {}", sourced.join(" ")));
+        let sync = crate::suggested::command(&format!("sync {}", sourced.join(" ")));
         // a script's path brings one back too, downloading it again, which a job may not expect
         let path = match sourced.as_slice() {
             [one] => format!(
                 "it back, and so does `{}`",
-                super::project::command(&format!("path {one}"))
+                crate::suggested::command(&format!("path {one}"))
             ),
             _ => format!(
                 "them back, and so does `{}` for each",
-                super::project::command("path <name>")
+                crate::suggested::command("path <name>")
             ),
         };
         output.next(&format!("`{sync}` brings {path}"));
@@ -353,7 +353,7 @@ fn pinned_files<'a>(
         )
         .help(format!(
             "`{}` pins and places it",
-            super::project::command(&format!("sync {name}"))
+            crate::suggested::command(&format!("sync {name}"))
         ))
     };
     let locked = lock.get(name).ok_or_else(|| match lock.stated(name) {
@@ -692,8 +692,8 @@ fn refused(checked: &Checked, asked: &[String], yes: bool) -> Option<Error> {
     // a plain push leaves a damaged copy of the right size, which a drop then cannot count
     let push = format!(
         "`{}` keeps a checked copy on a folder mirror, replacing a damaged one, then `{}` frees {it}",
-        super::project::command(&format!("push {names} --verify --to <folder>")),
-        super::project::command(&format!("drop {names} --mirror <folder>"))
+        crate::suggested::command(&format!("push {names} --verify --to <folder>")),
+        crate::suggested::command(&format!("drop {names} --mirror <folder>"))
     );
     let lost: Vec<&String> = lacks.iter().flat_map(|lacks| &lacks.lost).collect();
     if !lost.is_empty() {
@@ -769,7 +769,7 @@ fn refused(checked: &Checked, asked: &[String], yes: bool) -> Option<Error> {
         .details_up_to(&lines, NAMED)
         .help(format!(
             "{push}; or `{}` frees {it} {alone}",
-            super::project::command(&format!("drop {names} --yes"))
+            crate::suggested::command(&format!("drop {names} --yes"))
         )),
     )
 }
@@ -924,7 +924,7 @@ pub(super) fn tell_left_out(
             "Dropped",
             &format!(
                 "{name} · left out on this machine; `{}` brings it back",
-                super::project::command(&format!("sync {name}"))
+                crate::suggested::command(&format!("sync {name}"))
             ),
         );
     }

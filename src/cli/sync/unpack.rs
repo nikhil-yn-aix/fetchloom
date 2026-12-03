@@ -183,7 +183,7 @@ async fn unpack_batch(
         match settle(
             context,
             cache,
-            joined.map_err(|err| stopped_unexpectedly(&err))?,
+            joined.map_err(|err| Error::task_ended("unpacking", &err))?,
         ) {
             Ok((index, Some(unpacked))) => results[index] = Some(unpacked),
             Ok((_, None)) => {}
@@ -239,7 +239,7 @@ pub(in crate::cli) async fn unpack_arriving(
                 None => open = false,
             },
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
-                match settle(context, cache, joined.map_err(|err| stopped_unexpectedly(&err))?) {
+                match settle(context, cache, joined.map_err(|err| Error::task_ended("unpacking", &err))?) {
                     Ok((index, Some(unpacked))) => results[index] = Some(unpacked),
                     Ok((_, None)) => {}
                     Err(failure) => failed.push(*failure),
@@ -341,14 +341,6 @@ type Ended = (
     Duration,
     (Result<Option<Unpacked>, Error>, Option<Left>),
 );
-
-/// the error for an unpacking whose thread ended without its result, as a panic ends it.
-fn stopped_unexpectedly(err: &tokio::task::JoinError) -> Error {
-    Error::new(
-        Kind::LocalIo,
-        format!("unpacking stopped unexpectedly: {err}"),
-    )
-}
 
 impl Running {
     /// the share of the machine `archives` unpackings take, a few at once.
@@ -1219,7 +1211,7 @@ fn other_files(dataset: &str, file: &LockedFile) -> Error {
     )
     .help(format!(
         "data.lock may come from another version of fetchloom. if what this one unpacks is intended, run `{}`",
-        crate::cli::project::command(&format!("lock --upgrade {dataset}"))
+        crate::suggested::command(&format!("lock --upgrade {dataset}"))
     ))
 }
 

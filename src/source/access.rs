@@ -3,7 +3,7 @@
 //! network's tables read these, and [`Scoped`] holds a resolver to them.
 //!
 //! a key goes with every request to its host, so an answer that carried a key must be read only by
-//! reviewed code: every reader here is an adapter in this crate (docs/dev/architecture/sources.md).
+//! reviewed code: every reader here is an adapter in this crate (the code map leads to the page on sources).
 
 use std::future::Future;
 use std::time::Duration;
@@ -35,7 +35,7 @@ pub(crate) struct Access {
 
 /// a set of origins.
 pub(crate) enum Origins {
-    /// these origins alone, as `https://zenodo.org`; `https://*.ebi.ac.uk` stands for every host
+    /// these origins alone, as `https://zenodo.org`. `https://*.ebi.ac.uk` stands for every host
     /// below `ebi.ac.uk` on https's own port.
     Fixed(&'static [&'static str]),
     /// the reference's own origin, as a dataverse installation's.
@@ -148,8 +148,8 @@ pub(crate) static ZENODO: Access = Access {
 };
 
 /// an invenioRDM install other than zenodo.org, at the origin its reference names. its key is the
-/// token `auth login <host> --token` saves for that host alone, which goes with every request to
-/// it.
+/// token `auth login <host> --token` saves for that host alone. it goes with every request to
+/// that host.
 pub(crate) static INVENIO: Access = Access {
     name: "invenioRDM",
     api: Origins::Written,
@@ -184,10 +184,10 @@ pub(crate) static GITHUB: Access = Access {
     name: "github",
     // only the API, never github.com or the storage a download is sent on to
     api: Origins::Fixed(&["https://api.github.com"]),
-    // a public release's files on github.com, a public folder's on raw.githubusercontent.com or
-    // on github.com, which sends a file git-lfs keeps on to media.githubusercontent.com, and a
-    // private repository's at the API, which takes the key and sends a release asset on to its
-    // storage without it
+    // a public release's files are on github.com. a public folder's are on
+    // raw.githubusercontent.com or on github.com, which sends a file git-lfs keeps on to
+    // media.githubusercontent.com. a private repository's are at the API, which takes the key and
+    // sends a release asset on to its storage without it
     files: Origins::Fixed(&[
         "https://github.com",
         "https://raw.githubusercontent.com",
@@ -212,7 +212,7 @@ pub(crate) static GITLAB: Access = Access {
 };
 
 /// a gitlab server other than gitlab.com, at the origin its reference names. its key is the one
-/// `auth login <host>` saves for that host alone, which goes with every request to it.
+/// `auth login <host>` saves for that host alone. it goes with every request to that host.
 pub(crate) static GITLAB_SERVER: Access = Access {
     name: "gitlab",
     api: Origins::Written,
@@ -444,7 +444,7 @@ pub(crate) static S2: Access = Access {
     }],
 };
 
-/// a list of files, at its link or in the project: its own link and the links it gives are plain
+/// a list of files, at its link or in the project. its own link and the links it gives are plain
 /// links, trusted no more than any other, and no key goes with them for the list's sake.
 pub(crate) static LIST: Access = Access {
     name: "a list",
@@ -456,7 +456,7 @@ pub(crate) static LIST: Access = Access {
     pace: &[],
 };
 
-/// a folder a web server lists, at its link: its listings and its files on the folder's own
+/// a folder a web server lists, at its link. its listings and its files are on the folder's own
 /// origin alone, and no key goes with them for the folder's sake.
 pub(crate) static FOLDER: Access = Access {
     name: "a folder listing",

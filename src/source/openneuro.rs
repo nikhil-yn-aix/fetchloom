@@ -1,9 +1,9 @@
 //! openneuro: datasets by accession or link, listed through openneuro's GraphQL API at one
-//! snapshot, a request per folder, or in one query of every file for a snapshot data.lock pins
-//! whole, whose answer must hold just the files the pin holds. folders without files do not
-//! count toward the most files when a pinned snapshot is listed in one query. large files come
-//! from its S3 bucket at the snapshot's version, checked against the SHA-256 or MD5 their
-//! git-annex keys state; no key goes to openneuro.
+//! snapshot. the listing asks one request per folder, or one query for every file when data.lock
+//! pins the snapshot whole, and then the answer must hold exactly the files the pin holds.
+//! folders without files do not count toward the most files when a pinned snapshot is listed in
+//! one query. large files come from its S3 bucket at the snapshot's version, checked against the
+//! SHA-256 or MD5 their git-annex keys state. no key goes to openneuro.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -83,8 +83,9 @@ impl Dataset {
         })
     }
 
-    /// lists the snapshot's files, a request per folder, or only the folders that may hold a file
-    /// the `select` patterns match, when each says where its files lie and a file was found for it.
+    /// lists the snapshot's files, a request per folder. when every `select` pattern says where
+    /// its files lie and a file was found for it, only the folders that may hold a matching file
+    /// are listed.
     pub(super) async fn resolve(&self, api: &impl Api, select: &[Glob]) -> Result<Listing, Error> {
         let tag = match &self.tag {
             Some(tag) => tag.clone(),
@@ -192,16 +193,19 @@ impl Dataset {
     }
 
     /// the snapshot's listing from one query of every file, `files(recursive: true)`, when its
-    /// answer is the whole snapshot data.lock pins as `pin`: the files the walk lists, in its
-    /// order, with the title, license, DOI and warnings it tells. none, and the run's other
-    /// listings of the snapshot walk at once, for an answer the walk's small queries need not
-    /// get, past the most an answer may hold or a server's error through every retry, and for
-    /// one that cannot be used or holds other files than the pin, as an answer cut short, so the
-    /// walk lists the snapshot and says what is wrong in its own words. a stop, a refusal, a
-    /// rate limit, a lost network or a private dataset would fail the walk's first query alike,
-    /// and is an error; so is a timeout, by choice, though the walk's small queries might be
-    /// answered: at the source it cannot be told from a lost network, whose wait the walk would
-    /// double.
+    /// answer is the whole snapshot data.lock pins as `pin`. it holds the files the walk lists, in
+    /// its order, with the title, license, DOI and warnings the walk tells.
+    ///
+    /// none for an answer the walk's small queries need not get: one past the most an answer may
+    /// hold, or a server's error through every retry. none too for an answer that cannot be used
+    /// or holds other files than the pin, as an answer cut short. the run's other listings of the
+    /// snapshot then go straight to the walk, which lists it and says what is wrong in its own
+    /// words.
+    ///
+    /// a stop, a refusal, a rate limit, a lost network or a private dataset would fail the walk's
+    /// first query alike, so each is an error. so is a timeout, by choice, though the walk's small
+    /// queries might be answered. at the source a timeout cannot be told from a lost network,
+    /// whose wait the walk would double.
     async fn whole(&self, api: &impl Api, tag: &str, pin: Pin) -> Result<Option<Listing>, Error> {
         let url = self.query_url(&format!(
             r#"query{{snapshot(datasetId:"{}",tag:"{tag}"){{tag deprecated{{reason}} description{{Name License DatasetDOI}} files(recursive:true){{{FIELDS}}}}}}}"#,
@@ -224,9 +228,9 @@ impl Dataset {
         Ok(listing)
     }
 
-    /// the listing of `snapshot`, a recursive answer, as the walk lists it, when it names the
-    /// snapshot `tag` and holds just the files data.lock pins as `pin`, and those a listing keeps
-    /// only when selected; none for any other.
+    /// the listing of `snapshot`, a recursive answer, as the walk lists it. the answer must name
+    /// the snapshot `tag` and hold exactly the files data.lock pins as `pin`, plus those a
+    /// listing keeps only when selected. none for any other.
     fn whole_listing(
         &self,
         api: &impl Api,
@@ -262,16 +266,19 @@ impl Dataset {
 
     /// the files of a recursive answer's `entries`, each named by its whole path, in the order the
     /// walk lists them: a folder's files before the folders in it, a depth before the next.
-    /// openneuro answers from a stack of folders (`reconstructFromTrees` in its server): it takes
+    ///
+    /// openneuro answers from a stack of folders (`reconstructFromTrees` in its server). it takes
     /// the folder it put on last, puts on the folders that one holds, in their order, and answers
     /// its files, in their order, never a folder itself. so the folders in each come in the
-    /// reverse of the walk's order, which taking them in the reverse of the order the answer
-    /// first names them gives back. `DataLad`'s folder at the top is left out, as the walk leaves
-    /// it. none for an answer of another shape, one naming a folder or a path with an empty part,
-    /// for a file the walk would refuse, and for one past half the most files, its folders
-    /// counted, where the walk decides; what the answer holds is read once, its names never
-    /// copied. a folder holding no file at any depth leaves no trace in the answer, so it counts
-    /// toward the most only in the walk.
+    /// reverse of the walk's order, and taking them in the reverse of the order the answer first
+    /// names them gives the walk's order back. `DataLad`'s folder at the top is left out, as the
+    /// walk leaves it.
+    ///
+    /// none for an answer of another shape: one naming a folder or a path with an empty part, a
+    /// file the walk would refuse, or more than half the most files, its folders counted, where
+    /// the walk decides. what the answer holds is read once and its names are never copied. a
+    /// folder holding no file at any depth leaves no trace in the answer, so it counts toward the
+    /// most only in the walk.
     fn whole_files(&self, api: &impl Api, mut entries: Vec<Entry>) -> Option<Vec<Remote>> {
         /// a folder's files, by their place in the answer, and the folders in it, by number, in
         /// the order the answer first names them.
@@ -330,8 +337,9 @@ impl Dataset {
         Some(listed)
     }
 
-    /// the snapshot's files, from the top folder's `entries` down, a request for each folder, or
-    /// only the folders that may hold a file the `select` patterns match, when there are some.
+    /// the snapshot's files, from the top folder's `entries` down, a request for each folder.
+    /// when there are `select` patterns, only the folders that may hold a file they match are
+    /// asked for.
     async fn walk(
         &self,
         api: &impl Api,
@@ -377,9 +385,9 @@ impl Dataset {
         Ok(found)
     }
 
-    /// [`Dataset::walk`] from `found`, asking for up to `window` folders at once and reading
-    /// their answers in the order it asked, so it refuses and stops at what the walk one folder
-    /// at a time does.
+    /// [`Dataset::walk`] from `found`, asking for up to `window` folders at once. it reads their
+    /// answers in the order it asked, so it refuses and stops at what the walk one folder at a
+    /// time does.
     async fn walk_together(
         &self,
         api: &impl Api,

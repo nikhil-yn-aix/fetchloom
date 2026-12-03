@@ -2363,10 +2363,7 @@ async fn run_each(
             }
             Err(err) => {
                 tasks.abort_all();
-                return Err(Error::new(
-                    Kind::LocalIo,
-                    format!("a download stopped unexpectedly: {err}"),
-                ));
+                return Err(Error::task_ended("a download", &err));
             }
         }
     }
@@ -2836,7 +2833,7 @@ fn explain(error: Error, job: &Job, damaged: Option<std::path::PathBuf>) -> Erro
         let on = match &job.dataset {
             Some(dataset) if !again.alone || at_commit => format!(
                 "to pin the files its source lists now instead, run `{}`",
-                super::project::command(&format!("lock --upgrade {dataset}"))
+                crate::suggested::command(&format!("lock --upgrade {dataset}"))
             ),
             _ => "if the file moved, put its new link as ref in data.toml".to_owned(),
         };
@@ -2881,7 +2878,7 @@ fn changed_upstream(dataset: &str, damaged: Option<std::path::PathBuf>) -> Strin
     format!(
         "{} if the new bytes are intended, run `{}`",
         keep_pinned(damaged),
-        super::project::command(&format!("lock --upgrade {dataset}"))
+        crate::suggested::command(&format!("lock --upgrade {dataset}"))
     )
 }
 

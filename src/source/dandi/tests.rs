@@ -256,8 +256,9 @@ fn a_missing_dandiset_or_version_is_unresolved() {
     );
 }
 
-/// the cases are an answer naming another version, a page leading off this version's listing or
-/// back to itself, and an asset neither a blob nor a zarr, or whose SHA-256 is no hex.
+/// the cases are an answer naming another version and a page leading off this version's listing
+/// or back to itself. two more are an asset neither a blob nor a zarr and an asset whose SHA-256
+/// is no hex.
 #[test]
 fn a_listing_that_cannot_be_trusted_says_why() {
     let info = format!("{VERSION}/info/");

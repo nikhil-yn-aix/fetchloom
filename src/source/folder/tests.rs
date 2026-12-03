@@ -64,9 +64,9 @@ fn reads_as(fixture: &str, folder: &str, entries: &[(&str, bool)]) -> Index {
 }
 
 /// the listings apache, nginx, lighttpd, python's http.server and NCBI's file server sent, as
-/// recorded, read as the files and folders they show, past the links to the folder above, the
-/// sort links and a readme's links lighttpd shows below its listing; ncei's links a folder
-/// without its `/` and the folder above as `..`, and lp daac's shows a notice above it.
+/// recorded, are read as the files and folders they show. the links to the folder above, the
+/// sort links and a readme's links lighttpd shows below its listing are left out. ncei's links a
+/// folder without its `/` and the folder above as `..`, and lp daac's shows a notice above it.
 #[test]
 fn every_servers_listing_reads_as_the_entries_it_shows() {
     let gtf = "Saccharomyces_cerevisiae.R64-1-1.113";
@@ -150,8 +150,9 @@ fn every_servers_listing_reads_as_the_entries_it_shows() {
     assert_eq!(index.entries[0].link.as_str(), format!("{NCEI}all/"));
 }
 
-/// apache's listings a site titled as it likes, psl's with no title and ndbc's with its own, and
-/// those rclone and caddy title with the folder's path or its name, read as the entries they show.
+/// apache's listings a site titled as it likes, psl's with no title and ndbc's with its own, are
+/// read as the entries they show. so are those rclone and caddy title with the folder's path or
+/// its name.
 #[test]
 fn listings_titled_otherwise_read_as_the_entries_they_show() {
     let sub = [
@@ -201,9 +202,9 @@ fn file_sizes(index: &Index) -> Vec<(String, Option<u64>)> {
 }
 
 /// a row states its file's size in bytes, as `621`, as the last word of a list's row or in a
-/// table's column headed "Size". one rounded, as `9.3K` or caddy's `20 B`, states none in bytes,
-/// and nor does any row of a list whose first line heads a description, as apache's does, or
-/// where a row ends in words, or of a table with no size column.
+/// table's column headed "Size". one rounded, as `9.3K` or caddy's `20 B`, states none in bytes.
+/// nor does any row of a list whose first line heads a description, as apache's does, or of a
+/// list where a row ends in words, or of a table with no size column.
 #[test]
 fn a_row_states_its_files_size_in_bytes_alone() {
     let owned = |sizes: &[(&str, Option<u64>)]| -> Vec<(String, Option<u64>)> {
@@ -284,7 +285,7 @@ Name  Last modified  Size  Description<hr><a href=\"../\">../</a>
 }
 
 /// a row that rounds its file's size to a unit, as apache's `9.3K`, nginx's `2.4G` or caddy's
-/// `20 B`, states about as many bytes, a K counting 1024; one in bytes states no about, and nor
+/// `20 B`, states about as many bytes, a K counting 1024. one in bytes states no about, and nor
 /// does any row of a list whose rows may end in descriptions.
 #[test]
 fn a_rounded_size_is_about_its_bytes() {
@@ -362,7 +363,7 @@ Name  Last modified  Size  Description<hr><a href=\"../\">../</a>
 }
 
 /// a folder whose listing links a folder inside it without its `/`, under a name ending in `/`,
-/// as ncei's do, lists that folder at its link with the `/`, never asking for it as a file.
+/// as ncei's do, lists that folder at its link with the `/`. it never asks for it as a file.
 #[test]
 fn a_folder_linked_without_its_slash_is_listed_as_a_folder() {
     let sub = format!("{DATA}sub/");
@@ -470,10 +471,10 @@ fn a_listing_titled_otherwise_reads_only_by_its_own_folder() {
     }
 }
 
-/// a page is a listing by its words for the folder: a first heading that begins as a listing's
-/// title does, a title that is the folder's path, decoded, with or without its last `/`, or its
-/// name beside a link to the folder above. a title naming another folder, or the name with no
-/// link above, is none.
+/// a page is a listing by its words for the folder. these are a first heading that begins as a
+/// listing's title does and a title that is the folder's path, decoded, with or without its last
+/// `/`. the folder's name as the title, beside a link to the folder above, counts too. a title
+/// naming another folder, or the name with no link above, is none.
 #[test]
 fn a_listing_is_known_by_its_heading_or_the_folders_path_or_name() {
     let page = |title: &str, heading: &str, above: &str| {
@@ -523,7 +524,7 @@ fn a_page_no_server_made_as_a_listing_is_none() {
 
 /// a listing's entries are its links into its folder, each once. the link to the folder above,
 /// as `../`, or `..` under words that go up, a column's sort link with a query, an anchor and
-/// every link outside its list go unsaid; any other link, to another host, out of the folder once
+/// every link outside its list go unsaid. any other link, to another host, out of the folder once
 /// decoded, deeper than an entry, or up under a file's name, is told as it leads.
 #[test]
 fn only_links_into_the_folder_are_entries() {
@@ -576,7 +577,7 @@ fn the_folders_path_on_another_origin_is_no_entry() {
 }
 
 /// an entry's name with a separator, a control character or a step up once its percent escapes
-/// are undone, or bytes that are no text, is no name a file may have.
+/// are undone is no name a file may have. nor are bytes that are no text.
 #[test]
 fn a_name_no_file_may_have_stops_the_listing() {
     for (href, name) in [
@@ -596,7 +597,7 @@ fn a_name_no_file_may_have_stops_the_listing() {
     }
 }
 
-/// a listing writes `&`, `<`, `>` and quotes in a link as html does, so `a&amp;b.csv` links the
+/// a listing writes `&`, `<`, `>` and quotes in a link as html does. so `a&amp;b.csv` links the
 /// file `a&b.csv`, and `&#63;` is a `?` like any other, which no entry's link has.
 #[test]
 fn a_link_is_read_with_its_character_references_undone() {
@@ -615,8 +616,8 @@ fn a_link_is_read_with_its_character_references_undone() {
 }
 
 /// a folder's files are those of its listing and of the listings of the folders inside it, by
-/// their paths below it, one request a folder that asks for a web page, as caddy sends one only
-/// then, each file at the size in bytes its listing states.
+/// their paths below it. each folder takes one request that asks for a web page, as caddy sends
+/// one only then. each file is at the size in bytes its listing states.
 #[test]
 fn a_folder_lists_every_file_below_it() {
     let recorded = nested();
@@ -669,7 +670,7 @@ fn a_pattern_lists_only_the_folders_it_reaches() {
 }
 
 /// a folder whose listing names what a folder it lies in names, as a link on the server back
-/// to a folder above makes, would list without end, so it is refused at once.
+/// to a folder above makes, would list without end. it is refused at once.
 #[test]
 fn a_folder_that_lists_a_folder_above_it_again_is_refused() {
     let looped = format!("{DATA}loop/");
@@ -688,8 +689,8 @@ fn a_folder_that_lists_a_folder_above_it_again_is_refused() {
 }
 
 /// a listing that comes from outside its folder after a redirect is refused for where it came
-/// from, as one its site titled from https for an http link, and so is a folder with more files
-/// and folders than a run lists.
+/// from, as one its site titled from https for an http link. a folder with more files and
+/// folders than a run lists is refused too.
 #[test]
 fn a_redirect_out_of_the_folder_and_too_many_entries_are_refused() {
     let elsewhere = "https://example.org/elsewhere/";
@@ -731,9 +732,9 @@ fn a_folder_link_that_answers_with_a_file_is_that_file() {
     assert!(listing.files[0].named_by_server);
 }
 
-/// what a folder's link answers with other than a listing ends in an error that says why: a
-/// page that is none, a folder inside it whose page is none or not there, nothing at the link,
-/// a refusal, an empty folder and a name no file may have.
+/// what a folder's link answers with other than a listing ends in an error that says why. the
+/// cases are a page that is none, a folder inside it whose page is none or not there, nothing at
+/// the link, a refusal, an empty folder and a name no file may have.
 #[test]
 fn answers_that_are_no_listing_end_in_what_to_do() {
     let sub = format!("{DATA}sub/");
@@ -862,8 +863,8 @@ fn a_forge_page_is_known_by_its_link() {
 }
 
 /// a link whose path ends in `/`, without a query or a fragment, names a folder, which keeps its
-/// link in data.toml; one that names a checksum list, a known source's folder or a share's page
-/// does not, and a dataset that keeps the page a folder's link answers with reads it as the plain
+/// link in data.toml. one that names a checksum list, a known source's folder or a share's page
+/// does not. a dataset that keeps the page a folder's link answers with reads it as the plain
 /// link it is.
 #[test]
 fn a_link_ending_in_a_slash_names_a_folder() {
@@ -905,8 +906,8 @@ fn a_link_ending_in_a_slash_names_a_folder() {
 }
 
 /// a network that answers as `recorded` does, each answer a turn of the executor after its
-/// request, as a server's comes after a moment, which lets a walk ask for `window` listings at
-/// once; it keeps the most requests that waited together.
+/// request, as a server's comes after a moment. this lets a walk ask for `window` listings at
+/// once. it keeps the most requests that waited together.
 struct Overlapping {
     recorded: Recorded,
     window: usize,
@@ -998,12 +999,11 @@ fn wide() -> Recorded {
         .on(&at("f/"), 200, nginx(&at("f/"), &["f.csv"]))
 }
 
-/// asking for the listings of a folder's folders together, a walk reads their answers in the
-/// order it found the folders, so it ends with what it ends with asking for one at a time: the
-/// same files, warnings and sizes, or the same first error, as at a folder that is gone, one
-/// that is no listing, one that lists a folder above it again, or too many files. it asks for
-/// the same listings, but where it stops it may have asked for those after the one it stopped
-/// at already.
+/// a walk that asks for the listings of a folder's folders together reads their answers in the
+/// order it found the folders. it ends with what it ends with asking for one at a time: the same
+/// files, warnings and sizes, or the same first error, as at a folder that is gone, one that is no
+/// listing, one that lists a folder above it again, or too many files. it asks for the same
+/// listings, but where it stops it may have asked for those after the one it stopped at already.
 #[test]
 fn a_walk_asking_for_listings_together_ends_as_one_asking_in_turn() {
     let at = |path: &str| format!("{DATA}{path}");
@@ -1102,7 +1102,7 @@ fn a_walk_asks_for_as_many_listings_at_once_as_its_window() {
 }
 
 /// an exclude pattern that leaves out a folder whole, as `c/**` or `**/d/**`, stops the walk
-/// asking for that folder's listing, and for those of the folders in it; the files are those the
+/// asking for that folder's listing, and for those of the folders in it. the files are those the
 /// whole walk lists that the pattern leaves in. one that may leave a file of the folder in, as
 /// `c/*.csv`, lists it.
 #[test]
@@ -1140,8 +1140,8 @@ fn an_exclude_that_leaves_out_a_folder_whole_is_never_listed() {
 }
 
 /// a walk that leaves every folder out lists no file without calling the folder empty, so the
-/// files select and exclude leave are told as for any listing; and a folder left out is never
-/// asked, so one that is gone stops nothing.
+/// files select and exclude leave are told as for any listing. a folder left out is never asked,
+/// so one that is gone stops nothing.
 #[test]
 fn a_folder_left_out_whole_is_not_asked_even_when_gone() {
     let at = |path: &str| format!("{DATA}{path}");

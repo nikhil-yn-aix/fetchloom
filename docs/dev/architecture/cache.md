@@ -7,7 +7,7 @@
 - never make a hardlinked cache object writable for an edit. every hardlink names the same bytes.
 - a failed damage-mark read or write is an error, not permission to place doubtful bytes.
 - do not remove a changed object before good replacement bytes exist on hardlink-capable volumes.
-- windows read-only removal differs on NTFS, ReFS, exFAT and FAT32. `Volume` probes hardlink support before deciding whether clearing a flag is safe; a known hardlink never has its flag cleared for removal.
+- windows read-only removal differs on NTFS, ReFS, exFAT and FAT32. `Volume` probes hardlink support before deciding whether clearing a flag is safe; a known hardlink never has its flag cleared for removal, so a placer makes no hardlinks on a volume that refuses to remove a read-only file, as ReFS 3.7 does.
 - rejected downloads or failed publication can leave unreferenced complete objects. gc owns their later cleanup.
 
 ## tests

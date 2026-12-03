@@ -100,7 +100,7 @@ pub(super) async fn remove(context: &Context, args: Remove) -> Result<Report, Er
         .done("Removed", &format!("{listed} from data.toml and data.lock"));
     let placement = placing.remove_only(&context.output).map_err(|error| {
         error
-            .finished_by(&super::project::command("sync"), "the removal")
+            .finished_by(&crate::suggested::command("sync"), "the removal")
             .detail(format!(
                 "data.toml and data.lock already leave out {listed}"
             ))
@@ -136,7 +136,7 @@ fn next(project: &crate::project::Project, gone: &Manifest, names: &[String]) ->
             crate::units::listed(many, "and")
         ),
     };
-    let sync = super::project::command("sync");
+    let sync = crate::suggested::command("sync");
     match (fetched.is_empty(), keep.is_empty()) {
         (false, true) => {
             format!("{commit}; after pulling, other clones remove unchanged files with `{sync}`")
@@ -307,7 +307,7 @@ fn named(manifest: &Manifest, names: &[String]) -> Result<(), Error> {
 /// the dataset, and `exclude` leaves out files below it.
 fn exclusion(manifest: &Manifest, typed: &str) -> Option<String> {
     let path = typed.trim_start_matches("./").trim_end_matches('/');
-    let command = super::project::command;
+    let command = crate::suggested::command;
     // the form `path` takes, `iris/Iris.csv`, names a file of a dataset too
     if let Some((name, rest)) = path.split_once('/')
         && manifest.datasets.contains_key(name)
@@ -443,7 +443,7 @@ fn ask_import(context: &Context, manifest: &Manifest, names: &[String]) -> Resul
         )
         .help(format!(
             "answer yes at a terminal, or run `{}` once you keep {its} files elsewhere",
-            super::project::command(&format!("remove {} --yes", names.join(" ")))
+            crate::suggested::command(&format!("remove {} --yes", names.join(" ")))
         ))),
     }
 }
@@ -473,7 +473,7 @@ fn unnamed(context: &Context) -> Error {
         ))
         .help(format!(
             "name one of them, as in `{}`",
-            super::project::command(&format!("remove {first}"))
+            crate::suggested::command(&format!("remove {first}"))
         ))
 }
 

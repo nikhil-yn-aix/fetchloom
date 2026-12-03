@@ -39,7 +39,8 @@ const DIVERSIONS: u32 = 3;
 const LARGEST_PAGE: usize = 4 * 1024 * 1024;
 
 /// turns a page sent instead of the file, such as a confirmation form, into the file's URL or an
-/// error such as a download quota, given the page's URL after redirects, its status and its text.
+/// error such as a download quota. it gets the page's URL after redirects, its status and its
+/// text.
 pub(crate) type Divert = fn(&Url, u16, &str) -> Result<Url, Error>;
 
 /// whether a forbidden XML answer names an expired source-issued download link.
@@ -59,21 +60,23 @@ impl Expect {
         self.md5.is_some() && self.sha256.is_none()
     }
 
-    /// whether these hashes prove a file's bytes, so saved bytes may be continued, or pieces from
-    /// several answers joined, without a validator. zenodo states an MD5 and sends no validators.
+    /// whether these hashes prove a file's bytes. saved bytes may then be continued, or pieces
+    /// from several answers joined, without a validator. zenodo states an MD5 and sends no
+    /// validators.
     pub(crate) fn proves(&self) -> bool {
         self.sha256.is_some() || self.md5.is_some()
     }
 
     /// whether the hashes alone decide whether the bytes are the file: a pinned SHA-256, or a
-    /// stated MD5 with the size. no validator then matters: the final check catches other bytes.
+    /// stated MD5 with the size. no validator matters then, since the final check catches other
+    /// bytes.
     pub(crate) fn pins(&self) -> bool {
         self.sha256.is_some() || (self.md5.is_some() && self.size.is_some())
     }
 }
 
-/// what a web server's folder listing says of a file's size: a hint that plans the download and
-/// binds none of its bytes, since a live folder's file may change between its listing and its
+/// what a web server's folder listing says of a file's size. it is a hint that plans the download
+/// and binds none of its bytes, since a live folder's file may change between its listing and its
 /// download.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Listed {
@@ -101,8 +104,8 @@ pub(crate) struct Fetch {
     pub(crate) expired: Option<Expired>,
     pub(crate) expect: Expect,
     /// the SHA-256 the caller checks the bytes against once they are in, as `get --sha256` or a
-    /// list line gives it: bytes joined from several answers that miss it start over once, as a
-    /// pinned file's do, while the bytes of one answer are the caller's to refuse.
+    /// list line gives it. bytes joined from several answers that miss it start over once, as a
+    /// pinned file's do. the bytes of one answer are the caller's to refuse.
     pub(crate) stated: Option<Sha256>,
     /// what a folder listing says of the file's size, which binds nothing.
     pub(crate) listed: Listed,
@@ -110,25 +113,25 @@ pub(crate) struct Fetch {
     /// cache. for links fetched outside a project, where nothing pins the bytes.
     pub(crate) revalidate: bool,
     /// keep what the server sent with the bytes, as a revalidated download does, though nothing
-    /// asks it now: for a pinned file only its server vouches for, which a later upgrade asks
-    /// whether it changed.
+    /// asks it now. this is for a pinned file only its server vouches for, which a later upgrade
+    /// asks whether it changed.
     pub(crate) record: bool,
     /// the bytes a revalidated download may find unchanged, in the cache or a caller's file such
     /// as `get -o` wrote. when the url's record names them, the server is asked whether they
     /// changed, and a large file asks about its size only once the server sends it.
     pub(crate) held: Option<Sha256>,
-    /// the bytes data.lock pinned for the link before an upgrade asks about it again: in a cache
+    /// the bytes data.lock pinned for the link before an upgrade asks about it again. in a cache
     /// others may write, only a record naming these stands for what the link serves.
     pub(crate) was: Option<Sha256>,
-    /// the tree data.lock pins those bytes unpacking to, which alone a record of what an archive
-    /// unpacked to must name in a cache others may write.
+    /// the tree data.lock pins those bytes as unpacking to. in a cache others may write, a record
+    /// of what an archive unpacked to must name this tree and no other.
     pub(crate) unpacked_was: Option<Sha256>,
     /// the bytes are an archive the caller unpacks, so the files it unpacked to stand for it in
     /// the cache once its own object is gone.
     pub(crate) unpack: bool,
-    /// the name the bytes decompress to, a single compressed file the caller decompresses, so the
-    /// file it decompressed to stands for it in the cache once its own object is gone, as an
-    /// archive's files do.
+    /// the name the bytes decompress to, when they are a single compressed file the caller
+    /// decompresses. the decompressed file then stands for them in the cache once their own
+    /// object is gone, as an archive's files do.
     pub(crate) decompressed: Option<String>,
     /// the bytes are a mirror's copy, which mirror-only mode lets the request ask for.
     pub(crate) mirror: bool,
@@ -140,8 +143,8 @@ pub(crate) struct Fetch {
     /// what retry lines call the file: the name its progress line shows. without one they name
     /// the link's last part, which may be an id, a hash or `content`.
     pub(crate) label: Option<String>,
-    /// the claim of this link's download the caller holds, which the download goes by instead of
-    /// claiming it again: the caller keeps it past the download, until the file is in place.
+    /// the claim on this link's download that the caller holds. the download goes by it instead
+    /// of claiming again, and the caller keeps it past the download, until the file is in place.
     pub(crate) claimed: Option<Partial>,
 }
 
@@ -204,9 +207,9 @@ impl Fetch {
         }
     }
 
-    /// what the url served the last time it was downloaded, when the record may stand for those
-    /// bytes, as [`Cache::vouched_url_record`] decides, and they are at hand: in the cache, or as
-    /// the ones `held` names.
+    /// what the url served the last time it was downloaded. it is given only when the record may
+    /// stand for those bytes, as [`Cache::vouched_url_record`] decides, and the bytes are at hand,
+    /// in the cache or as the ones `held` names.
     pub(crate) fn remembered(&self, cache: &Cache) -> Option<UrlRecord> {
         let record = cache.vouched_url_record(self.url.as_str(), self.was.as_ref())?;
         (self.held == Some(record.sha256) || holds(cache, self, &record.sha256, Some(record.size)))
@@ -242,11 +245,11 @@ pub(crate) enum Event {
     Spoiled,
     /// the download starts over from the first byte, losing the bytes it held, for this reason.
     Restart(Restart),
-    /// the file's link is gone, so it is looked up again and comes from a new link, which goes on
-    /// from nothing kept of the old one: no later run asks the old link again.
+    /// the file's link is gone, so it is looked up again and comes from a new link. the download
+    /// goes on from nothing kept of the old one, and no later run asks the old link again.
     Moved,
-    /// an earlier run kept `bytes` of the file, which the download goes on from when the server
-    /// allows it, and what its record says a later run can do with them.
+    /// an earlier run kept `bytes` of the file. the download goes on from them when the server
+    /// allows it. `resumable` is what the record says a later run can do with them.
     Kept {
         bytes: u64,
         resumable: Resumable,
@@ -276,9 +279,9 @@ pub(crate) enum Event {
     /// the disk is behind taking the bytes that arrived, so the download waits for it, or no
     /// longer does.
     Behind(bool),
-    /// a try failed, and try `next` of at most `of` goes out after `wait`, once the rate limit of
-    /// the host `limit` names resets when it names one. `open` says the file came on in an
-    /// earlier try, so more tries follow while it keeps coming.
+    /// a try failed, and try `next` of at most `of` goes out after `wait`. when `limit` names a
+    /// host, the wait lasts until that host's rate limit resets. `open` says the file came on in
+    /// an earlier try, so more tries follow while it keeps coming.
     Retrying {
         next: u32,
         of: u32,
@@ -311,17 +314,17 @@ pub(crate) enum Resumable {
     Maybe,
     /// the server said it sends no parts, so a later run starts over.
     No,
-    /// nothing proves the bytes are one file, neither a hash a pin or the source states nor a
-    /// version the server named, for the reason it holds, so a later run starts over.
+    /// nothing proves the bytes are one file: no hash a pin or the source states and no version
+    /// the server named. the [`NoVersion`] it holds says why, and a later run starts over.
     Unproven(NoVersion),
 }
 
 impl Resumable {
     /// what an answer of `status` with `head` allows, for bytes proven to be one file unless
-    /// `unproven` says why not. asked for the rest of kept bytes with validators `asked`, a whole
-    /// answer of that version means the server sends no parts, whatever its `Accept-Ranges` says,
-    /// since the next run asks it the same; one of another version is a restart that says nothing
-    /// about parts.
+    /// `unproven` says why not. when the request for the rest of kept bytes carried validators
+    /// `asked`, a whole answer of that version means the server sends no parts, whatever its
+    /// `Accept-Ranges` says, since the next run asks it the same. a whole answer of another
+    /// version is a restart that says nothing about parts.
     fn answered(
         status: StatusCode,
         head: &header::HeaderMap,
@@ -351,8 +354,8 @@ impl Resumable {
     }
 }
 
-/// why bytes under `validators` are not proven one file, unless a hash `expect` states proves
-/// them or the validators name a version a request for the rest may name.
+/// why bytes under `validators` are not proven one file. nothing is wrong when a hash `expect`
+/// states proves them, or when the validators name a version a request for the rest may name.
 fn unproven(expect: &Expect, validators: &Validators) -> Option<NoVersion> {
     if expect.proves() {
         return None;
@@ -390,15 +393,16 @@ pub(crate) struct Fetched {
     /// when the last byte this run received arrived, before the disk kept the file. none when
     /// nothing was received.
     pub(crate) arrived: Option<Instant>,
-    /// how long the download waited for a person to say whether it may go on, as its size
-    /// asks, which its time leaves out.
+    /// how long the download waited for a person to say whether it may go on, as its size asks.
+    /// its time leaves this out.
     pub(crate) asked: Duration,
 }
 
 impl Fetched {
-    /// how long the downloads among `fetched` took from `started`: until their last byte arrived,
-    /// so a slow disk does not count against the link, and until now, which counts it. each leaves
-    /// out its wait for a person's answer; with nothing received, both are the time since then.
+    /// how long the downloads among `fetched` took from `started`, in two figures: until their
+    /// last byte arrived, so a slow disk does not count against the link, and until now, which
+    /// counts it. both leave out each download's wait for a person's answer. with nothing
+    /// received, both are the time since `started`.
     pub(crate) fn transfer<'a>(
         fetched: impl IntoIterator<Item = &'a Fetched>,
         started: Instant,
@@ -407,8 +411,8 @@ impl Fetched {
     }
 
     /// how long the downloads among `fetched` took themselves, from the first one's first request
-    /// to the last byte, for downloads that ran beside others: the time before belongs to the
-    /// files ahead of them and the time after to the files behind and the disk they share.
+    /// to the last byte, for downloads that ran beside others. the time before belongs to the
+    /// files ahead of them, and the time after to the files behind and the disk they share.
     pub(crate) fn transfer_alone<'a>(
         fetched: impl IntoIterator<Item = &'a Fetched>,
     ) -> units::Took {
@@ -506,8 +510,8 @@ enum Unclaimed {
     Failed,
 }
 
-/// an answer to a request sent before the download was claimed, when it came, and the slots it
-/// holds, which its download's first try takes over.
+/// an answer to a request sent before the download was claimed, with when it came and the slots
+/// it holds. the download's first try takes them over.
 struct Sent {
     response: reqwest::Response,
     at: Instant,
@@ -553,7 +557,7 @@ impl Chunks for reqwest::Response {
 }
 
 /// a claimed download until it ends. one that fails, or whose run drops it, forgets bytes no
-/// later run could go on from, which would only take room on the disk until a gc.
+/// later run could go on from. they would only take room on the disk until a gc.
 struct Unfinished<'a> {
     partial: &'a Partial,
     /// whether the last answer, or the bytes an earlier run kept, let a later run go on.
@@ -590,14 +594,14 @@ enum Run {
 
 pub(crate) type Listener<'a> = &'a (dyn Fn(Event) -> Result<(), Error> + Sync);
 
-/// the least a body moves while the timeout passes waiting on its server, so one that sends a
-/// byte now and then counts as stalled, as curl's --speed-limit does, at a pace any working link
+/// the least a body moves while the timeout passes waiting on its server. one that sends a byte
+/// now and then counts as stalled, as with curl's --speed-limit, at a pace any working link
 /// beats.
 const LEAST_MOVED: u64 = 1024;
 
 /// what a body moved over the time its server took to send it, judged in windows as long as the
-/// timeout, so a body that trickles in fails a try as one that goes silent does. time this
-/// machine spends, on the rate cap, the disk or a question, is no time the server took.
+/// timeout. a body that trickles in fails a try as one that goes silent does. time this machine
+/// spends, on the rate cap, the disk or a question, is no time the server took.
 #[derive(Default)]
 pub(super) struct Trickle {
     waited: Duration,
@@ -649,7 +653,7 @@ const BATCH: usize = 256 * 1024;
 
 /// chunks on their way to the writer thread, handed over together without copying. on a link so
 /// slow that a batch takes longer to fill than saves are apart, or once its server goes quiet,
-/// they go early, and the writer records them at once, so a killed run loses no more than
+/// they go early and the writer records them at once. a killed run then loses no more than
 /// [`SAVE_EVERY`] promises.
 #[derive(Default)]
 struct Batch {
@@ -868,9 +872,9 @@ impl Net {
         }
     }
 
-    /// the turn of a download of `url` asked without the key its source wants: the first of its
-    /// repository's, which goes alone, or none, which goes as any other, or the refusal of one
-    /// its repository refused already.
+    /// the turn of a download of `url` asked without the key its source wants. the turn is first
+    /// when it is its repository's first and goes alone, none when it goes as any other, and a
+    /// refusal when its repository refused one already.
     async fn keyless_turn(&self, url: &Url) -> Result<Option<First<'_>>, Error> {
         let keyless = (self.rules.keyless)(url).filter(|_| !self.sends_key(url));
         let Some((repository, refusal)) = keyless else {
@@ -987,9 +991,9 @@ impl Net {
     }
 
     /// whether the file `record` names by its date alone is still what the cache holds, asked
-    /// before the download is claimed, as [`Net::unclaimed`] asks one an `ETag` names: an answer
-    /// for its first byte states the date and the size, which a 304 on the date would need a
-    /// second request to learn, as NCBI's file server dates every GEO file.
+    /// before the download is claimed, as [`Net::unclaimed`] asks about one an `ETag` names. an
+    /// answer for its first byte states the date and the size, which a 304 on the date would need
+    /// a second request to learn, as NCBI's file server dates every GEO file.
     ///
     /// # Errors
     ///
@@ -1022,7 +1026,7 @@ impl Net {
     }
 
     /// asks for a revalidated file as its record names it before the download is claimed, since
-    /// only an answer with a body needs the claim: an upgrade of a folder of 20,000 unchanged
+    /// only an answer with a body needs the claim. an upgrade of a folder of 20,000 unchanged
     /// files made and undid a claim for each 304.
     ///
     /// # Errors
@@ -1569,9 +1573,10 @@ impl Net {
     }
 
     /// the answer for bytes an earlier run kept, `size` of them under `validators`, that are all
-    /// of the file: opened as a resume opens them, which checks them against their record, and
-    /// put in the cache with no byte more, as one a key came with when the record says so or
-    /// `carried` says the answer that found them whole carried one. a later run would do the same.
+    /// of the file. they are opened as a resume opens them, which checks them against their
+    /// record, and put in the cache with no byte more. the file counts as one a key came with when
+    /// the record says so, or when `carried` says the answer that found them whole carried one. a
+    /// later run would do the same.
     async fn finish_kept(
         &self,
         fetch: &Fetch,
@@ -2058,8 +2063,8 @@ fn describe_response(
     Ok(name)
 }
 
-/// whether `answered`, where a request for `asked` ended, is `asked` with a `/` added, as a
-/// server sends a folder's link without its `/` on to the folder, over https where asked over
+/// whether `answered`, where a request for `asked` ended, is `asked` with a `/` added. a server
+/// sends a folder's link without its `/` on to the folder, over https where it was asked over
 /// http, as most do.
 pub(super) fn slashed(asked: &Url, answered: &Url) -> bool {
     let schemes = (asked.scheme(), answered.scheme());
@@ -2101,7 +2106,7 @@ fn served_name(response: &reqwest::Response, url: &Url) -> Result<Option<String>
 }
 
 /// how an answer identified its bytes. a range continuing kept bytes is of the version its
-/// `If-Range` named, so a validator it leaves off is the one the kept bytes came with: RFC 9110
+/// `If-Range` named, so a validator it leaves off is the one the kept bytes came with. RFC 9110
 /// lets a 206 leave `Last-Modified` off, and some servers leave every one off. a date goes with
 /// the `Last-Modified` it dates.
 fn answered(
@@ -2127,12 +2132,12 @@ fn answered(
     validators
 }
 
-/// the size of the file when an answer says the bytes kept, `received` of them under validators
-/// `kept`, still are all of it: the last of them sent alone, as asked for when the record's stated
-/// `length` says they are all of it, a refusal of the range past bytes of no stated length that
-/// states their size, either of the same version, or the whole file as long as the bytes kept from
-/// a server that ignored the range: of the version `If-Range` named, or under hashes that check
-/// the bytes once they are in, as `hashed` says.
+/// the size of the file when an answer shows that the kept bytes, `received` of them under
+/// validators `kept`, are all of it. a 206 sends their last byte alone, as asked for when the
+/// record's stated `length` says they are all of it. a refusal of the range past them states
+/// their size when no length was stated. both must be of the same version. a 200 sends the whole
+/// file, as long as the kept bytes, from a server that ignored the range. it must be of the
+/// version `If-Range` named, or `hashed` must say hashes check the bytes once they are in.
 fn confirmed(
     status: StatusCode,
     head: &header::HeaderMap,
@@ -2263,11 +2268,11 @@ fn verify(url: &Url, expect: &Expect, stored: &Stored) -> Result<(), Error> {
     Ok(())
 }
 
-/// how a git-lfs pointer starts: the few lines a repository keeps in place of a file git-lfs
-/// stores apart, which a raw link to that file serves.
+/// how a git-lfs pointer starts. a pointer is the few lines a repository keeps in place of a file
+/// git-lfs stores apart, and a raw link to that file serves it.
 const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
-/// files at least this large are never taken for a pointer, which keeps a few hundred bytes, so
-/// the files people mean to download are never read for one.
+/// files at least this large are never taken for a pointer, which is a few hundred bytes. the
+/// files people mean to download are never read for one.
 pub(crate) const LFS_LARGEST: u64 = 1024;
 
 /// whether a small file whose first bytes are `head` is a git-lfs pointer.
@@ -2495,8 +2500,8 @@ fn other_version(kept: &Validators, stated: &Validators) -> bool {
 }
 
 /// the headers that ask for the rest of an earlier download, up to the byte `until` when bytes
-/// past it are kept too, which `If-Range` keeps to the version it came from, or else for the file
-/// only when it changed since `known`.
+/// past it are kept too. `If-Range` keeps the request to the version it came from. without one,
+/// the request asks for the file only when it changed since `known`.
 fn conditions<'a>(
     earlier: Option<&'a (u64, Validators)>,
     until: Option<u64>,

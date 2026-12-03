@@ -47,11 +47,11 @@ def add_scripts(wheel: Path) -> None:
                     added.compress_type = info.compress_type
                     target.writestr(added, data)
                     lines = content.decode("utf-8").splitlines(keepends=True)
-                    at = next((index for index, line in enumerate(lines)
-                               if line.startswith(record.filename + ",")), None)
-                    if at is None:
+                    position = next((index for index, line in enumerate(lines)
+                                     if line.startswith(record.filename + ",")), None)
+                    if position is None:
                         raise ValueError(f"{record.filename} does not list itself")
-                    lines.insert(at, f"{points},sha256={digest},{len(data)}\n")
+                    lines.insert(position, f"{points},sha256={digest},{len(data)}\n")
                     content = "".join(lines).encode("utf-8")
                 target.writestr(info, content)
         os.replace(partial, wheel)

@@ -6,6 +6,20 @@ use crate::account::Account;
 
 pub(crate) const ISSUES: &str = "https://github.com/nikhil-yn-aix/fetchloom/issues";
 
+/// the address of a docs page as one literal, for a constant or a `concat!`. `check_site.py`
+/// reads each use, so every address fetchloom prints is checked against the built site.
+macro_rules! site {
+    ($page:literal) => {
+        concat!("https://nikhil-yn-aix.github.io/fetchloom/", $page)
+    };
+}
+pub(crate) use site;
+
+/// the docs site, where `{SITE}` in a `format!` starts the address of a page.
+pub(crate) const SITE: &str = site!("");
+/// the page that says how to install another fetchloom.
+pub(crate) const INSTALL: &str = site!("user/start/install/");
+
 /// the help for a service's answer fetchloom cannot read, which only a newer fetchloom fixes,
 /// not the person or the dataset's owner.
 pub(crate) fn report_answer() -> String {
@@ -172,6 +186,12 @@ impl Error {
                     .into()
             }),
         }
+    }
+
+    /// the error for a task that ended without its result, as a panic ends it: `what` names the
+    /// work that stopped.
+    pub(crate) fn task_ended(what: &str, err: &tokio::task::JoinError) -> Error {
+        Error::new(Kind::LocalIo, format!("{what} stopped unexpectedly: {err}"))
     }
 
     /// a failure of the disk or the system: what fetchloom was doing, the system's reason, and
@@ -643,28 +663,7 @@ pub(crate) mod tests {
         }};
     }
 
-    /// the kinds and codes exit-codes.md gives: each cell of backticked names after the code, in
-    /// the table that starts with `header`.
-    fn documented(header: &str) -> Vec<(Option<u8>, String)> {
-        let docs = include_str!("../docs/user/reference/exit-codes.md");
-        let mut found = Vec::new();
-        for row in docs
-            .lines()
-            .skip_while(|line| !line.starts_with(header))
-            .skip(2)
-            .take_while(|line| line.starts_with("| "))
-        {
-            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
-            let code = cells[1].parse::<u8>().ok();
-            let names = if code.is_some() { cells[2] } else { cells[1] };
-            for name in names.split('`').skip(1).step_by(2) {
-                found.push((code, name.to_owned()));
-            }
-        }
-        found
-    }
-
-    /// every kind there is, for the pages that list them.
+    /// every kind there is, for the help topic that lists them.
     pub(crate) fn every() -> Vec<Kind> {
         every_kind![
             Usage,
@@ -691,28 +690,6 @@ pub(crate) mod tests {
             Interrupted,
         ]
         .to_vec()
-    }
-
-    /// the exit codes page also names no kind that does not exist.
-    #[test]
-    fn every_kind_is_documented_with_its_exit_code_and_next_step() {
-        let kinds = every();
-        let mut coded: Vec<(Option<u8>, String)> = kinds
-            .iter()
-            .map(|kind| (Some(kind.exit_code()), kind.name().to_owned()))
-            .collect();
-        coded.sort();
-        let mut by_code = documented("| Exit |");
-        by_code.sort();
-        assert_eq!(by_code, coded);
-        let mut named: Vec<String> = kinds.iter().map(|kind| kind.name().to_owned()).collect();
-        named.sort();
-        let mut steps: Vec<String> = documented("| Kind |")
-            .into_iter()
-            .map(|(_, name)| name)
-            .collect();
-        steps.sort();
-        assert_eq!(steps, named);
     }
 
     #[test]

@@ -284,7 +284,7 @@ impl Prefix {
         })
     }
 
-    /// the dataset's files. zero-byte keys ending in `/` mark folders; nonempty ones cannot
+    /// the dataset's files. zero-byte keys ending in `/` mark folders. nonempty ones cannot
     /// name files. keys that merely start with a bare prefix belong to other folders.
     fn files(&self, mut objects: Vec<Object>) -> Result<Vec<Remote>, Error> {
         let remote = |object: Object, path: &str| Remote {

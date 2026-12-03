@@ -6,7 +6,6 @@ import hashlib
 import importlib.util
 import io
 import json
-from pathlib import Path
 import re
 import shutil
 import struct
@@ -14,11 +13,20 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import build_site
-from build_site import add_head, add_home, add_icons, add_mermaid, add_pin, export_agents, page_url
 import check_site
+from build_site import (
+    add_head,
+    add_home,
+    add_icons,
+    add_mermaid,
+    add_pin,
+    export_agents,
+    page_url,
+)
 
 PAGES = "https://nikhil-yn-aix.github.io/fetchloom/"
 
@@ -123,8 +131,9 @@ class Mermaid(Folder):
 
 
 class Pin(Folder):
-    # the 16 pixel drawing: the needle's sides a quarter pixel either side of x + y = 16, narrowing
-    # to its point over the last 4.5, and the head 6 pixels across on whole pixels
+    # the 16 pixel drawing: the needle's sides a quarter pixel either side of the diagonal where x
+    # plus y is 16, narrowing to its point over the last 4.5, and the head 6 pixels across on whole
+    # pixels
     SIXTEEN = ("M12.312 4.312L4.994 11.631L1.5 14.5L4.369 11.006L11.688 3.688z"
                "M9 4a3 3 0 1 1 6 0a3 3 0 1 1 -6 0z")
 
@@ -167,7 +176,7 @@ class Pin(Folder):
                 # a needle that went round against its head would cut itself out of the head
                 turn = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(needle, needle[1:] + needle[:1]))
                 self.assertGreater(turn, 0)
-                # the needle's line, x + y = 16, runs through the middle of each pixel it crosses
+                # the needle's line, where x plus y is 16, runs through the middle of each pixel it crosses
                 self.assertEqual((sum(drawing.head), sum(drawing.point)), (16, 16))
         for drawing in (build_site.SIXTEEN, build_site.THIRTY_TWO):
             (x, y), radius = drawing.head, drawing.radius
@@ -392,11 +401,13 @@ class BuiltSite(Folder):
         self.write(root / "docs/user/commands/add.md")
         self.write(root / "docs/user/commands/sync.md")
         self.write(root / "docs/user/commands/README.md")
-        self.write(root / "src/cli/args.rs", 'const SITE: &str = "https://nikhil-yn-aix.github.io/fetchloom/";\n'
+        self.write(root / "src/error.rs", 'macro_rules! site { ($page:literal) => { concat!("https://nikhil-yn-aix.github.io/fetchloom/", $page) }; }\n'
+                                          'const GUIDE: &str = site!("user/guides/clusters/");')
+        self.write(root / "src/cli/args.rs", 'use crate::error::{SITE, site};\n'
                                              'format!("{SITE}user/commands/"); format!("{SITE}user/commands/{name}/");\n'
                                              'format!("docs: {SITE}\\nreport a bug: {}", ISSUES)')
         self.write(root / "src/source/gitlab.rs", 'const SITE: &str = "https://gitlab.com";\nformat!("{SITE}/api/v4/projects")')
-        self.write(root / "src/place.rs", '"see https://nikhil-yn-aix.github.io/fetchloom/user/guides/clusters/".to_owned()')
+        self.write(root / "src/place.rs", 'format!("see {}", site!("user/guides/private-cloud-storage/#private-google-drive-files"))')
         self.write(root / "docs/user/commands/global-options.md")
         self.write(root / "tests/cli/snapshots/help.snap",
                    "docs: https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-s3-buckets.\n")
@@ -409,6 +420,7 @@ class BuiltSite(Folder):
             "https://nikhil-yn-aix.github.io/fetchloom/user/commands/add/",
             "https://nikhil-yn-aix.github.io/fetchloom/user/commands/sync/",
             "https://nikhil-yn-aix.github.io/fetchloom/user/guides/clusters/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-google-drive-files",
             "https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-s3-buckets",
             "https://nikhil-yn-aix.github.io/fetchloom/user/start/install/",
             "https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-helper/",

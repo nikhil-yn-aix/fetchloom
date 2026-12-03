@@ -257,7 +257,7 @@ impl Loop<'_> {
             .collect();
         let help = format!(
             "no link fetches an import, so going online does not help: copy its files from the folder they came from to {folder} by hand, then run `{}`, or sync with `--mirror <folder>` naming a folder mirror that holds them",
-            crate::cli::project::command("sync")
+            crate::suggested::command("sync")
         );
         // going online supplies no import, so the run fails as it does online
         Error::new(elsewhere.kind, elsewhere.message)

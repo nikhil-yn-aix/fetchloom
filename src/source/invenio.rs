@@ -1,7 +1,7 @@
 //! invenioRDM records, on zenodo.org or on any other install: a record's files by its id, listed
 //! from the install's records api with the size and MD5 it states for each. zenodo.org answers
 //! that api in an older form of its own, whose license ids, as `cc-zero`, data.lock has always
-//! recorded, so its records are read in that form; every other install answers in invenioRDM's.
+//! recorded, so its records are read in that form. every other install answers in invenioRDM's.
 //! a link or a DOI that leads to a record page of another install is known by one request for
 //! the record at that origin.
 
@@ -116,8 +116,8 @@ impl Record {
     }
 
     /// the record a link on another https host may name, which only its install's answer can
-    /// confirm: a record's page, `/records/<id>`, or the page of a DOI the install registered,
-    /// `/doi/<doi>`, whose suffix is then the record's id; with that DOI.
+    /// confirm. the link is a record's page, `/records/<id>`, or the page of a DOI the install
+    /// registered, `/doi/<doi>`, whose suffix is then the record's id. it also gives that DOI.
     pub(super) fn behind(url: &Url) -> Option<(Record, Option<String>)> {
         let name = url.host_str()?;
         if url.scheme() != "https" || matches!(name, "zenodo.org" | "www.zenodo.org") {
@@ -200,10 +200,11 @@ impl Record {
         })
     }
 
-    /// the listing of the record this candidate names when its install's answer, to one request
-    /// for the record at its origin, is an invenioRDM record of that id, or the newest version an
-    /// id of every version redirects to, and of `doi`, where a DOI's page named it; none for
-    /// another answer. a refusal names the key that may lift it.
+    /// the listing of the record this candidate names. it needs its install's answer to one
+    /// request for the record at its origin to be an invenioRDM record of that id. an answer that
+    /// is the newest version an id of every version redirects to counts too. where a DOI's page
+    /// named the record, the answer must also be a record of `doi`. none for another answer. a
+    /// refusal names the key that may lift it.
     pub(super) async fn recognized(
         &self,
         api: &impl Api,

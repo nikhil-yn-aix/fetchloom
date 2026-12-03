@@ -54,13 +54,13 @@ pub(crate) use git::Blob;
 pub(crate) use git::is_unserved;
 pub(crate) use github::PRIVATE_LFS;
 
-/// about the memory one listed file takes while a run works, from its listing to its placing,
-/// which sizes the most files a dataset may list from the memory a run may use.
+/// about the memory one listed file takes while a run works, from its listing to its placing.
+/// it turns the memory a run may use into the most files a dataset may list.
 pub(crate) const PER_FILE: u64 = 2 << 10;
 
-/// the pages of one listing, named by a token, a link or a number. a page named again, more pages
-/// than its most files need, or a long run of pages that bring nothing new is refused, in one
-/// wording every source's error carries.
+/// the pages of one listing, each named by a token, a link or a number. a page named twice, more
+/// pages than the most files need, and a long run of pages with nothing new are refused. every
+/// source's error words them the same way.
 pub(crate) struct Pages<K> {
     asked: HashSet<K>,
     most: usize,
@@ -85,8 +85,8 @@ impl<K: Eq + std::hash::Hash> Pages<K> {
         }
     }
 
-    /// the pages of a listing of at most `most` files that follows each page's token, whose first
-    /// page, which no token names, is asked for before the guard hears of the next.
+    /// the pages of a listing of at most `most` files that follows each page's token. no token
+    /// names the first page, so it is asked for before the guard hears of the next.
     fn after_first(most: usize) -> Pages<K> {
         Pages {
             held: Some(0),
@@ -94,15 +94,15 @@ impl<K: Eq + std::hash::Hash> Pages<K> {
         }
     }
 
-    /// starts another chain of pages, as a walk does for each folder it lists: an empty folder
-    /// is one page with nothing in it and no next, which leaves no listing broken.
+    /// starts another chain of pages, as a walk does for each folder it lists. an empty folder
+    /// is one page with nothing in it and no next, which does not make the listing broken.
     pub(crate) fn begin(&mut self) {
         self.held = None;
         self.idle = 0;
     }
 
-    /// counts the page `key` names before it is asked for, the listing holding `entries` from
-    /// the pages before it, or says why it is not.
+    /// counts the page `key` names before it is asked for. `entries` is how many the listing
+    /// holds from the pages before it. the error says why the page is refused.
     pub(crate) fn next(&mut self, key: K, entries: usize) -> Result<(), String> {
         if let Some(held) = self.held {
             self.idle = if entries > held { 0 } else { self.idle + 1 };
@@ -127,8 +127,8 @@ impl<K: Eq + std::hash::Hash> Pages<K> {
     }
 }
 
-/// the error for `subject`, a dataset that lists more than the `most` files a run allows, with
-/// `instead` saying how to need fewer.
+/// the error for `subject` listing more than the `most` files a run allows. `instead` says how
+/// to need fewer.
 pub(crate) fn too_many(subject: impl fmt::Display, most: usize, instead: &str) -> Error {
     Error::new(
         Kind::SourceInvalid,
@@ -142,9 +142,9 @@ pub(crate) fn too_many(subject: impl fmt::Display, most: usize, instead: &str) -
     ))
 }
 
-/// the environment a source reads to tell whether its requests go signed in. unit tests read the
-/// variables their own thread sets in `TEST_VARIABLES`, none unless one does, so a key saved on
-/// the machine running them changes nothing.
+/// reads the environment variable a source checks to tell whether its requests go signed in. unit
+/// tests read only the variables their own thread sets in `TEST_VARIABLES`, so a key saved on the
+/// machine running them changes nothing.
 fn env(name: &str) -> Option<OsString> {
     #[cfg(test)]
     {
@@ -207,7 +207,7 @@ pub(crate) enum Reference {
     Folder(folder::Folder),
     /// a dataset of a semantic scholar release, at that release or the newest.
     S2Dataset(s2::Dataset),
-    /// files imported from a machine with `fetchloom add <path>`, which no source lists: data.lock
+    /// files imported from a machine with `fetchloom add <path>`, which no source lists. data.lock
     /// pins their bytes, never where they were.
     Local,
 }
@@ -218,8 +218,8 @@ pub(crate) struct Parsed {
     pub(crate) reference: Reference,
     pub(crate) file: Option<String>,
     pub(crate) folder: Option<String>,
-    /// the key of a value granting access, such as a token, that the reference's link carried,
-    /// even where the source's own reference leaves the value out.
+    /// the key of a token or other access value the pasted link carried. it is kept even where
+    /// the source's own reference leaves the value out.
     pub(crate) secret: Option<String>,
 }
 
@@ -234,8 +234,8 @@ impl Parsed {
         file.chain(folder).collect()
     }
 
-    /// refuses a link that carries a value granting access, such as a token or a presigned link's
-    /// signature: data.toml keeps a reference as written, data.lock copies it, and git shares both.
+    /// refuses a link that carries a token or a presigned link's signature. data.toml keeps a
+    /// reference as written, data.lock copies it, and git shares both.
     pub(crate) fn check_shareable(&self) -> Result<(), Error> {
         let Some(key) = &self.secret else {
             return Ok(());
@@ -264,8 +264,8 @@ impl Parsed {
     }
 }
 
-/// how to read a link to a dataverse installation's api without the key it carries: a key saved
-/// for the installation goes with each request to it.
+/// the help for a link to a dataverse installation's api that carries a key. a key saved for the
+/// installation goes with each request to it, so the link can leave the key out.
 fn signing_in(url: &Url) -> Option<String> {
     let host = crate::auth::installation(url)?;
     let command = crate::auth::site::key_command(&host, &crate::account::DATAVERSE_KEY);
@@ -291,16 +291,17 @@ pub(crate) struct Listing {
     /// the folders listed when only those were, as [`Glob::scope`] writes them: `sub-*/anat` stands
     /// for each folder it matches and an empty one for the top's files. empty for a whole listing.
     pub(crate) within: Vec<String>,
-    /// about how many bytes each file is, by its path, whose size a folder listing gives only
-    /// rounded to a unit, as apache's `1.3M`: what plans its download, binding none of its bytes.
+    /// about how many bytes each file is, by its path, for a folder listing that gives sizes only
+    /// rounded to a unit, as apache's `1.3M`. it plans the download and binds none of its bytes.
     /// none where the listing rounds no size.
     pub(crate) rounded: Option<HashMap<String, u64>>,
 }
 
 impl Listing {
-    /// the title a generated name may come from. a hugging face repository is known by its id,
-    /// such as `multi_nli`, more than by its card's title, and a release by its repository, as
-    /// `ripgrep`, since its title is often its tag alone, so their names come from the reference.
+    /// the title a generated name may come from, if any. a hugging face repository is known by
+    /// its id, such as `multi_nli`, more than by its card's title. a release is known by its
+    /// repository, as `ripgrep`, since its title is often its tag alone. their names come from
+    /// the reference instead.
     pub(crate) fn naming_title(&self) -> Option<&str> {
         match self.resolved {
             Reference::HuggingFace(_)
@@ -314,11 +315,11 @@ impl Listing {
     }
 
     /// whether a generated name may come from the one file the listing holds. a paper is known by
-    /// its title, and its file only by an id, as `1706.03762v7.pdf`; an arXiv month and a
-    /// semantic scholar dataset by their reference, and their files by ids and times; a dandiset
-    /// by its title, its files by subject, as `sub-RAT123.nwb`; a bucket's folder, a repository's
-    /// and a web server's by their path, since folders often hold objects of one name, as
-    /// `part_0000.gz`.
+    /// its title and its file only by an id, as `1706.03762v7.pdf`. an arXiv month and a semantic
+    /// scholar dataset are known by their reference and their files by ids and times. a dandiset
+    /// is known by its title and its files by subject, as `sub-RAT123.nwb`. a bucket's folder, a
+    /// repository's and a web server's are known by their path, since folders often hold objects
+    /// of one name, as `part_0000.gz`.
     pub(crate) fn names_its_file(&self) -> bool {
         match &self.resolved {
             Reference::Arxiv(_)
@@ -334,11 +335,12 @@ impl Listing {
         }
     }
 
-    /// whether the file at `path` stays out of a dataset unless a select pattern keeps it: git's
-    /// own files, which tell git, git-annex or a repository's host how to store, ignore or build
-    /// the files and hold no data. that is the `.gitattributes` of a hugging face, openneuro,
-    /// github or gitlab repository, the `.gitignore` of a github or gitlab one, and at its top
-    /// folder its `.gitmodules`, `.gitlab-ci.yml` and what `.github/` and `.gitlab/` hold.
+    /// whether the file at `path` stays out of a dataset unless a select pattern keeps it. these
+    /// are git's own files, which tell git, git-annex or a repository's host how to store, ignore
+    /// or build the files and hold no data. they are the `.gitattributes` of a hugging face,
+    /// openneuro, github or gitlab repository, the `.gitignore` of a github or gitlab one, and,
+    /// at a folder's top, its `.gitmodules`, `.gitlab-ci.yml` and what `.github/` and `.gitlab/`
+    /// hold.
     pub(crate) fn kept_only_if_selected(&self, path: &str) -> bool {
         match &self.resolved {
             Reference::HuggingFace(_) | Reference::OpenNeuro(_) => {
@@ -364,8 +366,8 @@ impl Listing {
             .chain(self.unavailable.iter().map(|entry| entry.path.as_str()))
     }
 
-    /// what the listing says of `remote`'s size that binds no download: a web server's folder
-    /// listing states a size as the file was when it listed it, in bytes or rounded.
+    /// what the listing says about `remote`'s size without binding a download. a web server's
+    /// folder listing states a size as the file was when it listed it, in bytes or rounded.
     pub(crate) fn listed(&self, remote: &Remote) -> crate::net::Listed {
         let about = || self.rounded.as_ref()?.get(&remote.path).copied();
         match (&self.resolved, remote.size) {
@@ -425,15 +427,15 @@ pub(crate) struct Remote {
     pub(crate) url: Url,
     /// the path is only a guess from the link, and the name the server sends replaces it.
     pub(crate) named_by_server: bool,
-    /// the `ETag` the listing gives, as the service sends it with the bytes: a relock reuses an
+    /// the `ETag` the listing gives, as the service sends it with the bytes. a relock reuses an
     /// earlier download of the link while the listing gives the `ETag` and size the cache recorded.
     pub(crate) etag: Option<String>,
-    /// the file's blob in the git repository it is listed from, which a relock takes from the
+    /// the file's blob in the git repository it is listed from. a relock takes the file from the
     /// cache while an earlier download's bytes there are that blob.
     pub(crate) blob: Option<Blob>,
 }
 
-/// the prefixes [`Reference::parse`] reads before a `:`, which a guess at a typo picks from.
+/// the prefixes [`Reference::parse`] reads before a `:`. a guess at a typo picks from them.
 pub(crate) const SCHEMES: [&str; 26] = [
     "http",
     "https",
@@ -571,8 +573,8 @@ impl Reference {
         }
     }
 
-    /// the host of the origin this reference names, with its port when that is not https's own,
-    /// as a key for it is saved: a host a person or a project's data.toml chose.
+    /// the host of the origin this reference names, with its port unless that is https's own. a
+    /// key saved for it uses that name. the host is one a person or a project's data.toml chose.
     pub(crate) fn chosen_host(&self) -> Option<String> {
         let url::Origin::Tuple(_, host, port) = self.written_origin()? else {
             return None;
@@ -606,9 +608,9 @@ impl Reference {
         }
     }
 
-    /// whether `before`, a reference as data.toml wrote it, names the dataset `now` names at a
-    /// version `now` leaves out, as `kaggle:uciml/iris@2` does `kaggle:uciml/iris`. a source with
-    /// versions writes one after `@`, while an `@` in a link or a bucket's key names other data.
+    /// whether `before`, a reference as data.toml wrote it, is `now` plus a version, as
+    /// `kaggle:uciml/iris@2` is `kaggle:uciml/iris`. a source with versions writes one after `@`,
+    /// while an `@` in a link or a bucket's key names other data.
     pub(crate) fn version_left_out(before: &str, now: &str) -> bool {
         if before == now {
             return false;
@@ -652,8 +654,8 @@ impl Reference {
         }
     }
 
-    /// this reference as a dataset that keeps the web page its link answers with, as `page`
-    /// says, reads it: a folder's link is then the plain link it is.
+    /// this reference as a dataset that keeps the web page its link answers with, when `page` is
+    /// true. a folder's link is then the plain link it is.
     pub(crate) fn taking_page(self, page: bool) -> Reference {
         match self {
             Reference::Folder(folder) if page => Reference::Url(folder.link().clone()),
@@ -671,8 +673,8 @@ impl Reference {
         }
     }
 
-    /// [`Reference::shown`] with a full commit cut to its first 7 digits, as git shows one; data.lock
-    /// keeps it whole.
+    /// [`Reference::shown`] with a full commit cut to its first 7 digits, as git shows one.
+    /// data.lock keeps it whole.
     pub(crate) fn shown_short(&self) -> String {
         if let Reference::GitFolder(folder) = self {
             return folder.shown_short();
@@ -702,8 +704,8 @@ impl Reference {
         self.resolve_within(api, select, &[]).await
     }
 
-    /// [`Reference::resolve_in`], listing no folder of a web server an `exclude` pattern leaves
-    /// out whole.
+    /// [`Reference::resolve_in`], also skipping each web server folder that an `exclude` pattern
+    /// leaves out whole.
     pub(crate) async fn resolve_within(
         &self,
         api: &impl Api,
@@ -760,8 +762,8 @@ impl Reference {
     }
 
     /// the version its source names as the newest of the record this reference pins one version
-    /// of: zenodo's and other invenioRDM installs' records by their `versions/latest` answer, and
-    /// dryad, figshare and dataverse datasets by what each lists without the version. none for a
+    /// of. zenodo's and other invenioRDM installs' records answer at `versions/latest`. dryad,
+    /// figshare and dataverse datasets are asked what each lists without the version. none for a
     /// reference that pins no version of such a record.
     pub(crate) async fn newest_version(&self, api: &impl Api) -> Option<Result<Reference, Error>> {
         match self {
@@ -798,8 +800,8 @@ impl Reference {
     }
 
     /// asks this reference's own source, which may ask only the origins its descriptor names. a
-    /// link to a record's page on an invenioRDM install is that record once one request for it
-    /// there says so, and otherwise the plain link or the folder it is.
+    /// link to a record's page on an invenioRDM install is that record once one request there
+    /// confirms it. otherwise it is the plain link or the folder it is.
     async fn resolve_direct(
         &self,
         api: &impl Api,
@@ -931,9 +933,9 @@ pub(crate) fn byline(authors: &[String], year: Option<&str>) -> Option<String> {
     })
 }
 
-/// what data.lock pins of the dataset at `resolved`, pinned whole with the files at `paths`, where
-/// its source may list it in one query: an openneuro snapshot of at most 20,000 files; none for
-/// any other.
+/// the pin data.lock keeps for the dataset at `resolved` with the files at `paths`, as a whole,
+/// when its source can list it in one query. that is an openneuro snapshot of at most 20,000
+/// files. none for any other.
 pub(crate) fn one_query_pin<'a>(
     resolved: &str,
     paths: impl ExactSizeIterator<Item = &'a str>,
@@ -983,8 +985,8 @@ pub(crate) fn fetch_plan(url: &Url) -> Fetch {
     }
 }
 
-/// a file of a source's dataset whose download link the source gives only for a while, as
-/// semantic scholar's, by the stable link data.lock keeps: the request for a fresh link to it.
+/// the request for a fresh link to a file whose download link its source gives only for a while,
+/// as semantic scholar's. `url` is the stable link data.lock keeps.
 fn relink(url: &Url) -> Option<Box<dyn net::Relink>> {
     s2::relink(url)
         .filter(|relink| access::S2.api.holds(net::Relink::asked(relink), None))
@@ -997,7 +999,8 @@ fn link_expired(link: &Url, now: std::time::SystemTime) -> bool {
 }
 
 /// whether the source behind `url` may send the file wrapped in a zip, `train.csv` as
-/// `train.csv.zip`, as kaggle does with large competition files, so its listed size binds nothing.
+/// `train.csv.zip`, as kaggle does with large competition files. its listed size then binds
+/// nothing.
 pub(crate) fn may_wrap(url: &Url) -> bool {
     kaggle::may_wrap(url)
 }
@@ -1044,8 +1047,8 @@ impl Reference {
     }
 }
 
-/// the name requests to `host` are paced and counted under: the host, or for hosts whose source
-/// limits them together, as arXiv's terms do its hosts, the name they share.
+/// the name requests to `host` are paced and counted under. it is the host, or a shared name for
+/// hosts whose source limits them together, as arXiv's terms do.
 pub(crate) fn paced_as(host: &str) -> String {
     access::paced_as(host).map_or_else(|| host.to_owned(), str::to_owned)
 }
@@ -1194,8 +1197,9 @@ fn plain_url(text: &str) -> Result<Url, Error> {
     Ok(url)
 }
 
-/// a pasted link to a page of a repository whose links name no single file: the dataset the
-/// page shows, and the folder inside it a link to one names, as a GEO folder's does.
+/// reads a pasted link to a page of a repository whose links name no single file. it gives the
+/// dataset the page shows and, where the link names a folder inside it, as a GEO folder's does,
+/// that folder.
 fn repository_link(url: &Url) -> Option<(Reference, Option<String>)> {
     let whole = |reference| (reference, None);
     dryad::Dataset::from_link(url)
@@ -1227,8 +1231,8 @@ fn repository_link(url: &Url) -> Option<(Reference, Option<String>)> {
         .or_else(|| ia::Item::from_link(url).map(|item| whole(Reference::InternetArchive(item))))
 }
 
-/// repository file pages have a stable raw endpoint, unlike their HTML view: github's, and on
-/// any gitlab server, a page its `/-/blob/` names.
+/// the raw link of a repository file page, whose raw endpoint is stable unlike its HTML view. it
+/// reads github's pages and, on any gitlab server, a page its `/-/blob/` names.
 fn raw_link(url: &Url) -> Option<Url> {
     let parts: Vec<_> = url.path_segments()?.collect();
     if parts.last().is_none_or(|part| part.is_empty()) {
@@ -1259,8 +1263,8 @@ fn raw_link(url: &Url) -> Option<Url> {
     Some(raw)
 }
 
-/// a rate limit that stopped a request to `url` that went with no key, in the words of the source
-/// whose host limits such requests: the key that lifts it.
+/// the error for a rate limit that stopped a request to `url` sent with no key. the source whose
+/// host limits such requests words it, and it names the key that lifts the limit.
 fn keyless_limit(url: &Url, error: Error) -> Error {
     match github::keyless_limit(url) {
         Some(limited) => limited.detail(error.message),
@@ -1268,8 +1272,8 @@ fn keyless_limit(url: &Url, error: Error) -> Error {
     }
 }
 
-/// what to do about the git-lfs pointer `url` answered with: a private github repository's file
-/// cannot be downloaded, and a raw repository link's is served at [`lfs_link`].
+/// the help for the git-lfs pointer `url` answered with. a private github repository's file
+/// cannot be downloaded, and a raw repository link's file is served at [`lfs_link`].
 fn lfs_help(url: &Url) -> Option<String> {
     github::lfs_help(url).or_else(|| {
         lfs_link(url).map(|link| {
@@ -1278,9 +1282,9 @@ fn lfs_help(url: &Url) -> Option<String> {
     })
 }
 
-/// the link that serves the file git-lfs keeps for a raw repository link: github's media host,
-/// or the api of the gitlab server the link is on, asked for the file. it leaves out the link's
-/// query, which may hold a token.
+/// the link that serves the file git-lfs keeps for a raw repository link. it is github's media
+/// host or, for gitlab, the api of the server the link is on. it leaves out the link's query,
+/// which may hold a token.
 fn lfs_link(url: &Url) -> Option<String> {
     if url.host_str()? == "raw.githubusercontent.com" {
         return Some(format!(
@@ -1340,10 +1344,10 @@ fn single(url: &Url) -> Listing {
     }
 }
 
-/// a listing is hostile input: every path must stay inside the dataset and appear once, every
-/// file's link must point where its source's files come from, and it holds at most `most` files.
-/// one of only its readme and git files is told, since its data has usually moved elsewhere. its
-/// title loses the spaces around it.
+/// checks a listing as hostile input. every path must stay inside the dataset and appear once,
+/// every file's link must point where its source's files come from, and it holds at most `most`
+/// files. a listing of only a readme and git files gets a warning, since its data has usually
+/// moved elsewhere. the title loses the spaces around it.
 fn check(reference: &Reference, mut listing: Listing, most: usize) -> Result<Listing, Error> {
     listing.title = listing
         .title
@@ -1415,8 +1419,8 @@ pub(crate) fn invalid(subject: impl fmt::Display, reason: &str) -> Error {
     .help(crate::error::report_answer())
 }
 
-/// the error for a file or folder `reference` lists at `path`, a name fetchloom refuses
-/// `because` of what it holds, which only the dataset's owner can change.
+/// the error for a file or folder `reference` lists at `path`, whose name fetchloom refuses
+/// `because` of what it holds. only the dataset's owner can rename it.
 fn refused_name(reference: &str, path: &str, because: &str) -> Error {
     Error::new(
         Kind::SourceInvalid,
@@ -1445,8 +1449,8 @@ fn is_about(path: &str) -> bool {
             })
 }
 
-/// what to do about an id its source does not have, as a project or a command line gives ids.
-/// `get`, which keeps no project, words its own.
+/// the help for an id its source does not have, as a project or a command line gives ids. `get`
+/// keeps no project, so it words its own.
 pub(crate) const UNKNOWN_HELP: &str = "check the id in a browser, then fix it on the command line or as ref in data.toml. a dataset that was removed cannot be fetched";
 
 /// reads a JSON answer from a source's API. a missing dataset and a refusal become errors that
@@ -1499,6 +1503,7 @@ pub(crate) fn refused(host: &str, reference: &str) -> Error {
         None => error.help("if the dataset is private or restricted, ask its owner for a public link"),
     }
 }
+
 /// sites people call by another name than their prefix, as `huggingface` for `hf`.
 const SITE_NAMES: [(&str, &str); 3] = [
     ("huggingface", "hf"),
@@ -1507,7 +1512,7 @@ const SITE_NAMES: [(&str, &str); 3] = [
 ];
 
 /// the prefix a person meant by `scheme` when it is a site's name, or one typo from one, as
-/// `hugging-face` and `hugingface` are; letters alone count, whatever their case.
+/// `hugging-face` and `hugingface` are. letters alone count, whatever their case.
 fn site_named(scheme: &str) -> Option<&'static str> {
     let word: String = scheme
         .chars()
@@ -1531,8 +1536,8 @@ fn unknown(text: &str) -> Error {
         .help("use a name to search for, the link of the dataset's page, such as https://huggingface.co/datasets/scikit-learn/iris, a DOI, or an id such as kaggle:uciml/iris")
 }
 
-/// the error for an sftp link, an account on a server rather than published data: a tool that
-/// logs in there copies the files, and the copy is added by its path.
+/// the error for an sftp link, which names an account on a server rather than published data. a
+/// tool that logs in there copies the files, and the copy is added by its path.
 fn sftp(text: &str) -> Error {
     let text = crate::shown::mask_typed(text);
     Error::new(
@@ -1549,8 +1554,9 @@ pub(crate) fn is_sftp(text: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("sftp"))
 }
 
-/// how to get what an sftp link names: a copy made with a tool that speaks sftp, added by its
-/// path, in place of `entry`, the dataset whose data.toml entry holds the link, if one does.
+/// how to get what an sftp link names: copy it with a tool that speaks sftp and add the copy by
+/// its path. `entry` is the dataset whose data.toml entry holds the link, if one does, and the
+/// copy takes its place.
 pub(crate) fn sftp_help(entry: Option<&str>) -> String {
     let copy = "copy the file or folder with sftp or rclone";
     match entry {

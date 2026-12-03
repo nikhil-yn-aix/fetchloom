@@ -1142,7 +1142,7 @@ fn needed_focused(
             let here = format!("`{}`", crate::suggested::command("lock"));
             let there = format!(
                 "`fetchloom -C {} lock`",
-                super::shell_word(&project.root.to_string_lossy())
+                crate::suggested::shell_word(&project.root.to_string_lossy())
             );
             let help = match err.help.as_deref() {
                 Some(help) if help == lock::recovery() => {

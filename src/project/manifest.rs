@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use toml_edit::{Document, Item, Key, TableLike};
 
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, site};
 use crate::glob::{self, Glob};
 use crate::name;
 
@@ -27,8 +27,6 @@ pub(crate) use plain::{held, kept, parse_weight, plain_weight, read_plain};
 use plain::{implied, light_weight, plain_count, private, read_counted};
 
 pub(crate) const FILE: &str = "data.toml";
-/// the page that says how to install another fetchloom.
-pub(crate) const INSTALL: &str = "https://nikhil-yn-aix.github.io/fetchloom/user/start/install/";
 /// the data folder of a project whose data.toml names none.
 pub(crate) const DATA_DIR: &str = "data";
 /// the `path` that puts a dataset's files straight in the data folder.
@@ -889,7 +887,10 @@ pub(crate) fn folder(written: &str, key: &str) -> Result<String, (String, String
             &format!(
                 "fetchloom does not expand ~ or $NAME, and the folder is always inside {inside}"
             ),
-            "to keep data on a scratch disk, make the data folder a link to a folder there and run `fetchloom settings set data_links <that folder>`, then set FETCHLOOM_CACHE to a folder on the same disk, so files are linked rather than copied. see https://nikhil-yn-aix.github.io/fetchloom/user/guides/clusters/#keep-the-project-and-the-cache-on-one-drive",
+            concat!(
+                "to keep data on a scratch disk, make the data folder a link to a folder there and run `fetchloom settings set data_links <that folder>`, then set FETCHLOOM_CACHE to a folder on the same disk, so files are linked rather than copied. see ",
+                site!("user/guides/clusters/#keep-the-project-and-the-cache-on-one-drive")
+            ),
         );
     }
     if text == DATA_FOLDER_ITSELF {

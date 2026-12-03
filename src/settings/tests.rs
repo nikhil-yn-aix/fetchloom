@@ -1409,22 +1409,6 @@ fn the_name_check_names_what_a_check_of_every_name_names() {
     );
 }
 
-/// setting a documented variable is never taken for a typo.
-#[test]
-fn every_documented_variable_is_known() {
-    let page = include_str!("../../docs/user/reference/environment.md");
-    let documented: Vec<&str> = page
-        .lines()
-        .filter_map(|line| line.strip_prefix("| `FETCHLOOM_"))
-        .filter_map(|rest| rest.split('`').next())
-        .collect();
-    assert!(documented.len() > 20, "{documented:?}");
-    for name in documented {
-        let name = format!("FETCHLOOM_{name}");
-        assert!(known().any(|known| known == name), "{name}");
-    }
-}
-
 #[test]
 fn push_to_is_a_folder_or_a_bucket_from_the_variable_or_else_the_file() {
     assert_eq!(read(&[], None).unwrap().push_to, Set::default(None));

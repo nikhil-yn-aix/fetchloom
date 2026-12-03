@@ -60,8 +60,9 @@ struct Walk {
     most: usize,
 }
 
-/// folder `item`, whose page drive `refused` to anyone with its link: listed through drive's api
-/// when the network may send it a token, else the refusal, saying what would let it.
+/// lists the folder `item`, whose page drive `refused` to anyone with its link. it goes through
+/// drive's api when the network may send it a token, else the result is the refusal, saying what
+/// would let it.
 pub(super) async fn refused(item: &Item, api: &impl Api, refused: Error) -> Result<Listing, Error> {
     match api.drive_refused(&item.id).await? {
         Private::Ready => list(item, api).await,
@@ -70,7 +71,7 @@ pub(super) async fn refused(item: &Item, api: &impl Api, refused: Error) -> Resu
     }
 }
 
-/// what an open link names, once drive `refused` to say to anyone with the link: drive's api
+/// what an open link names, once drive `refused` to say to anyone with the link. drive's api
 /// tells whether it is a folder, to list, or a file, whose download names it.
 pub(super) async fn opened(item: &Item, api: &impl Api, refused: Error) -> Result<Listing, Error> {
     match api.drive_refused(&item.id).await? {
@@ -96,8 +97,8 @@ pub(super) async fn opened(item: &Item, api: &impl Api, refused: Error) -> Resul
 }
 
 /// learns what listed folder `root` holds, so drive's api may be asked for those items with the
-/// token: from its page first, then from drive's api once that page refused. a listed file, or an
-/// empty folder, holds nothing to learn.
+/// token. it reads the folder's page first, then drive's api once that page refused. a listed
+/// file, or an empty folder, holds nothing to learn.
 ///
 /// # Errors
 ///
@@ -223,9 +224,9 @@ pub(super) async fn list_at_most(
     })
 }
 
-/// lists the folders `walk` queues, the first page of up to `window` at once, reading them in the
-/// order it asked and each folder's later pages in its turn, so it refuses and stops at what the
-/// walk one page at a time does.
+/// lists the folders `walk` queues, the first page of up to `window` at once. it reads them in
+/// the order it asked and each folder's later pages in its turn, so it refuses and stops at what
+/// the walk one page at a time does.
 async fn together(
     item: &Item,
     api: &impl Api,

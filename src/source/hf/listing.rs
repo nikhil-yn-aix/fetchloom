@@ -388,8 +388,8 @@ mod tests {
         );
     }
 
-    /// `hf:org/name` names a dataset, so a model of that name is pointed at by its own id, whether
-    /// the hub hid the dataset from nobody (401) or from a key (404).
+    /// `hf:org/name` names a dataset, so when the hub does not show it (401 or 404) and a model of
+    /// that name exists, the error points to the model by its own id.
     #[test]
     fn a_dataset_the_hub_does_not_show_points_to_a_model_of_its_name() {
         let revision = format!("datasets/prajjwal1/bert-tiny/revision/main?{EXPAND}");

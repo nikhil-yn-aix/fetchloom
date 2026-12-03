@@ -1,5 +1,6 @@
 """release gates, checksums and provenance, using the step each workflow actually runs."""
 
+import fnmatch
 import hashlib
 import os
 import shlex
@@ -8,9 +9,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = [("publish.yml", ".whl", 6), ("pages.yml", ".deb", 2)]
@@ -142,8 +143,6 @@ class ReleaseChecks(unittest.TestCase):
 
 class ReleaseChecksums(unittest.TestCase):
     def test_sha256sums_lists_every_kind_of_release_file(self):
-        import fnmatch
-
         text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         lines = [line.strip() for line in text.splitlines() if line.strip().startswith("sha256sum -- ")]
         self.assertEqual(len(lines), 1, "release.yml must write SHA256SUMS once")
@@ -157,8 +156,6 @@ class ReleaseChecksums(unittest.TestCase):
 
 class ThirdPartyLicenses(unittest.TestCase):
     def test_the_notices_accept_exactly_the_licenses_deny_allows(self):
-        import tomllib
-
         allowed = tomllib.loads((ROOT / ".config/deny.toml").read_text(encoding="utf-8"))["licenses"]["allow"]
         accepted = tomllib.loads((ROOT / ".config/about.toml").read_text(encoding="utf-8"))["accepted"]
         self.assertEqual(sorted(accepted), sorted(allowed))

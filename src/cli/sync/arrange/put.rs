@@ -342,7 +342,10 @@ mod tests {
             options.read(true);
             // windows sets a read-only file's times through a handle that may write attributes
             #[cfg(windows)]
-            std::os::windows::fs::OpenOptionsExt::access_mode(&mut options, 0x100);
+            std::os::windows::fs::OpenOptionsExt::access_mode(
+                &mut options,
+                crate::volume::win32::FILE_WRITE_ATTRIBUTES,
+            );
             options
                 .open(cache.object_path(&digest))
                 .unwrap()

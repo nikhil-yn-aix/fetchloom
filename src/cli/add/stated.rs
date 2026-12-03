@@ -27,7 +27,7 @@ pub(super) fn refused_path(typed: &str, name: Option<&str>) -> Error {
     )
     .help(format!(
         "run `{}` without --no-sync, which copies them into the cache",
-        super::super::project::command(&add)
+        crate::suggested::command(&add)
     ))
 }
 
@@ -35,7 +35,7 @@ pub(super) fn refused_path(typed: &str, name: Option<&str>) -> Error {
 pub(super) fn refused_several() -> Error {
     Error::new(Kind::Usage, "--no-sync adds one link at a time").help(format!(
         "run `{}` for each link",
-        super::super::project::command("add <link> --no-sync")
+        crate::suggested::command("add <link> --no-sync")
     ))
 }
 
@@ -75,7 +75,7 @@ pub(super) fn again(
                 );
                 output.hint(&format!(
                     "`{}` keeps that pin under this name without asking the source",
-                    super::super::project::command("sync")
+                    crate::suggested::command("sync")
                 ));
             }
             None => output.done("Ok", &format!("{name} is already in data.toml")),
@@ -134,7 +134,7 @@ pub(super) fn pinned(
     let instead = || {
         format!(
             "run `{}` without --no-sync where the data can download",
-            super::super::project::command(&format!("add {}", crate::suggested::shell_word(typed)))
+            crate::suggested::command(&format!("add {}", crate::suggested::shell_word(typed)))
         )
     };
     if !unstated.is_empty() {
@@ -378,7 +378,7 @@ pub(super) fn write(
     output.next(&format!(
         "commit {}; where the data can download, `{}` downloads and checks it",
         committed(project),
-        super::super::project::command(&format!("sync {name}"))
+        crate::suggested::command(&format!("sync {name}"))
     ));
     Ok(Report {
         project: project.root.clone(),

@@ -63,7 +63,7 @@ impl RepoKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Repo {
     kind: RepoKind,
-    /// `org/name`, or just `name` for the oldest repositories.
+    /// `org/name`, or `name` alone for the oldest repositories.
     id: String,
     revision: Option<String>,
 }
@@ -172,8 +172,8 @@ fn on_hub(url: &Url) -> bool {
 }
 
 /// a link into a hugging face bucket, a store of files its owner may change at any time, with no
-/// history and no SHA-256 stated: a file's link, fetched as a plain link pinned to the bytes it
-/// gives. any other is one of the bucket's pages, refused with the form of a file's link.
+/// history and no SHA-256 stated. a file's link is fetched as a plain link pinned to the bytes it
+/// gives. any other link is one of the bucket's pages, refused with the form of a file's link.
 pub(super) fn bucket(url: &Url) -> Option<Result<Url, Error>> {
     if !on_hub(url) {
         return None;

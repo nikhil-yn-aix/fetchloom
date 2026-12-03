@@ -5,13 +5,13 @@
 use std::collections::HashSet;
 
 use super::Status;
-use crate::cli::project::command;
 use crate::cli::sync::Scope;
 use crate::cli::sync::arrange::{ChangedOutput, Placement, Reason};
 use crate::cli::sync::disk::is_inside;
 use crate::error::{Error, Kind};
 use crate::project::lock::Waiting;
 use crate::project::manifest::Manifest;
+use crate::suggested::command;
 
 /// the most files and datasets the error names; the command's result lists them all.
 const NAMED: usize = 20;

@@ -95,9 +95,9 @@ pub(super) async fn run(context: &Context, args: &args::Search) -> Result<Report
     if let Some(first) = report.candidates.first() {
         output.next(&format!(
             "`{}` puts the first match in a project",
-            super::project::command(&format!(
+            crate::suggested::command(&format!(
                 "add {}",
-                super::shell_word(&first.reference.to_string())
+                crate::suggested::shell_word(&first.reference.to_string())
             ))
         ));
     }
@@ -128,7 +128,7 @@ pub(super) fn refuse_local(text: &str, pins: bool) -> Result<(), Error> {
         let line = super::meant(
             &[text],
             &[unquoted],
-            super::project::command(&format!("add {}", super::shell_word(unquoted))),
+            crate::suggested::command(&format!("add {}", crate::suggested::shell_word(unquoted))),
         );
         return Err(Error::new(
             Kind::Usage,
@@ -158,11 +158,17 @@ pub(super) fn refuse_local(text: &str, pins: bool) -> Result<(), Error> {
     if pins && let Some(error) = super::import::word_in_data_folder(word, &here) {
         return Err(error);
     }
-    let search = format!("`fetchloom search {}` to search", super::shell_word(word));
+    let search = format!(
+        "`fetchloom search {}` to search",
+        crate::suggested::shell_word(word)
+    );
     let help = if pins {
         format!(
             "run `{}` to pin it, or {search}",
-            super::project::command(&format!("add {}", super::shell_word(&format!("./{word}"))))
+            crate::suggested::command(&format!(
+                "add {}",
+                crate::suggested::shell_word(&format!("./{word}"))
+            ))
         )
     } else {
         format!("run {search}")
@@ -180,16 +186,16 @@ fn no_such_path(word: &str, here: &std::path::Path, pins: bool) -> Error {
     let missing = format!("there is no file or folder \"{word}\" here");
     if let Some(link) = as_link(word) {
         let alone = if pins {
-            super::project::command(&format!("add {}", super::shell_word(&link)))
+            crate::suggested::command(&format!("add {}", crate::suggested::shell_word(&link)))
         } else {
-            format!("fetchloom get {}", super::shell_word(&link))
+            format!("fetchloom get {}", crate::suggested::shell_word(&link))
         };
         let line = super::meant(&[word], &[&link], alone);
         return Error::new(Kind::Usage, missing).help(link_meant(&line, &link));
     }
     let search = format!(
         "run `fetchloom search {}` to search for these words",
-        super::shell_word(word.trim_end_matches('\\'))
+        crate::suggested::shell_word(word.trim_end_matches('\\'))
     );
     let guess = pins
         .then(|| super::import::near(word, &here.join(word)))
@@ -200,7 +206,7 @@ fn no_such_path(word: &str, here: &std::path::Path, pins: bool) -> Error {
             let line = super::meant(
                 &[word],
                 &[&guess],
-                super::project::command(&format!("add {}", super::shell_word(&guess))),
+                crate::suggested::command(&format!("add {}", crate::suggested::shell_word(&guess))),
             );
             format!("did you mean `{line}`? or {search}")
         }
@@ -279,13 +285,14 @@ pub(super) async fn pick(
         context.output.step("Chose", &reference);
         return Ok(reference);
     }
-    let first = super::shell_word(&report.candidates[0].reference.to_string()).into_owned();
+    let first =
+        crate::suggested::shell_word(&report.candidates[0].reference.to_string()).into_owned();
     let message = format!(
         "\"{words}\" is not a link or an id, and fetchloom will not guess which dataset you mean"
     );
     let help = format!(
         "run it again with one of these, such as `{}`",
-        super::project::command(&format!("{command} {first}"))
+        crate::suggested::command(&format!("{command} {first}"))
     );
     let mut error = Error::new(Kind::ReferenceAmbiguous, message)
         .help(help)

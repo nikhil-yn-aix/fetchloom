@@ -541,7 +541,7 @@ fn in_pieces(text: &str, at: &Url, ends: &[usize]) -> Vec<Entry> {
 }
 
 /// a list reads the same whatever pieces its bytes come in, a line, a line break or a character
-/// split between two, and a reader told to start over reads as a new one.
+/// split between two. a reader told to start over reads as a new one.
 #[test]
 fn a_list_reads_the_same_in_any_pieces() {
     let at = Url::parse("https://example.org/data/SHA256SUMS").unwrap();
@@ -582,7 +582,7 @@ fn a_list_reads_the_same_in_any_pieces() {
 }
 
 /// a line holds one file, so one longer than a path, a hash and a link as long as data.lock keeps
-/// is refused at that line, whole or in pieces, before more of it is held.
+/// is refused at that line, whole or in pieces. it is refused before more of it is held.
 #[test]
 fn a_line_longer_than_one_file_needs_is_refused_at_that_line() {
     let longest = format!("# {}\n", "-".repeat(LONGEST_LINE - 2));

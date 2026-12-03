@@ -1,18 +1,22 @@
-//! `sync` and `lock`, and the steps other project commands share: finding the project, taking its
-//! lock and the run that brings data.lock, the cache and the data folder in line. a command takes
-//! the lock only when it changes something, and leaves the order of work to the sync loop.
+//! `sync` and `lock`, and the steps other project commands share: the run that brings data.lock,
+//! the cache and the data folder in line. a command takes the project lock, as `hold` does, only
+//! when it changes something, and leaves the order of work to the sync loop.
 
 mod conflicts;
+mod find;
+mod hold;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::iter::Peekable;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Serialize;
 use tracing::Instrument as _;
+
+pub(super) use find::{find, named_below, projects_below, refuse_own_file, refuse_unstorable};
+pub(super) use hold::{Waited, hold, hold_until};
 
 use super::args;
 use super::sync::arrange::{self, Changes, Download, Placement, Preview, Seen};
@@ -28,9 +32,8 @@ use crate::project::lock::merge;
 use crate::project::lock::{self, Drift, Lock};
 use crate::project::manifest::{self, Manifest};
 use crate::project::state::{State, Synced};
-use crate::project::{Held, Hold, Project, git, native};
+use crate::project::{Project, git, native};
 use crate::source::{Listing, local};
-pub(crate) use crate::suggested::command;
 use crate::units;
 
 /// what a project command did, or with `--dry-run` would do, as `--json` prints it.
@@ -743,14 +746,14 @@ fn closing(
             None => commit,
             Some(does) => format!(
                 "run `{}`, which {does} as data.toml asks, then {commit}",
-                command("lock")
+                crate::suggested::command("lock")
             ),
         })
     } else {
         first.map(|name| {
             format!(
                 "`{}` tells your scripts where {name} is",
-                command(&format!("path {name}"))
+                crate::suggested::command(&format!("path {name}"))
             )
         })
     };
@@ -1028,7 +1031,7 @@ pub(super) async fn lock(context: &Context, args: args::Lock) -> Result<Report, 
         context.output.done("Locked", "data.toml into data.lock");
         context.output.next(&format!(
             "run `{}` to update {}/, then commit {}",
-            command("sync"),
+            crate::suggested::command("sync"),
             manifest.data_dir,
             committed(&project)
         ));
@@ -1101,7 +1104,7 @@ fn without_private_lfs(mut error: Error, manifest: &Manifest, upgrade: &Upgrade)
         crate::source::PRIVATE_LFS,
         if paths.len() == 1 { "it" } else { "them" },
         units::listed(&patterns, "and"),
-        command(&again)
+        crate::suggested::command(&again)
     );
     let prefix = format!("{name}/");
     for failure in &mut error.failures {
@@ -1138,7 +1141,7 @@ fn tell_imports_kept(output: &Output, project: &Project, manifest: &Manifest) {
         [] => return,
         [one] => format!(
             "{one}, an output, which `{}` pins again",
-            command(&crate::source::local::output_pin(
+            crate::suggested::command(&crate::source::local::output_pin(
                 one,
                 &super::folder_from_here(&project.root, &plan::folder(manifest, one))
             ))
@@ -1146,7 +1149,7 @@ fn tell_imports_kept(output: &Output, project: &Project, manifest: &Manifest) {
         many => format!(
             "{}, outputs, which `{}` pins again",
             units::listed(many, "and"),
-            command("add <folder> --as <name>")
+            crate::suggested::command("add <folder> --as <name>")
         ),
     };
     output.step("Skipped", &again);
@@ -1247,17 +1250,17 @@ pub(super) fn unpinned(manifest: &Manifest) -> String {
         .collect();
     let lock = format!(
         "run `{}` to pin what the sources serve today",
-        command("lock")
+        crate::suggested::command("lock")
     );
     let again = match imports.as_slice() {
         [] => return format!("ask whoever shares the project to commit data.lock, or {lock}"),
         [one] => format!(
             "import {one}'s files again with `{}` where they are",
-            command(&format!("add <folder> --as {one}"))
+            crate::suggested::command(&format!("add <folder> --as {one}"))
         ),
         _ => format!(
             "import each one's files again with `{}` where they are",
-            command("add <folder> --as <name>")
+            crate::suggested::command("add <folder> --as <name>")
         ),
     };
     if imports.len() < manifest.datasets.len() {
@@ -1285,7 +1288,7 @@ pub(super) fn locked(
     };
     let help = format!(
         "run `{}` and commit data.lock, or {instead}",
-        command("lock")
+        crate::suggested::command("lock")
     );
     check(project, manifest, Some(lock), scope)
         .map(drop)
@@ -1329,7 +1332,7 @@ fn check(
             let at = output_from_here(project, manifest, name)?;
             Some(format!(
                 "{said}; `{}` pins what its folder holds",
-                command(&crate::source::local::output_pin(name, &at))
+                crate::suggested::command(&crate::source::local::output_pin(name, &at))
             ))
         };
         // a pin by its source's digests counts as locked until data.toml changes, and so does
@@ -1358,11 +1361,11 @@ fn check(
             }
             Some(Some(Drift::Unpack { keys, files })) => stale.push(format!(
                 "{name} changed {keys} in data.toml; `{}` needs no network for it while its {files} are cached",
-                super::project::command("lock")
+                crate::suggested::command("lock")
             )),
             Some(Some(Drift::At)) => stale.push(format!(
                 "{name} changed at in data.toml; `{}` needs no network for it",
-                super::project::command("lock")
+                crate::suggested::command("lock")
             )),
             Some(None) => {}
         }
@@ -1381,7 +1384,7 @@ fn check(
         for line in stale {
             error = error.detail(line);
         }
-        let lock = format!("run `{}`", command("lock"));
+        let lock = format!("run `{}`", crate::suggested::command("lock"));
         let steps = match (outputs > 0, others) {
             (true, true) => format!("pin each output again as its line says, then {lock}"),
             (true, false) => "pin each output again as its line says".to_owned(),
@@ -1985,540 +1988,6 @@ pub(super) fn data_links(context: &Context) -> crate::project::DataLinks {
     }
 }
 
-/// refuses `path`, the one file `-o` names, `--force` or not, when writing it would break the
-/// project or git where no command notices: a project's own data.toml or data.lock, anything in
-/// its data.lock.d, in a `.git` or a `.fetchloom` folder, and what a sync made in a data folder,
-/// a file it placed or the .gitignore it keeps there. names are compared as [`name::fold`] keys,
-/// so a spelling that a disk ignoring case or unicode composition takes for one of these counts.
-pub(super) fn refuse_own_file(path: &Path) -> Result<(), Error> {
-    let Ok(target) = std::path::absolute(path) else {
-        return Ok(());
-    };
-    let (Some(lexical), Some(name)) = (target.parent(), target.file_name()) else {
-        return Ok(());
-    };
-    let folder = resolved(lexical);
-    // windows also answers a file by its 8.3 short name, as DATA~1.LOC for data.lock, and drops
-    // a name's trailing dots and spaces, so a file that exists is judged by its long name too
-    let long = long_name(&target, &folder);
-    for name in std::iter::once(name).chain(long.as_deref()) {
-        refuse_named(path, &target, (&folder, lexical), name)?;
-    }
-    Ok(())
-}
-
-/// [`refuse_own_file`] for the file `name` in `folder`, the folder `-o` names resolved, or in
-/// `lexical`, that folder as typed.
-fn refuse_named(
-    path: &Path,
-    target: &Path,
-    (folder, lexical): (&Path, &Path),
-    name: &std::ffi::OsStr,
-) -> Result<(), Error> {
-    let is = |name: &std::ffi::OsStr, own: &str| {
-        name.to_str()
-            .is_some_and(|name| name::fold(name) == name::fold(own))
-    };
-    refuse_pins(path, folder, name, &is)?;
-    let inside = folder
-        .join(name)
-        .components()
-        .chain(target.components())
-        .find_map(|part| {
-            let std::path::Component::Normal(part) = part else {
-                return None;
-            };
-            let part = part.to_str()?;
-            name::metadata(part).map(|reason| (part.to_owned(), reason))
-        });
-    if let Some((part, reason)) = inside {
-        let keeper = if reason == name::OWN_FOLDER {
-            "fetchloom"
-        } else {
-            "the repository"
-        };
-        return Err(Error::new(
-            Kind::Usage,
-            format!(
-                "-o names {}, inside {part}, which {keeper} keeps for itself, so -o never writes there",
-                path.display()
-            ),
-        )
-        .help(format!("give -o a file outside {part}")));
-    }
-    let made = [folder, lexical]
-        .into_iter()
-        .find_map(|folder| made_by_sync(folder, name));
-    match made {
-        None => Ok(()),
-        Some(Made::Placed(dataset, recorded)) => {
-            let placed = if typed_as(target, &recorded) {
-                String::new()
-            } else {
-                format!(" which some disks take for {},", name::spelled(&recorded))
-            };
-            Err(Error::new(
-                Kind::Usage,
-                format!(
-                    "-o names {},{placed} a file sync placed for {dataset}, and -o never writes over a file sync placed",
-                    name::spelled(&path.to_string_lossy())
-                ),
-            )
-            .help("give -o another file name: data.lock pins this one"))
-        }
-        Some(Made::Marker(at)) => Err(Error::new(
-            Kind::Usage,
-            format!(
-                "-o names {}, the .gitignore that keeps the dataset's files in {at} out of git, and -o never writes over it",
-                path.display()
-            ),
-        )
-        .help("give -o another file name")),
-    }
-}
-
-/// the long name windows keeps for the file `target` names another way, by its 8.3 short name or
-/// with trailing dots or spaces, as data.lock for DATA~1.LOC: none elsewhere, for a file that does
-/// not exist, through a link, or where the name typed is that name.
-fn long_name(target: &Path, folder: &Path) -> Option<std::ffi::OsString> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let long = std::fs::canonicalize(target).ok()?;
-    let name = long.file_name()?;
-    (long.parent() == Some(folder) && Some(name) != target.file_name()).then(|| name.to_owned())
-}
-
-/// refuses `path`, the file `-o` names, when this machine's disks cannot store its name, as
-/// windows cannot keep a trailing dot: the file written would be another one.
-pub(super) fn refuse_unstorable(path: &Path) -> Result<(), Error> {
-    let Some(reason) = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(name::unstorable)
-    else {
-        return Ok(());
-    };
-    Err(Error::new(
-        Kind::Usage,
-        format!("-o cannot write {}: {reason}", path.display()),
-    )
-    .help("choose another name for -o"))
-}
-
-/// what a sync made in a project's data folder, as the project's state records it.
-enum Made {
-    /// a file it placed, by the dataset it placed it for and the path the state records.
-    Placed(String, String),
-    /// the .gitignore it keeps in a dataset's folder, by that folder's path in the project.
-    Marker(String),
-}
-
-/// what a sync made at `name` in `folder`, as the state of any project around it records it, or
-/// none: a data.toml in a dataset's folder hides no record of the project that placed it there,
-/// and a folder named through `..` holds nothing a sync made.
-fn made_by_sync(folder: &Path, name: &std::ffi::OsStr) -> Option<Made> {
-    let name = name.to_str()?;
-    folder
-        .ancestors()
-        .filter(|root| root.join(manifest::FILE).exists())
-        .find_map(|root| made_in(&Project::at(root.to_path_buf()), folder, name))
-}
-
-/// what a sync of `project` made at `name` in `folder`, a folder inside it, as its state records.
-fn made_in(project: &Project, folder: &Path, name: &str) -> Option<Made> {
-    let mut at = String::new();
-    for part in folder.strip_prefix(&project.root).ok()?.components() {
-        let std::path::Component::Normal(part) = part else {
-            return None;
-        };
-        if !at.is_empty() {
-            at.push('/');
-        }
-        at.push_str(part.to_str()?);
-    }
-    if at.is_empty() {
-        return None;
-    }
-    let path = format!("{at}/{name}");
-    let key = name::fold(&path);
-    let folders = spellings(project, &at);
-    let (state, _) = project.state_within(&folders, &|placed| {
-        name::fold(placed) == key
-            && folders.iter().any(|folder| {
-                placed
-                    .strip_prefix(folder.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
-    });
-    let marker = name::fold(&at);
-    if name::fold(name) == ".gitignore"
-        && state
-            .markers
-            .keys()
-            .any(|marked| name::fold(marked) == marker)
-    {
-        return Some(Made::Marker(at));
-    }
-    let placed = state.files.iter().map(|(at, placed)| (at, &placed.dataset));
-    placed
-        .chain(&state.copied.files)
-        .next()
-        .map(|(placed, dataset)| Made::Placed(dataset.clone(), placed.clone()))
-}
-
-/// whether `target`, the path `-o` names as typed, ends in `recorded`, a path in a project, spelled
-/// alike: a disk that ignores case finds the typed folder in the recorded spelling.
-fn typed_as(target: &Path, recorded: &str) -> bool {
-    let parts: Vec<&str> = recorded.split('/').collect();
-    let typed: Vec<std::path::Component<'_>> =
-        target.components().rev().take(parts.len()).collect();
-    typed.len() == parts.len()
-        && typed
-            .iter()
-            .rev()
-            .zip(&parts)
-            .all(|(typed, part)| typed.as_os_str() == std::ffi::OsStr::new(part))
-}
-
-/// the folders whose records could hold what `at`, a folder in `project`, names: `at` as written
-/// and composed, and each dataset folder `at` lies in as a disk that folds names compares them.
-fn spellings(project: &Project, at: &str) -> Vec<String> {
-    let folded = name::fold(at);
-    let mut folders = vec![at.to_owned(), name::composed(at)];
-    if let Ok((_, manifest)) = project.manifest() {
-        let datasets = manifest.datasets.keys();
-        folders.extend(
-            datasets
-                .map(|dataset| plan::folder(&manifest, dataset))
-                .filter(|folder| {
-                    let key = name::fold(folder);
-                    folded
-                        .strip_prefix(&key)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                }),
-        );
-    }
-    folders.sort_unstable();
-    folders.dedup();
-    folders
-}
-
-/// refuses `path` when it is a project's own data.toml or data.lock, or lies in its
-/// data.lock.d: writing it would take the pins.
-fn refuse_pins(
-    path: &Path,
-    folder: &Path,
-    name: &std::ffi::OsStr,
-    is: &dyn Fn(&std::ffi::OsStr, &str) -> bool,
-) -> Result<(), Error> {
-    let lists = lock::lists::FOLDER;
-    let own = [manifest::FILE, lock::FILE, lists]
-        .into_iter()
-        .find(|own| is(name, own))
-        .filter(|_| folder.join(manifest::FILE).is_file())
-        .or_else(|| {
-            folder
-                .ancestors()
-                .any(|above| {
-                    above.file_name().is_some_and(|name| is(name, lists))
-                        && above
-                            .parent()
-                            .is_some_and(|root| root.join(manifest::FILE).is_file())
-                })
-                .then_some(lists)
-        });
-    let Some(own) = own else {
-        return Ok(());
-    };
-    Err(Error::new(
-        Kind::Usage,
-        format!(
-            "-o names {}, and -o never writes over a project's {own}",
-            path.display()
-        ),
-    )
-    .help(
-        "give -o another file name: data.toml, data.lock and data.lock.d hold the project's pins",
-    ))
-}
-
-/// `folder`, an absolute path, with its links and `..` resolved as the system resolves them once
-/// the folders it lacks are made: the part that exists through the disk, and the rest by its
-/// names, since a folder made there is no link. `new/..` is the folder `new` would be made in.
-fn resolved(folder: &Path) -> PathBuf {
-    let mut made = Vec::new();
-    let mut there = folder;
-    let mut resolved = loop {
-        if let Ok(real) = std::fs::canonicalize(there) {
-            break real;
-        }
-        match (there.parent(), there.components().next_back()) {
-            (Some(parent), Some(last)) => {
-                made.push(last);
-                there = parent;
-            }
-            _ => return folder.to_path_buf(),
-        }
-    };
-    for part in made.into_iter().rev() {
-        match part {
-            std::path::Component::ParentDir => {
-                resolved.pop();
-            }
-            std::path::Component::CurDir => {}
-            part => resolved.push(part),
-        }
-    }
-    resolved
-}
-
-/// the project around the current folder.
-pub(super) fn find(context: &Context) -> Result<Project, Error> {
-    let output = &context.output;
-    let here =
-        std::env::current_dir().map_err(|err| Error::io("cannot read the current folder", &err))?;
-    let mut project = Project::find(&here).ok_or_else(|| {
-        let repository = Project::repository(&here);
-        let error = Error::new(
-            Kind::ProjectNotFound,
-            match &repository {
-                Some(repository) => format!(
-                    "there is no data.toml in this folder or any folder above it inside the git repository at {}",
-                    repository.display()
-                ),
-                None => "there is no data.toml in this folder or any folder above it".to_owned(),
-            },
-        );
-        let below = projects_below(&here);
-        let Some(first) = below.iter().flatten().next() else {
-            return error.help(match repository {
-                Some(_) => format!("run `{}` to start a project here, or give -C the folder of a project outside this repository, as in `fetchloom -C <folder> <command>`", command("add <link>")),
-                None if here.parent().is_none() => format!("{} is the root of a disk: go into your project's folder first, or run `fetchloom -C <folder> <command>`", here.display()),
-                // add asks before starting a project in the home folder, which takes in every
-                // folder below it, so the help starts one in a folder of its own
-                None if is_home(&here) => format!("go into your project's folder first, or run `fetchloom -C <folder> <command>`; to start a project, make a folder for it, such as with `mkdir my-project` and `cd my-project`, then run `{}`", command("add <link>")),
-                None => format!("go into your project's folder first, or run `fetchloom -C <folder> <command>`; to start a project here, run `{}`", command("add <link>")),
-            });
-        };
-        // after -C, the folder below it is named whole, as the run's own folder is
-        let run = super::typed::in_folder(first).map_or_else(
-            || {
-                let folder = here.join(first);
-                format!(
-                    "fetchloom -C {} <command>",
-                    crate::suggested::shell_folder(&folder.to_string_lossy())
-                )
-            },
-            crate::suggested::written,
-        );
-        let folders = named_below(&below);
-        if let [one] = folders.as_slice() {
-            error.help(format!("there is one in {one}: run `{run}`"))
-        } else {
-            let listed = units::listed(&folders, "and");
-            error.help(format!(
-                "there is one in each of {listed}: give -C its folder, as in `{run}`"
-            ))
-        }
-    })?;
-    tracing::debug!(root = %project.root.display(), "found data.toml");
-    if project.root != here {
-        output.aside(&format!(
-            "using the project in {}",
-            units::path(&project.root)
-        ));
-    }
-    project.data_links = data_links(context);
-    Ok(project)
-}
-
-/// whether `folder` is this user's home folder.
-fn is_home(folder: &Path) -> bool {
-    std::env::home_dir().is_some_and(|home| same_file::is_same_file(home, folder).unwrap_or(false))
-}
-
-/// the folders below `here` that hold a data.toml, real folders only, as paths from it with `/`
-/// between folders: those at the nearest depth that has any, up to three folders down, named ones
-/// first. hidden folders and links are passed by, and a large tree is read only in part. a path
-/// holding a backtick, a control character or a name that is no text is none: it counts, but no
-/// help names it, so no folder's name steers a help, or the `fix` taken from it. none below the
-/// root of a disk, where a project found is as likely another user's as the person's own.
-pub(super) fn projects_below(here: &Path) -> Vec<Option<String>> {
-    const DEPTH: usize = 3;
-    const MOST_FOLDERS: usize = 2_000;
-    if here.parent().is_none() {
-        return Vec::new();
-    }
-    let mut level = vec![(here.to_path_buf(), Some(String::new()))];
-    let mut read = 0;
-    for _ in 0..DEPTH {
-        let mut found = Vec::new();
-        let mut next = Vec::new();
-        for (folder, shown) in level {
-            read += 1;
-            if read > MOST_FOLDERS {
-                break;
-            }
-            let Ok(entries) = std::fs::read_dir(&folder) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.as_encoded_bytes().starts_with(b".")
-                    || !entry.file_type().is_ok_and(|kind| kind.is_dir())
-                {
-                    continue;
-                }
-                let named = name
-                    .to_str()
-                    .filter(|name| !name.contains('`') && !name.chars().any(char::is_control));
-                let inner = shown.as_deref().zip(named).map(|(shown, name)| {
-                    if shown.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{shown}/{name}")
-                    }
-                });
-                if entry.path().join(manifest::FILE).is_file() {
-                    found.push(inner);
-                } else {
-                    next.push((entry.path(), inner));
-                }
-            }
-        }
-        if !found.is_empty() || next.is_empty() {
-            found.sort_by_key(|path| (path.is_none(), path.clone()));
-            return found;
-        }
-        level = next;
-    }
-    Vec::new()
-}
-
-/// how a line names `below`, the folders below that hold a project, as `projects_below` finds
-/// them: each it may name, with `/` after it, then how many others hold one.
-pub(super) fn named_below(below: &[Option<String>]) -> Vec<String> {
-    let mut named: Vec<String> = below
-        .iter()
-        .flatten()
-        .map(|folder| format!("{folder}/"))
-        .collect();
-    let others = below.len() - named.len();
-    if others > 0 {
-        named.push(match (named.is_empty(), others) {
-            (true, 1) => "a folder".to_owned(),
-            (false, 1) => "another folder".to_owned(),
-            (true, _) => units::count(others as u64, "folder", "folders"),
-            (false, _) => units::count(others as u64, "other folder", "other folders"),
-        });
-    }
-    named
-}
-
-pub(super) enum Waited<T> {
-    Held(Held),
-    Ready(T),
-}
-
-/// takes the project lock, waiting while another fetchloom changes the project.
-pub(super) async fn hold(
-    context: &Context,
-    project: &Project,
-    command: &str,
-) -> Result<Held, Error> {
-    match hold_until(context, project, command, || {
-        Ok(None::<std::convert::Infallible>)
-    })
-    .await?
-    {
-        Waited::Held(held) => Ok(held),
-        Waited::Ready(never) => match never {},
-    }
-}
-
-pub(super) async fn hold_until<T>(
-    context: &Context,
-    project: &Project,
-    command: &str,
-    mut ready: impl FnMut() -> Result<Option<T>, Error>,
-) -> Result<Waited<T>, Error> {
-    let mut told = false;
-    let mut told_owner = false;
-    let mut setup = Some(context.output.setup("Locking", "the project"));
-    // counts its seconds on a terminal until the hold is taken
-    let mut _waiting = None;
-    loop {
-        if context.stop.is_asked() {
-            return Err(Error::new(
-                Kind::Interrupted,
-                "stopped while waiting for another fetchloom",
-            ));
-        }
-        if told && let Some(answer) = ready()? {
-            return Ok(Waited::Ready(answer));
-        }
-        match project.hold(command)? {
-            Hold::Held(mut held) => {
-                if let Some(path) = held.removed_unread() {
-                    context.output.warn(
-                        Warning::ProjectOwnerRemoved,
-                        &format!(
-                            "removed {}, which no fetchloom wrote for this folder, as a cloned or copied project can hold, and went on",
-                            path.display()
-                        ),
-                    );
-                }
-                if project.finish_pending()? {
-                    context.output.step(
-                        "Finished",
-                        "data.lock, which a stopped command left behind data.toml",
-                    );
-                }
-                return Ok(Waited::Held(held));
-            }
-            Hold::Busy(holder) if !told => {
-                // the line about the other fetchloom says what the wait is
-                drop(setup.take());
-                let who = holder.as_deref().unwrap_or("another fetchloom");
-                _waiting = Some(
-                    context
-                        .output
-                        .waiting("Waiting", &format!("for {who} working in this project")),
-                );
-                told = true;
-            }
-            Hold::Owner(message) if !told_owner => {
-                drop(setup.take());
-                _waiting = Some(context.output.waiting("Waiting", &message));
-                told = true;
-                told_owner = true;
-            }
-            Hold::Unchecked { who, path } => return Err(unchecked(&who, &path)),
-            Hold::Busy(_) | Hold::Owner(_) => {}
-        }
-        tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
-            () = context.stop.asked() => return Err(Error::new(Kind::Interrupted, "stopped while waiting for another fetchloom")),
-        }
-    }
-}
-
-/// the error for a project another system's fetchloom, `who`, may hold from a machine this one
-/// cannot check, by the record at `path`, which waiting would not end if it is gone.
-fn unchecked(who: &str, path: &std::path::Path) -> Error {
-    Error::new(
-        Kind::ProjectInvalid,
-        format!(
-            "{who} may be working in this project from another system, which this machine cannot check, so this command did not wait for it"
-        ),
-    )
-    .help(format!(
-        "if no fetchloom runs in this project there, as when the project was copied from that system, delete {}, then run the command again",
-        path.display()
-    ))
-}
-
 /// refuses a name data.toml does not have, suggesting the closest as `command` would take it, as
 /// `path` in `fetchloom path iris`; a link typed as a name is shown with its secrets masked.
 pub(super) fn known(manifest: &Manifest, name: &str, command: &str) -> Result<(), Error> {
@@ -2589,7 +2058,7 @@ pub(super) fn known_with_rest(
             }
             None if manifest.datasets.is_empty() => error.help(format!(
                 "data.toml has no datasets yet. add one with `{}`",
-                self::command("add <link>")
+                crate::suggested::command("add <link>")
             )),
             None => {
                 let names: Vec<&str> = manifest.datasets.keys().map(String::as_str).collect();
@@ -2675,8 +2144,10 @@ pub(crate) mod tests {
     use crate::cache::Cache;
     use crate::output::{Level, Output, Style};
     use crate::project::manifest;
+    use crate::project::{Held, Hold};
     use crate::source::Reference;
     use crate::test_support::block_on;
+    use std::time::Duration;
 
     /// a walk beside a map's keys below a folder finds what a lookup of each name finds: in
     /// order, out of order, again, past many keys between two names, and never a key in a

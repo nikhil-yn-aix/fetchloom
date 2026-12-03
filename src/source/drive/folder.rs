@@ -155,7 +155,7 @@ pub(super) async fn read_root(item: &Item, api: &impl Api) -> Result<(), Error> 
     read(item, api, &root, "").await.map(drop)
 }
 
-/// lists the folders `walk` queues, up to `window` at once, reading each answer in the order the
+/// lists the folders `walk` queues, up to `window` at once. it reads each answer in the order the
 /// walk queued its folder, so it finds, refuses and stops at what it would asking for one folder
 /// at a time.
 async fn walk_together(

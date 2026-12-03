@@ -1,6 +1,6 @@
 //! tests on semantic scholar's answers, recorded on 2026-11-13: papers and a search from its
-//! graph API, and a release and the links to a dataset's files from its datasets API, these with
-//! a placeholder in place of each signature and a far expiry in place of a week's.
+//! graph API, and a release and the links to a dataset's files from its datasets API. the links
+//! have a placeholder in place of each signature and a far expiry in place of a week's.
 
 use std::time::UNIX_EPOCH;
 
@@ -351,7 +351,7 @@ fn a_dataset_is_named_with_or_without_its_release() {
     }
 }
 
-/// the release names the dataset and its license to anyone; the files come from the links the
+/// the release names the dataset and its license to anyone. the files come from the links the
 /// API gives a key, each kept in data.lock as the listing with the file's name, never a link
 /// that holds a signature.
 #[test]

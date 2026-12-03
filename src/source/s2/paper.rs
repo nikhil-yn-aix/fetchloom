@@ -190,7 +190,7 @@ fn is_page(url: &Url) -> bool {
 }
 
 /// a license as semantic scholar writes it, `CCBYNC`, in the words people and the license check
-/// know, `CC-BY-NC`; any other kept as it is, as `publisher-specific-oa`.
+/// know, `CC-BY-NC`. any other is kept as it is, as `publisher-specific-oa`.
 pub(super) fn license(said: &str) -> String {
     let said = said.trim();
     let upper = said.to_ascii_uppercase();

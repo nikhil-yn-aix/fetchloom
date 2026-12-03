@@ -14,9 +14,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import subprocess
+from pathlib import Path
 
 from ci_journey import Server, digest, environment, remove_tree, require
 

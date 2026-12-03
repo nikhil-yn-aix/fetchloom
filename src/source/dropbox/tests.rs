@@ -59,7 +59,7 @@ fn a_dropbox_html_answer_is_not_a_file() {
 }
 
 /// each page dropbox answers a download with instead of the file keeps the kind its status
-/// means and says why, and a status no case handles names it.
+/// means and says why. a status no case handles names it.
 #[test]
 fn each_dropbox_refusal_page_keeps_its_kind_and_says_why() {
     let url = Url::parse("https://www.dropbox.com/s/abc/data.csv?dl=1").unwrap();

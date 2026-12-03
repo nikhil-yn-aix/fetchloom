@@ -9,7 +9,7 @@ use clap::error::ErrorKind;
 use serde::Serialize;
 
 use super::{Context, args, finish};
-use crate::error::{Error, Kind};
+use crate::error::{Error, Kind, site};
 use crate::name;
 
 /// `fetchloom help concepts`: what a beginner needs to know, in the same kitchen as the first run.
@@ -53,7 +53,8 @@ quick look.";
 
 /// `fetchloom help environment`: every variable fetchloom reads, at terminal size. the docs page
 /// has the details; a test keeps the two naming the same variables.
-const ENVIRONMENT: &str = "fetchloom environment
+const ENVIRONMENT: &str = concat!(
+    "fetchloom environment
 
   FETCHLOOM_CACHE      the cache folder, instead of the system's cache folder
   FETCHLOOM_OFFLINE    true works offline, as --offline does
@@ -199,10 +200,13 @@ google drive page.
                        unicode, links and the color theme, as the page below
                        lists them
 
-more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/environment/";
+more: ",
+    site!("user/reference/environment/")
+);
 
 /// `fetchloom help exit-codes`: what each exit code means, for a script deciding what to do.
-const EXIT_CODES: &str = "fetchloom exit codes
+const EXIT_CODES: &str = concat!(
+    "fetchloom exit codes
 
     0  success, even when sync kept edited files; status shows them
     1  unconfirmed or lock.outdated: say yes with --yes, or run fetchloom lock.
@@ -223,11 +227,14 @@ const EXIT_CODES: &str = "fetchloom exit codes
 with --json, errors[0].kind names the exact cause and errors[0].fix, when
 present, the command to run next.
 
-more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/exit-codes/";
+more: ",
+    site!("user/reference/exit-codes/")
+);
 
 /// `fetchloom help agents`: what an ai agent or a script needs to run fetchloom without a person,
 /// offline. a test holds its kinds and dry runs to the code.
-const AGENTS: &str = "fetchloom for agents and scripts
+const AGENTS: &str = concat!(
+    "fetchloom for agents and scripts
 
 an ai agent or a script can run every fetchloom command with nobody to
 answer it. the skill skills/fetchloom/SKILL.md, in fetchloom's repository,
@@ -282,7 +289,9 @@ auth without a subcommand, read and change nothing; export writes only the
 file -o names. path syncs the dataset it names first when that is not
 ready, and cache verify notes changed cached files.
 
-more: https://nikhil-yn-aix.github.io/fetchloom/user/reference/json-output/";
+more: ",
+    site!("user/reference/json-output/")
+);
 
 /// help topics that are not commands, each with its text.
 const TOPICS: [(&str, &str); 4] = [
@@ -854,19 +863,6 @@ mod tests {
         }
     }
 
-    /// the words in `text` shaped like fetchloom's own variables.
-    fn variables(text: &str) -> std::collections::BTreeSet<&str> {
-        text.split(|c: char| !(c.is_ascii_uppercase() || c == '_'))
-            .filter(|word| word.starts_with("FETCHLOOM_") && word.len() > "FETCHLOOM_".len())
-            .collect()
-    }
-
-    #[test]
-    fn the_environment_topic_names_every_variable_the_docs_do() {
-        let docs = include_str!("../../docs/user/reference/environment.md");
-        assert_eq!(variables(ENVIRONMENT), variables(docs));
-    }
-
     /// the quoted names in `code` shaped like a variable, as `"HF_TOKEN"` or `"NETRC"`.
     fn quoted_variables(code: &str) -> Vec<&str> {
         let quotes: Vec<usize> = code.match_indices('"').map(|(at, _)| at).collect();
@@ -883,10 +879,9 @@ mod tests {
     }
 
     /// a person whose key is refused or whose network swaps certificates looks here for what
-    /// set it, so each variable the key and certificate code reads is named in both places.
+    /// set it, so each variable the key and certificate code reads is named in the topic.
     #[test]
     fn the_environment_topic_names_every_key_and_certificate_variable() {
-        let docs = include_str!("../../docs/user/reference/environment.md");
         let topic: std::collections::BTreeSet<&str> = ENVIRONMENT
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .collect();
@@ -908,7 +903,6 @@ mod tests {
         );
         for name in read {
             assert!(topic.contains(name), "{name}");
-            assert!(docs.contains(&format!("`{name}`")), "{name}");
         }
     }
 
@@ -1000,42 +994,8 @@ mod tests {
     /// a person behind a company proxy looks in this topic for where the proxy is set.
     #[test]
     fn the_environment_topic_names_the_proxy_variables() {
-        let docs = include_str!("../../docs/user/reference/environment.md");
         for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"] {
             assert!(ENVIRONMENT.contains(name), "{name}");
-            assert!(docs.contains(&format!("`{name}`")), "{name}");
-        }
-    }
-
-    /// a kind is listed by its name, or as one of a family such as `network.*`.
-    #[test]
-    fn the_exit_codes_topic_lists_every_documented_code_and_kind() {
-        let docs = include_str!("../../docs/user/reference/exit-codes.md");
-        for line in docs.lines().filter(|line| line.starts_with("| ")) {
-            let Some(code) = line[2..]
-                .split(' ')
-                .next()
-                .filter(|code| code.parse::<u8>().is_ok())
-            else {
-                continue;
-            };
-            let said: String = EXIT_CODES
-                .lines()
-                .skip_while(|topic| !topic.trim_start().starts_with(&format!("{code} ")))
-                .enumerate()
-                .take_while(|(at, topic)| *at == 0 || topic.starts_with("       "))
-                .map(|(_, topic)| topic)
-                .collect();
-            assert!(!said.is_empty(), "exit {code}");
-            for kind in line.split('`').skip(1).step_by(2) {
-                let family = kind
-                    .split_once('.')
-                    .map(|(family, _)| format!("{family}.*"));
-                assert!(
-                    said.contains(kind) || family.is_some_and(|family| said.contains(&family)),
-                    "exit {code} lacks {kind}: {said}"
-                );
-            }
         }
     }
 

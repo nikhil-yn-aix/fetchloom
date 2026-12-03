@@ -1211,8 +1211,8 @@ fn surveyed(project: &Project, records: &[(String, crate::project::state::Placed
 /// second information call for the name count. the oracle the one-call look is held to.
 #[cfg(windows)]
 fn looked_with_two_calls(survey: &mut Survey, root: &Path) {
+    use crate::volume::win32::FILE_FLAG_BACKUP_SEMANTICS;
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     for (path, placed) in &survey.state.files {
         if placed.method != Method::Hardlink {
             continue;
@@ -1330,8 +1330,7 @@ fn the_look_with_one_call_takes_metadata_where_its_call_fails() {
 #[cfg(windows)]
 #[test]
 fn the_look_with_one_call_asks_std_of_a_reparse_point() {
-    const FILE_ATTRIBUTE_READONLY: u64 = 1;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
+    use crate::volume::win32::{FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT};
     let Some((_dir, project, records)) = linked_project() else {
         return;
     };
@@ -1344,8 +1343,8 @@ fn the_look_with_one_call_asks_std_of_a_reparse_point() {
             Facts::of(handle).map(|facts| Facts {
                 size: facts.size + 1,
                 written: facts.written.map(|steps| steps + 10_000_000),
-                attributes: (facts.attributes ^ FILE_ATTRIBUTE_READONLY)
-                    | FILE_ATTRIBUTE_REPARSE_POINT,
+                attributes: (facts.attributes ^ u64::from(FILE_ATTRIBUTE_READONLY))
+                    | u64::from(FILE_ATTRIBUTE_REPARSE_POINT),
                 ..facts
             })
         },
@@ -1364,7 +1363,7 @@ fn the_look_with_one_call_asks_std_of_a_reparse_point() {
 #[cfg(windows)]
 #[test]
 fn the_look_with_one_call_keeps_the_listing_where_metadata_fails() {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
+    use crate::volume::win32::FILE_ATTRIBUTE_REPARSE_POINT;
     fn unchanged(
         project: &Project,
         records: &[(String, crate::project::state::Placed)],
@@ -1382,7 +1381,7 @@ fn the_look_with_one_call_keeps_the_listing_where_metadata_fails() {
     };
     unchanged(&project, &records, |handle| {
         Facts::of(handle).map(|facts| Facts {
-            attributes: facts.attributes | FILE_ATTRIBUTE_REPARSE_POINT,
+            attributes: facts.attributes | u64::from(FILE_ATTRIBUTE_REPARSE_POINT),
             ..facts
         })
     });

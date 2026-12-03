@@ -46,7 +46,7 @@ fn lists_an_items_files_with_the_size_and_md5_it_states() {
 }
 
 /// a file the item keeps private, as a lending library's book keeps its scans, is left out with
-/// a warning that names it, while the files anyone may download are listed.
+/// a warning that names it. the files anyone may download are listed.
 #[test]
 fn a_file_the_item_keeps_private_is_left_out_with_a_reason() {
     let recorded = Recorded::default().fixture(LENDING, "ia/lending.json");
@@ -188,8 +188,8 @@ fn an_escaping_name_reaches_the_shared_listing_check() {
     );
 }
 
-/// an item's page and its folder of downloads name it; a link to one of its files stays a plain
-/// link, since it may name a file inside a zip, and another page of the item is refused.
+/// an item's page and its folder of downloads name it. a link to one of its files stays a plain
+/// link, since it may name a file inside a zip. another page of the item is refused.
 #[test]
 fn identifiers_and_item_links_name_one_item_and_other_forms_are_refused() {
     for text in [

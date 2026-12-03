@@ -4,9 +4,9 @@ loads anything from another host, and nothing takes the apt repository's folder.
 
 import argparse
 import html.parser
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from build_site import page_url
@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SITE_URL = "https://nikhil-yn-aix.github.io/fetchloom"
 HOST = urlsplit(SITE_URL).netloc
 PRINTED = re.compile(re.escape(SITE_URL) + r"[^\s\"'`<>()\[\]\\]*")
+# a page address put together in src/ from `site!("page")`, or from the SITE constant of src/error.rs
+SITE_MACRO = re.compile(r'\bsite!\(\s*"([^"]*)"\s*\)')
+USES_SITE = re.compile(r"\berror::(?:SITE\b|\{[^}]*\bSITE\b)")
 # links that name another page or a description, which a page view never fetches
 NAVIGATION = {"alternate", "author", "canonical", "describedby", "help", "license", "next", "prev"}
 LOADS = {"audio": ("src",), "embed": ("src",), "iframe": ("src",), "img": ("src", "srcset"), "input": ("src",),
@@ -52,14 +55,18 @@ class Tags(html.parser.HTMLParser):
 
 
 def parsed(page):
+    """the ids, links and loaded addresses of the html file ``page``."""
     tags = Tags()
     tags.feed(page.read_text(encoding="utf-8"))
     return tags
 
 
 def printed(root):
-    """every docs address in src/, tests/, README.md and the python helper: written out, or put
-    together from the SITE constant of src/cli/args.rs, where {name} stands for each command's page."""
+    """every docs address in src/, tests/, README.md and the python helper.
+
+    an address is written out, or put together by `site!` or from the SITE constant of src/error.rs,
+    where {name} stands for each command's page.
+    """
     commands = sorted(page.stem for page in (root / "docs/user/commands").glob("*.md")
                       if page.stem not in ("README", "global-options"))
     paths = [path for folder in ("src", "tests") for path in sorted((root / folder).rglob("*"))]
@@ -70,18 +77,16 @@ def printed(root):
         except UnicodeDecodeError:
             continue
         found.update(match.rstrip(".,;:") for match in PRINTED.findall(text))
-        site = re.search(r'const SITE: &str = "(' + re.escape(SITE_URL) + r'[^"]*)";', text)
-        if site:
+        found.update(f"{SITE_URL}/{tail}" for tail in SITE_MACRO.findall(text))
+        if USES_SITE.search(text):
             for tail in re.findall(r'\{SITE\}([^"\s\\]*)', text):
-                found.update(site[1] + tail.replace("{name}", name) for name in commands)
+                found.update(f"{SITE_URL}/{tail}".replace("{name}", name) for name in commands)
     return found
 
 
 def page_file(site, path):
-    """the file the site serves at ``path``, as github pages finds it, or none."""
-    if path == "" or path.endswith("/"):
-        candidate = site / path / "index.html"
-    elif (site / path).is_dir():
+    """the file the site serves at ``path``, as github pages finds it, or None."""
+    if path == "" or path.endswith("/") or (site / path).is_dir():
         candidate = site / path / "index.html"
     else:
         candidate = site / path
@@ -89,8 +94,10 @@ def page_file(site, path):
 
 
 def unreached(site, url):
-    """what is wrong with a docs address, or none when it reaches a page and its #fragment there
-    with no redirect."""
+    """what is wrong with a docs address, or None when it reaches a page and its #fragment there.
+
+    a redirect counts as wrong.
+    """
     path, _, fragment = url[len(SITE_URL):].partition("#")
     address = SITE_URL + path
     file = page_file(site, path.lstrip("/"))
@@ -105,6 +112,7 @@ def unreached(site, url):
 
 
 def pages(site):
+    """the html files of the built ``site``, in order."""
     return sorted(site.rglob("*.html"))
 
 
@@ -120,8 +128,10 @@ def markdown_links(site):
 
 
 def github_ids(root, site):
-    """each heading of a docs page whose built page lacks the id github gives it, so a link that
-    works on github would miss on the site."""
+    """each heading of a docs page whose built page lacks the id github gives it.
+
+    a link that works on github would miss on the site.
+    """
     docs = root / "docs"
     found = []
     for source in sorted(docs.rglob("*.md")):
@@ -151,8 +161,11 @@ def external(site):
 
 
 def apt_folder(site):
-    """the site's apt/ folder, which pages.yml's signing job alone makes, or none: its signed
-    Release lists every package found there."""
+    """the site's apt/ folder as a problem, or nothing when there is none.
+
+    pages.yml's signing job alone makes it, and its signed Release lists every package found
+    there.
+    """
     folder = site / "apt"
     return [f"{folder.name}/ is made by the job that signs the apt repository, not the site build"] \
         if folder.exists() or folder.is_symlink() else []

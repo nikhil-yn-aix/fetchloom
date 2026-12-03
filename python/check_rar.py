@@ -3,19 +3,21 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 from ci_journey import ROOT, Journey, Server, digest, require
 
 
 def extraction(warnings, platform=sys.platform):
-    """the one command fetchloom's rar warning gives for unpacking it on ``platform``: 7-Zip's on
-    windows, unar's on macos and unrar's elsewhere. other warnings, as about where the runner keeps
-    the cache, are not the rar's."""
+    """the one command fetchloom's rar warning gives for unpacking it on ``platform``.
+
+    that is 7-Zip's on windows, unar's on macos and unrar's elsewhere. other warnings, as about
+    where the runner keeps the cache, are not the rar's.
+    """
     packed = [warning for warning in warnings if warning.get('kind') == 'archive.packed']
     require(len(packed) == 1, f'expected one rar warning: {warnings}')
     commands = re.findall(r'`([^`]+)`', packed[0]['help'])
@@ -29,8 +31,10 @@ def extraction(warnings, platform=sys.platform):
 
 
 def check(binary, version, commit):
-    """add the rar fixture with ``binary`` under two names, run the command its warning gives and
-    require the fixture's own files."""
+    """add the rar fixture with ``binary`` under two names, then run the command its warning gives.
+
+    it requires the fixture's own files.
+    """
     fixture = ROOT / 'tests/fixtures/archives/libarchive-solid.rar'
     expected = json.loads(fixture.with_suffix('.json').read_text(encoding='utf-8'))
     cases = []

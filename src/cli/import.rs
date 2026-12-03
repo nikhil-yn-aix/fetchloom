@@ -220,11 +220,11 @@ fn other_import(manifest: &Manifest, name: &str, shown: &str, difference: Option
         .map(|number| format!("{name}-{number}"))
         .find(|numbered| !manifest.datasets.contains_key(numbered))
         .unwrap_or_else(|| "<name>".to_owned());
-    let path = super::shell_word(shown);
+    let path = crate::suggested::shell_word(shown);
     let keep = super::meant(
         &[shown],
         &[shown, "--as", &free],
-        super::project::command(&format!("add {path} --as {free}")),
+        crate::suggested::command(&format!("add {path} --as {free}")),
     );
     Error::new(
         Kind::Usage,
@@ -233,8 +233,8 @@ fn other_import(manifest: &Manifest, name: &str, shown: &str, difference: Option
     .detail(difference)
     .help(format!(
         "to pin these instead, run `{}`, then `{}`; to keep both, run `{keep}`",
-        super::project::command(&format!("remove {name}")),
-        super::project::command(&format!("add {path}"))
+        crate::suggested::command(&format!("remove {name}")),
+        crate::suggested::command(&format!("add {path}"))
     ))
 }
 
@@ -309,7 +309,7 @@ fn warn_in_git(output: &Output, project: &Path, (start, shown): (&Path, &str)) {
                 "run `{}`, then delete it or {ignore}",
                 crate::suggested::git(
                     project,
-                    &format!("rm -r --cached {}", super::shell_word(&named))
+                    &format!("rm -r --cached {}", crate::suggested::shell_word(&named))
                 )
             ),
         )
@@ -501,7 +501,7 @@ fn other_files(shown: &str, name: &str, difference: String) -> Error {
     .detail(difference)
     .help(format!(
         "supply the files {name} was imported from, or run `{}` and add these as a new import",
-        super::project::command(&format!("remove {name}"))
+        crate::suggested::command(&format!("remove {name}"))
     ))
 }
 
@@ -761,7 +761,7 @@ pub(super) fn located(typed: &str, here: &Path, home: Option<&Path>) -> Result<P
                 )
                 .help(format!(
                     "give the path of the folder or file, as in `{}`",
-                    super::project::command("add ./flowers")
+                    crate::suggested::command("add ./flowers")
                 ))
             })?
     } else if let Some(rest) = typed.strip_prefix('~') {
@@ -806,7 +806,7 @@ pub(super) fn located(typed: &str, here: &Path, home: Option<&Path>) -> Result<P
                 let shown = super::meant(
                     &[typed],
                     &[&guess],
-                    format!("fetchloom add {}", super::shell_word(&guess)),
+                    format!("fetchloom add {}", crate::suggested::shell_word(&guess)),
                 );
                 error.help(format!("did you mean `{shown}`?"))
             }
@@ -925,7 +925,7 @@ fn refuse_overlap(
         Some(overlap) => Err(
             Error::new(Kind::Usage, format!("{shown} {overlap}")).help(format!(
                 "name a folder of data outside the project's data folder, as in `{}`",
-                super::project::command("add ./raw")
+                crate::suggested::command("add ./raw")
             )),
         ),
     }
@@ -977,7 +977,7 @@ fn in_data_folder(
     {
         return error.help(format!(
             "it is part of {owner} already, so there is nothing to add; `{}` prints where {owner} is",
-            super::project::command(&format!("path {owner}"))
+            crate::suggested::command(&format!("path {owner}"))
         ));
     }
     let named = start
@@ -1021,7 +1021,7 @@ fn in_data_folder(
     error.help(format!(
         "move it out first, with {}, then run `{}` to place its files in {up}{data_dir}/{name}, or {keep}",
         crate::suggested::moving(shown.trim(), moved.strip_prefix("./").unwrap_or(&moved)),
-        super::project::command(&format!("add {}{renamed}", super::shell_word(&moved)))
+        crate::suggested::command(&format!("add {}{renamed}", crate::suggested::shell_word(&moved)))
     ))
 }
 
@@ -1220,7 +1220,7 @@ pub(super) fn walk(
         )
         .help(format!(
             "name a folder or a file, as in `{}`",
-            super::project::command("add ./flowers")
+            crate::suggested::command("add ./flowers")
         )));
     }
     walked.skipped.sort_unstable();
@@ -1708,11 +1708,11 @@ fn hold(folder: &Path, follow: bool) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     // listing access records the handle's sharing, which reading attributes alone does not, so
     // leaving out FILE_SHARE_DELETE then refuses a rename or a removal of the folder
+    use crate::volume::win32::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ_WRITE,
+    };
     const FILE_LIST_DIRECTORY: u32 = 0x1;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_SHARE_READ_WRITE: u32 = 0x3;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let flags = if follow {
         FILE_FLAG_BACKUP_SEMANTICS
     } else {

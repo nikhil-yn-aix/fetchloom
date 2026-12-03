@@ -1,10 +1,10 @@
 //! github: a release's files, at a tag or the newest, with the SHA-256 github states, and the
 //! commits and trees a folder of a repository is listed from. a tag or a branch can move, so the
 //! lock's SHA-256 names the bytes. a key goes to api.github.com only, so a private repository's
-//! files are pinned at its api, which serves them to a key that can read it: each file by its
-//! blob, which no push changes, and each release asset by its id, whose download github sends on
-//! to its storage without the key. a public repository's files come from github.com and its
-//! storage, which take no key.
+//! files are pinned at its api, which serves them to a key that can read it. each file is pinned
+//! by its blob, which no push changes, and each release asset by its id, whose download github
+//! sends on to its storage without the key. a public repository's files come from github.com and
+//! its storage, which take no key.
 
 use std::fmt;
 
@@ -323,10 +323,11 @@ impl Repo {
         }
     }
 
-    /// what the tree at `commit` holds in `folder`: a folder below the top by its own tree in one
-    /// answer, else the whole tree in one answer, or, where github cuts that short, the folders on
-    /// the way to `folder` one by one, then each of its subtrees whole where github allows; and
-    /// the requests github's rate limit left after the last answer, when it said.
+    /// what the tree at `commit` holds in `folder`. a folder below the top comes by its own tree
+    /// in one answer, else the whole tree in one answer. where github cuts that short, it comes as
+    /// the folders on the way to `folder` one by one, then each of its subtrees whole where github
+    /// allows. it also holds the requests github's rate limit left after the last answer, when
+    /// it said.
     pub(super) async fn tree(
         &self,
         api: &impl Api,
@@ -514,9 +515,9 @@ impl Repo {
             .unwrap_or_else(|_| unreachable!("a repository's api link is a link"))
     }
 
-    /// where a file of the repository at `commit` downloads from, and its size when that is sure:
-    /// a file of at least 1 KiB, too large for a git-lfs pointer, from raw.githubusercontent.com,
-    /// which serves what git holds; a smaller one from github.com, which sends a file git-lfs
+    /// where a file of the repository at `commit` downloads from, and its size when that is sure. a
+    /// file of at least 1 KiB, too large for a git-lfs pointer, comes from raw.githubusercontent.com,
+    /// which serves what git holds. a smaller one comes from github.com, which sends a file git-lfs
     /// keeps on to media.githubusercontent.com and any other to raw.githubusercontent.com.
     pub(super) fn file(&self, commit: &str, path: &str, size: Option<u64>) -> (Url, Option<u64>) {
         let large = size.filter(|size| *size >= crate::net::LFS_LARGEST);
@@ -586,17 +587,17 @@ pub(super) fn accept(url: &Url) -> Option<&'static str> {
 /// why a private repository's file that git-lfs keeps cannot be downloaded.
 pub(crate) const PRIVATE_LFS: &str = "github serves the files git-lfs keeps for a private repository only through github.com, where fetchloom sends no github key";
 
-/// what to do about the git-lfs pointer `url`, a private repository's blob at github's api,
-/// answered with, which its own bytes are: nothing downloads the file it stands for.
+/// the help for `url`, a private repository's blob at github's api, whose own bytes are a git-lfs
+/// pointer. nothing downloads the file the pointer stands for.
 pub(super) fn lfs_help(url: &Url) -> Option<String> {
     (served(url)?.0 == Served::Blob)
         .then(|| format!("{PRIVATE_LFS}: leave the file out to pin the others"))
 }
 
-/// the refusal of `url`, a private repository's file at github's api, which github answered 404
-/// for a request without a github key, as it answers for a repository it has not, and that
-/// repository, as `<owner>/<name>`. a repository made public since its pin serves the file to
-/// such a request.
+/// the repository, as `<owner>/<name>`, and the refusal for `url`, a private repository's file at
+/// github's api. they apply to a request without a github key, which github answers 404, as it
+/// does for a repository it does not have. a repository made public since its pin serves the
+/// file to such a request.
 pub(super) fn keyless(url: &Url) -> Option<(String, Error)> {
     let repository = served(url)?.1?;
     let refusal = Error::new(
@@ -611,7 +612,7 @@ pub(super) fn keyless(url: &Url) -> Option<(String, Error)> {
 }
 
 /// the error for github's limit on requests without a key, used up by downloads of files pinned
-/// at its api, as a repository's pinned while it was private are: a key lifts it.
+/// at its api, as a repository's pinned while it was private are. a key lifts it.
 pub(super) fn keyless_limit(url: &Url) -> Option<Error> {
     served(url).map(|_| limited(false))
 }
@@ -630,8 +631,8 @@ fn sent_key() -> Option<Origin> {
 }
 
 /// github's answer that it shows no repository `name` to the key that went, whose `what` a key
-/// that can read it would show: the key named by where it comes from, as hugging face's refusal
-/// names its own, so a person checks the key as well as the name at `page`.
+/// that can read it would show. the key is named by where it comes from, as hugging face's
+/// refusal names its own, so a person checks the key as well as the name at `page`.
 fn unseen(name: &str, page: String, what: &str) -> Error {
     let error = Error::new(
         Kind::AuthRequired,

@@ -1,12 +1,12 @@
 //! the documentation against the binary: options on their pages, commands and options in the
-//! agent guides, only real ones in shell examples, every setting, each JSON result, and every
-//! source file on the code map.
+//! agent guides, only real ones in shell examples, every setting, each JSON result, the exit codes
+//! and every source file on the code map. each page is held to the binary in one test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::support::{Result, Sandbox, json};
+use crate::support::{Result, Sandbox, json, text};
 
 /// the options each command family accepts, and the global ones, as `help --json` teaches them.
 struct Cli {
@@ -51,6 +51,11 @@ fn cli() -> Result<Cli> {
         families,
         commands,
     })
+}
+
+/// what `fetchloom help <topic>` prints.
+fn topic(name: &str) -> Result<String> {
+    text(&Sandbox::new()?.run(&["help", name])?.stdout)
 }
 
 fn repository() -> PathBuf {
@@ -297,6 +302,14 @@ fn settings(text: &str) -> BTreeSet<String> {
     found
 }
 
+/// the words of `text` shaped like an environment variable, as `HF_TOKEN` or `NETRC`.
+fn variable_words(text: &str) -> BTreeSet<&str> {
+    text.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .filter(|word| word.starts_with(|c: char| c.is_ascii_uppercase()))
+        .filter(|word| word.contains('_') || *word == "NETRC")
+        .collect()
+}
+
 #[test]
 fn every_setting_is_documented_and_every_documented_one_is_read() -> Result {
     let root = repository();
@@ -320,14 +333,27 @@ fn every_setting_is_documented_and_every_documented_one_is_read() -> Result {
         .iter()
         .flat_map(|text| settings(text))
         .collect();
-    let environment = fs::read_to_string(root.join("docs/user/reference/environment.md"))?;
+    let page = "docs/user/reference/environment.md";
+    let environment = fs::read_to_string(root.join(page))?;
     let mut problems: Vec<String> = read
         .iter()
         .filter(|name| !environment.contains(name.as_str()))
-        .map(|name| {
-            format!("{name} is read by fetchloom but not in docs/user/reference/environment.md")
-        })
+        .map(|name| format!("{name} is read by fetchloom but not in {page}"))
         .collect();
+    // the help topic names the variables the page does, and each other one it names is on the page
+    let environment_topic = topic("environment")?;
+    if settings(&environment_topic) != settings(&environment) {
+        problems.push(format!(
+            "the environment topic and {page} name different FETCHLOOM_ variables"
+        ));
+    }
+    for name in variable_words(&environment_topic) {
+        if !name.starts_with("FETCHLOOM_") && !environment.contains(&format!("`{name}`")) {
+            problems.push(format!(
+                "the environment topic names {name}, which {page} does not"
+            ));
+        }
+    }
     let mut documented = BTreeSet::new();
     for page in user_pages()? {
         documented.extend(settings(&fs::read_to_string(page)?));
@@ -347,10 +373,21 @@ fn every_setting_is_documented_and_every_documented_one_is_read() -> Result {
 }
 
 /// `completions` is left out, since its `--json` is always a usage error.
+/// the kinds a warning has, which the match of `Warning::name` names all of.
+fn warning_kinds(source: &str) -> BTreeSet<&str> {
+    source
+        .lines()
+        .skip_while(|line| !line.contains("fn name(self)"))
+        .take_while(|line| *line != "    }")
+        .filter_map(|line| line.split_once("=> \"")?.1.strip_suffix("\","))
+        .collect()
+}
+
 #[test]
-fn every_command_result_is_in_the_json_reference() -> Result {
+fn the_json_reference_has_every_command_result_and_warning_kind() -> Result {
     let cli = cli()?;
-    let page = fs::read_to_string(repository().join("docs/user/reference/json-output.md"))?;
+    let root = repository();
+    let page = fs::read_to_string(root.join("docs/user/reference/json-output.md"))?;
     let listed: BTreeSet<&str> = page
         .lines()
         .skip_while(|line| *line != "## Command results")
@@ -369,6 +406,120 @@ fn every_command_result_is_in_the_json_reference() -> Result {
         missing.is_empty(),
         "docs/user/reference/json-output.md has no result row for {missing:?}"
     );
+    let warnings = fs::read_to_string(root.join("src/output/warning.rs"))?;
+    let named = warning_kinds(&warnings);
+    assert!(named.len() > 50, "{named:?}");
+    let documented: BTreeSet<&str> = page
+        .lines()
+        .skip_while(|line| *line != "## Warning kinds")
+        .skip_while(|line| !line.starts_with("| `"))
+        .take_while(|line| line.starts_with('|'))
+        .filter_map(|row| row.split('`').nth(1))
+        .collect();
+    assert_eq!(
+        documented, named,
+        "docs/user/reference/json-output.md and Warning::name differ"
+    );
+    Ok(())
+}
+
+/// the kinds `help agents` gives with their exit codes, a line of its table starting a code or
+/// going on with the one above.
+fn agent_kinds(agents: &str) -> Vec<(u8, String)> {
+    let mut code = 0;
+    let mut found = Vec::new();
+    for line in agents
+        .lines()
+        .skip_while(|line| !line.starts_with("errors[0].kind"))
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+    {
+        let (number, kinds) = line.trim().split_once("  ").unwrap_or(("", line));
+        if let Ok(number) = number.parse() {
+            code = number;
+        }
+        for kind in kinds
+            .split(',')
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+        {
+            found.push((code, kind.to_owned()));
+        }
+    }
+    found
+}
+
+/// the kinds and codes exit-codes.md gives: each cell of backticked names after the code, in
+/// the table that starts with `header`.
+fn documented_kinds(page: &str, header: &str) -> Vec<(Option<u8>, String)> {
+    let mut found = Vec::new();
+    for row in page
+        .lines()
+        .skip_while(|line| !line.starts_with(header))
+        .skip(2)
+        .take_while(|line| line.starts_with("| "))
+    {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let code = cells[1].parse::<u8>().ok();
+        let names = if code.is_some() { cells[2] } else { cells[1] };
+        for name in names.split('`').skip(1).step_by(2) {
+            found.push((code, name.to_owned()));
+        }
+    }
+    found
+}
+
+/// the page gives each kind its exit code and next step and no kind that does not exist, and
+/// the help topic says what the page says of each code. a kind is listed by its name, or as one
+/// of a family such as `network.*`.
+#[test]
+fn the_exit_codes_page_matches_the_kinds_and_the_topic() -> Result {
+    let page = fs::read_to_string(repository().join("docs/user/reference/exit-codes.md"))?;
+    let kinds = agent_kinds(&topic("agents")?);
+    assert!(kinds.len() > 20, "{kinds:?}");
+    let mut coded: Vec<(Option<u8>, String)> = kinds
+        .iter()
+        .map(|(code, name)| (Some(*code), name.clone()))
+        .collect();
+    coded.sort();
+    let mut by_code = documented_kinds(&page, "| Exit |");
+    by_code.sort();
+    assert_eq!(by_code, coded, "the exit codes of exit-codes.md");
+    let mut named: Vec<&str> = kinds.iter().map(|(_, name)| name.as_str()).collect();
+    named.sort_unstable();
+    let mut steps: Vec<String> = documented_kinds(&page, "| Kind |")
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    steps.sort();
+    assert_eq!(steps, named, "the kinds with a next step in exit-codes.md");
+    let topic = topic("exit-codes")?;
+    for line in page.lines().filter(|line| line.starts_with("| ")) {
+        let Some(code) = line[2..]
+            .split(' ')
+            .next()
+            .filter(|code| code.parse::<u8>().is_ok())
+        else {
+            continue;
+        };
+        let said: String = topic
+            .lines()
+            .skip_while(|row| !row.trim_start().starts_with(&format!("{code} ")))
+            .enumerate()
+            .take_while(|(at, row)| *at == 0 || row.starts_with("       "))
+            .map(|(_, row)| row)
+            .collect();
+        assert!(!said.is_empty(), "exit {code}");
+        for kind in line.split('`').skip(1).step_by(2) {
+            let family = kind
+                .split_once('.')
+                .map(|(family, _)| format!("{family}.*"));
+            assert!(
+                said.contains(kind) || family.is_some_and(|family| said.contains(&family)),
+                "exit {code} lacks {kind}: {said}"
+            );
+        }
+    }
     Ok(())
 }
 

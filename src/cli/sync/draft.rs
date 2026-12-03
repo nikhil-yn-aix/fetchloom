@@ -1086,7 +1086,7 @@ pub(super) fn link(dataset: &str, file: &LockedFile) -> Result<Url, Error> {
         // `fetchloom lock` keeps a dataset whose entry did not change, link and all
         .help(format!(
             "restore data.lock from git, or run `{}`, which resolves it again and may pin newer data",
-            crate::cli::project::command(&format!("lock --upgrade {dataset}"))
+            crate::suggested::command(&format!("lock --upgrade {dataset}"))
         ))
     })
 }
@@ -1404,7 +1404,7 @@ fn only_unselected(name: &str, patterns: Patterns, unselected: &[&str]) -> Error
     let first = unselected[0];
     let pattern = glob::escape(first);
     let keep = match patterns {
-        Patterns::OnCommandLine => format!("--select {}", crate::cli::shell_word(&pattern)),
+        Patterns::OnCommandLine => format!("--select {}", crate::suggested::shell_word(&pattern)),
         Patterns::InDataToml => format!(
             "select = [{}] to datasets.{name} in data.toml",
             toml_edit::Value::from(pattern.as_str())
@@ -1644,24 +1644,24 @@ fn inside(
         (None, Patterns::OnCommandLine) => format!(
             "--select chooses among the files the link lists, and {archive} is one of them, unpacked whole. to keep only some files inside it, leave --select out and keep what you need from the folder it unpacks to, which --dir names for get. in a project, a members table keeps them instead, as select = [{select}] under [datasets.<name>.members.{}] in data.toml, or `{}` leaves files out",
             archive::toml_key(archive),
-            crate::cli::project::command("exclude <path>")
+            crate::suggested::command("exclude <path>")
         ),
         (None, Patterns::InDataToml) => format!(
             "select chooses among the files the source lists, and {archive} is one of them, unpacked whole. to keep only some files inside it, move the pattern to a members table, as select = [{select}] under [datasets.{name}.members.{}], or leave files out with `{}`",
             archive::toml_key(archive),
-            crate::cli::project::command("exclude <path>")
+            crate::suggested::command("exclude <path>")
         ),
         (Some(shards), Patterns::OnCommandLine) => format!(
             "--select chooses among the files the link lists, and its {} are among them, each unpacked whole. to keep only some files inside them, leave --select out and keep what you need from the folders they unpack to, which --dir names for get. in a project, one members table keeps them for every shard instead, as select = [{select}] under [datasets.<name>.members.{}] in data.toml, or `{}` leaves files out",
             shards.told(),
             archive::toml_key(&shards.key()),
-            crate::cli::project::command("exclude <path>")
+            crate::suggested::command("exclude <path>")
         ),
         (Some(shards), Patterns::InDataToml) => format!(
             "select chooses among the files the source lists, and its {} are among them, each unpacked whole. to keep only some files inside them, move the pattern to one members table for every shard, as select = [{select}] under [datasets.{name}.members.{}], or leave files out with `{}`",
             shards.told(),
             archive::toml_key(&shards.key()),
-            crate::cli::project::command("exclude <path>")
+            crate::suggested::command("exclude <path>")
         ),
     }
 }

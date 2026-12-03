@@ -1,7 +1,7 @@
 //! what a warning is about, which `--json` names as its `kind`, so a script can act on one
 //! without reading its words, which may change.
 
-/// a warning's kind. each is named in docs/user/reference/json-output.md, which a test checks.
+/// a warning's kind. each is named in the JSON reference, which `tests/cli/docs.rs` checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Warning {
     /// an archive stays packed: fetchloom does not unpack its format, it needs other parts, it
@@ -254,115 +254,5 @@ impl Warning {
             Warning::SpaceShort => "space.short",
             Warning::TraceUnwritable => "trace.unwritable",
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Warning;
-
-    /// every kind, listed once. a kind missing from the list fails to compile, since the match
-    /// in it must name them all.
-    macro_rules! every_kind {
-        ($($kind:ident),* $(,)?) => {{
-            fn listed(kind: Warning) {
-                match kind {
-                    $(Warning::$kind)|* => {}
-                }
-            }
-            let _ = listed;
-            [$(Warning::$kind),*]
-        }};
-    }
-
-    /// the JSON reference names no kind that does not exist, so a script can look up each it meets.
-    #[test]
-    fn every_warning_kind_is_documented() {
-        let kinds = every_kind![
-            ArchivePacked,
-            ArchiveUnproven,
-            ArchiveUnreadable,
-            AuthKeyRemains,
-            AuthKeyUnsendable,
-            AuthNoKeyring,
-            AuthOverridden,
-            AuthReadable,
-            AuthUnusable,
-            CacheChanged,
-            CacheForeign,
-            CacheOverBudget,
-            CacheUnreadable,
-            CacheUnregistered,
-            CacheUnshared,
-            CacheUntagged,
-            DownloadEncoded,
-            DownloadOpenFiles,
-            DownloadUnnamed,
-            DownloadWebPage,
-            ExportIncomplete,
-            ExportLeftOut,
-            GitDataFolderIgnored,
-            GitDatasetUnignored,
-            GitDataLinkUnignored,
-            GitFolderInTree,
-            GitImportInTree,
-            GitLockPartUntracked,
-            ImportSkipped,
-            LicenseRestricted,
-            LockListMissing,
-            LockStalePart,
-            MergeFormatting,
-            MergeLeftOut,
-            MergeUnpinned,
-            MirrorDamaged,
-            MirrorSkipped,
-            NameTaken,
-            NetworkPrivateOrigin,
-            NetworkRetry,
-            OutputChanged,
-            OutputElsewhere,
-            PathTilde,
-            PlaceAdoptedRemoved,
-            PlaceBlocked,
-            PlaceCopied,
-            PlaceExcludeUnreached,
-            PlaceKept,
-            PlaceLeftBehind,
-            PlaceOverwritten,
-            PlacePathFolder,
-            PlaceRestored,
-            PlaceSetAside,
-            PlaceUnportable,
-            ProjectNotRestored,
-            ProjectOwnerRemoved,
-            ProjectRPackage,
-            PushLeftOut,
-            SearchPartial,
-            SettingsBroken,
-            SettingsColorsUnread,
-            SettingsMissingFolder,
-            SettingsOverridden,
-            SettingsSwitchUnread,
-            SettingsUnknownVariable,
-            SourceArchived,
-            SourceExcludeUnmatched,
-            SourceModified,
-            SourceMoved,
-            SourcePartial,
-            SpaceShort,
-            TraceUnwritable,
-        ];
-        let mut named: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
-        named.sort_unstable();
-        let docs = include_str!("../../docs/user/reference/json-output.md");
-        let mut documented: Vec<&str> = docs
-            .lines()
-            .skip_while(|line| *line != "## Warning kinds")
-            .skip_while(|line| !line.starts_with("| `"))
-            .take_while(|line| line.starts_with('|'))
-            .filter_map(|row| row.split('`').nth(1))
-            .collect();
-        documented.sort_unstable();
-        assert_eq!(documented, named);
     }
 }

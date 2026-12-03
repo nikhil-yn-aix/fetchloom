@@ -1,6 +1,6 @@
 //! ENA, the european nucleotide archive: the read files of the runs an accession names, with the
 //! MD5 and size ENA states. an accession names reads, not bytes, so a reference names one kind of
-//! file, FASTQ unless it says otherwise; runs under controlled access are left out.
+//! file, FASTQ unless it says otherwise. runs under controlled access are left out.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -112,8 +112,8 @@ impl Accession {
         })
     }
 
-    /// lists the files of every run the accession names, a run's own at the top of the dataset
-    /// and those of several runs each in a folder named by its run.
+    /// lists the files of every run the accession names. one run's files sit at the top of the
+    /// dataset, and the files of several runs each go in a folder named by its run.
     pub(super) async fn resolve(&self, api: &impl Api) -> Result<Listing, Error> {
         let count = self.count(api).await?;
         if count == 0 {

@@ -273,9 +273,9 @@ fn unavailable_entries_count_toward_the_listing_limit() {
     }
 }
 
-/// gdown's public test folders, read for real: `deep_folder` lists the files of every folder in
-/// it, and `files_2` keeps the resource key of a file shared before 2021, which downloads with it
-/// to the bytes pinned here from a download on 2026-11-13, the 5 bytes of `spam.txt`.
+/// gdown's public test folders, read for real. `deep_folder` lists the files of every folder in
+/// it. `files_2` keeps the resource key of a file shared before 2021, which downloads with it to
+/// the bytes pinned here from a download on 2026-11-13, the 5 bytes of `spam.txt`.
 #[test]
 #[ignore = "live: talks to drive.google.com and drive.usercontent.google.com"]
 fn live_drive_folder() {

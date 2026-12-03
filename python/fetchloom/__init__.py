@@ -46,9 +46,9 @@ _UNTAKEN = {
 _QUOTED = re.compile(r'`[^`]*`|"[^"]*"')
 # a fetchloom command in backticks, which fetchloom words with the arguments the helper gave it
 _COMMAND = re.compile(r"`fetchloom ([^`]*)`")
-# how many of the last lines fetchloom said on stderr an error without a JSON answer repeats
+# how many of fetchloom's last stderr lines an error without a JSON answer repeats
 _TAIL = 20
-# whether fetchloom words the commands it suggests for powershell and cmd, as on windows
+# true where fetchloom words the commands it suggests for powershell and cmd, as on windows
 _WINDOWS = sys.platform == "win32"
 # the marks fetchloom puts around a word it withholds from a command, as src/suggested.rs does
 _MARKS = frozenset("\uf8e0\uf8e1")
@@ -79,13 +79,17 @@ class Error(Exception):
     """a fetchloom run that failed.
 
     ``kind`` is the JSON error's kind, such as ``usage`` or ``network.unreachable``, and
-    ``message`` its summary. ``details`` lists supporting lines, ``help`` is advice for a person
-    or None, and ``code`` is the exit code. ``kind`` is None when fetchloom stopped without a JSON
-    answer, and ``message`` then ends with the last lines it said on stderr. ``code`` is None when
-    the helper raised the error itself, with no process to exit. ``result`` is the JSON result
-    fetchloom gave with the error, as a sync that placed some datasets lists them in
-    ``datasets`` and those that wait in ``waiting``, or None. ``str(error)`` reads like the
-    command line's error: the message, then each detail and the help on a line of its own.
+    ``message`` is its summary. ``details`` lists supporting lines, ``help`` is advice for a
+    person or None, and ``code`` is the exit code.
+
+    ``kind`` is None when fetchloom stopped without a JSON answer, and ``message`` then ends
+    with the last lines it said on stderr. ``code`` is None when the helper raised the error
+    itself, with no process to exit. ``result`` is the JSON result fetchloom gave with the
+    error, or None. a sync that placed some datasets lists them in ``datasets`` and those that
+    wait in ``waiting``.
+
+    ``str(error)`` reads like the command line's error: the message, then each detail and the
+    help on a line of its own.
     """
 
     def __init__(
@@ -126,8 +130,9 @@ def path(
 
     ``name`` is a dataset name such as ``iris``, or a path inside a dataset such as
     ``iris/Iris.csv``. ``project`` is the project folder or any folder inside it. a dataset
-    not in place yet is synced alone first, which may download its data. ``yes=True``
-    approves large downloads, and ``offline=True`` prevents network requests.
+    that is not in place yet is synced alone first, which may download its data.
+
+    ``yes=True`` approves large downloads, and ``offline=True`` prevents network requests.
     ``locked=True`` never changes data.lock: when that sync would, it raises :class:`Error`
     with kind ``lock.outdated``.
     """
@@ -136,13 +141,13 @@ def path(
     try:
         answer = _run([*arguments, "--", name], project, keywords)
     except Error as error:
-        meant = _meant(error.help, project, _placeholders(error.details))
-        if meant is None:
+        guessed = _guessed_name(error.help, project, _placeholders(error.details))
+        if guessed is None:
             raise
-        call = _path_call(meant, project, {"yes": yes, "offline": offline, "locked": locked})
-        help = _escaped(f"did you mean `{call}`?")
-        details = _still_named(error.details, error.message, help)
-        raise Error(error.kind, error.message, details, help, error.code, error.result) from None
+        call = _path_call(guessed, project, {"yes": yes, "offline": offline, "locked": locked})
+        advice = _escaped(f"did you mean `{call}`?")
+        details = _still_named(error.details, error.message, advice)
+        raise Error(error.kind, error.message, details, advice, error.code, error.result) from None
     return Path(answer["path"])
 
 
@@ -159,22 +164,24 @@ def sync(
     """make the project's data folder match data.lock and return the project's absolute root.
 
     ``project`` is the project folder or any folder inside it. ``names``, such as ``["iris"]``
-    or ``"iris"``, syncs those datasets alone; the others keep their pins and files, and the
+    or ``"iris"``, syncs those datasets alone. the others keep their pins and files, and the
     next sync without names checks them all. a file edited by hand stays, reported as a python
     warning. a link to the cache's copy that was edited in place is put back as pinned, and its
     warning names the file beside it that keeps the changed bytes.
 
     ``strict=True`` raises :class:`Error` with kind ``data.not_ready`` and code 1, as
-    ``sync --strict`` does, when the data is not ready to use afterwards: a file it kept, or a
-    dataset data.lock does not pin as data.toml asks, each named in ``details`` with what makes
-    it ready. ``yes=True`` approves a
-    download above 10 GiB, or the size the ``ask_above`` setting gives, which otherwise raises
-    kind ``unconfirmed``. ``offline=True`` prevents network requests. ``locked=True`` raises kind
-    ``lock.outdated`` instead of updating a missing or out-of-date data.lock, for the named
-    datasets alone when ``names`` names some.
-    ``verify=True`` checks the SHA-256 of every placed file and of each cached file it places, as
-    ``sync --verify`` does, and puts back or downloads again one whose bytes changed though its
-    size and time did not.
+    ``sync --strict`` does, when the data is not ready to use afterwards. that means a file it
+    kept, or a dataset data.lock does not pin as data.toml asks. each is named in ``details``
+    with what makes it ready.
+
+    ``yes=True`` approves a download above 10 GiB, or the size the ``ask_above`` setting gives.
+    without it, such a download raises kind ``unconfirmed``. ``offline=True`` prevents network
+    requests. ``locked=True`` raises kind ``lock.outdated`` instead of updating a missing or
+    out-of-date data.lock, for the named datasets alone when ``names`` names some.
+
+    ``verify=True`` checks the SHA-256 of every placed file and of each cached file it places,
+    as ``sync --verify`` does. a file whose bytes changed though its size and time did not is
+    put back or downloaded again.
     """
     arguments = _options(["sync"], yes, offline, locked)
     if verify:
@@ -188,12 +195,12 @@ def sync(
     try:
         result = _run(arguments, project, {"project", *switches})
     except Error as error:
-        meant = _meant_names(error.help, project, _placeholders(error.details))
-        if meant is None:
+        guessed = _guessed_names(error.help, project, _placeholders(error.details))
+        if guessed is None:
             raise
-        help = _escaped(f"did you mean `{_sync_call(meant, project, switches)}`?")
-        details = _still_named(error.details, error.message, help)
-        raise Error(error.kind, error.message, details, help, error.code, error.result) from None
+        advice = _escaped(f"did you mean `{_sync_call(guessed, project, switches)}`?")
+        details = _still_named(error.details, error.message, advice)
+        raise Error(error.kind, error.message, details, advice, error.code, error.result) from None
     return Path(result["project"])
 
 
@@ -210,22 +217,29 @@ def get(
 ) -> Path:
     """download a link once, without a project, and return where it went.
 
-    ``link`` is a link, a DOI or an id such as ``zenodo:3608990``. with ``path``, the one
-    file the link resolves to is written at exactly that path, writable, and that path is
-    returned, so ``pd.read_csv(fetchloom.get(url, "data.csv"))`` works. a file already there
-    that holds the same bytes stays as it is; one holding other bytes raises :class:`Error`
-    with kind ``local.not_empty`` unless ``force=True``, which needs ``path``, replaces it.
-    without ``path``, the download goes into a new folder named after it, or into
-    ``folder``, and the folder is returned; giving both raises kind ``usage``. a leading ``~``
-    in ``path`` or ``folder`` is your home folder, as pandas reads it. ``sha256`` is the hash
-    the one file must have, and with ``path`` a file already holding it is kept without a
-    download. ``decompress=True`` decompresses a single ``.gz``, ``.bz2``, ``.xz`` or ``.zst``
-    file: ``path`` then holds the decompressed bytes, and a folder holds the file under its name
+    ``link`` is a link, a DOI or an id such as ``zenodo:3608990``.
+
+    with ``path``, the one file the link resolves to is written at exactly that path, writable,
+    and that path is returned, so ``pd.read_csv(fetchloom.get(url, "data.csv"))`` works. a file
+    already there that holds the same bytes stays as it is. one holding other bytes raises
+    :class:`Error` with kind ``local.not_empty`` unless ``force=True`` replaces it, which needs
+    ``path``.
+
+    without ``path``, the download goes into a new folder named after it, or into ``folder``,
+    and the folder is returned. giving both raises kind ``usage``. a leading ``~`` in ``path``
+    or ``folder`` is your home folder, as pandas reads it.
+
+    ``sha256`` is the hash the one file must have. with ``path``, a file already holding it is
+    kept without a download.
+
+    ``decompress=True`` decompresses a single ``.gz``, ``.bz2``, ``.xz`` or ``.zst`` file.
+    ``path`` then holds the decompressed bytes, and a folder holds the file under its name
     without the ending. ``sha256`` still names the bytes as they downloaded, as pooch's
     ``known_hash`` does. an archive, as ``.tar.gz``, is not decompressed: get unpacks it into
-    the folder, and ``path`` keeps it as it came. ``yes=True`` approves large downloads;
-    ``offline=True`` prevents network requests, and keeps a file at ``path`` that still holds
-    what the link served last time.
+    the folder, and ``path`` keeps it as it came.
+
+    ``yes=True`` approves large downloads. ``offline=True`` prevents network requests, and
+    keeps a file at ``path`` that still holds what the link served last time.
     """
     if path is not None and folder is not None:
         raise Error(
@@ -250,16 +264,16 @@ def get(
     try:
         result = _run([*arguments, "--", link], ".", keywords)
     except Error as error:
-        meant = _meant_link(error.help)
-        if meant is None:
+        guess = _guessed_link(error.help)
+        if guess is None:
             raise
-        guessed, after = meant
+        link_guessed, after = guess
         given = {"path": path, "folder": folder, "sha256": sha256}
         switches = {"decompress": decompress, "force": force, "yes": yes, "offline": offline}
-        call = _get_call(guessed, given, switches)
-        help = _escaped(f"did you mean `{call}`?{after}")
-        details = _still_named(error.details, error.message, help)
-        raise Error(error.kind, error.message, details, help, error.code, error.result) from None
+        call = _get_call(link_guessed, given, switches)
+        advice = _escaped(f"did you mean `{call}`?{after}")
+        details = _still_named(error.details, error.message, advice)
+        raise Error(error.kind, error.message, details, advice, error.code, error.result) from None
     return Path(result["file"] if path is not None else result["folder"])
 
 
@@ -269,9 +283,12 @@ def _local(path: str | os.PathLike[str]) -> str:
 
 
 def _escaped(text: str) -> str:
-    """``text`` with each control character, bidi controls among them, written as an escape, as
-    the command line writes it, so a name from a cloned project or a server cannot recolor the
-    terminal, set its title or reorder its words: a tab as ``\\t``, an escape as ``\\u{1b}``."""
+    """``text`` with each control character written as an escape, as the command line writes it.
+
+    bidi controls count as control characters. a name from a cloned project or a server then
+    cannot recolor the terminal, set its title or reorder its words. a tab becomes ``\\t`` and an
+    escape ``\\u{1b}``.
+    """
     short = {"\t": "\\t", "\n": "\\n", "\r": "\\r"}
     return _CONTROL.sub(lambda found: short.get(found[0], f"\\u{{{ord(found[0]):x}}}"), text)
 
@@ -279,19 +296,24 @@ def _escaped(text: str) -> str:
 def _shell_word(word: str, windows: bool | None = None) -> str:
     """``word`` as fetchloom shows it in the commands it suggests, so a shell reads it as typed.
 
-    a word starting with ``~`` or ``=``, which zsh expands, ``@``, which powershell splats, or
-    ``%``, as fish's ``%self``, is quoted, as is one holding ``~`` after an ``=``, which bash
-    expands. a word holding the marks fetchloom puts around a word it withholds is withheld
-    everywhere, and on ``windows``, this machine's system unless given, so is a word holding what
-    cmd acts on even inside quotes, ``& | < > ^ % !``, or what powershell's quoting cannot keep,
-    ``$``, a backtick or a double quote, straight or curly: fetchloom shows ``"<file>"`` for a path
-    to a file and ``"<name>"`` for any other, and names the word on a line of its own. any other
-    word there is double-quoted, which powershell and cmd both read as written, as is one holding a
-    comma or starting with one ``-`` and holding a dot, which powershell would change, and a
-    backslash ending it is doubled inside the quotes. elsewhere double quotes keep a word literal
-    unless it holds ``$``, a backtick, a double quote, ``!``, which bash and zsh expand from their
-    history, or a backslash; then it is single-quoted, and a single quote or a backslash goes
-    outside the quotes, escaped, since fish reads a backslash inside them as an escape too.
+    a word is quoted when it starts with ``~`` or ``=``, which zsh expands, ``@``, which
+    powershell splats, or ``%``, as fish's ``%self``. it is also quoted when it holds ``~``
+    after an ``=``, which bash expands.
+
+    a word holding the marks fetchloom puts around a word it withholds is withheld everywhere.
+    on ``windows``, which is this machine's system unless given, so is a word holding what cmd
+    acts on even inside quotes, ``& | < > ^ % !``, or what powershell's quoting cannot keep:
+    ``$``, a backtick or a double quote, straight or curly. fetchloom shows ``"<file>"`` for a
+    path to a file and ``"<name>"`` for any other, and names the word on a line of its own.
+
+    any other word on windows is double-quoted, which powershell and cmd both read as written.
+    that includes one holding a comma and one starting with a single ``-`` and holding a dot,
+    which powershell would change. a backslash ending the word is doubled inside the quotes.
+
+    elsewhere, double quotes keep a word literal unless it holds ``$``, a backtick, a double
+    quote, a backslash or ``!``, which bash and zsh expand from their history. such a word is
+    single-quoted, and a single quote or a backslash goes outside the quotes, escaped, since
+    fish reads a backslash inside them as an escape too.
     """
     if windows is None:
         windows = _WINDOWS
@@ -329,8 +351,10 @@ def _shell_word(word: str, windows: bool | None = None) -> str:
 
 
 def _options(arguments: list[str], yes: bool, offline: bool, locked: bool) -> list[str]:
-    """append ``--yes``, ``--offline`` and ``--locked`` to ``arguments`` for each one that is on, and
-    return the same list."""
+    """add ``--yes``, ``--offline`` and ``--locked`` to ``arguments`` for each one that is on.
+
+    it returns the same list.
+    """
     for flag, wanted in [("--yes", yes), ("--offline", offline), ("--locked", locked)]:
         if wanted:
             arguments.append(flag)
@@ -355,38 +379,40 @@ def _run(arguments: list[str], project: str | os.PathLike[str], keywords: set[st
             code=finished.returncode,
         ) from None
 
-    def told(text: str, placeholders: dict[str, str]) -> str:
+    def reworded(text: str, placeholders: dict[str, str]) -> str:
         # a line naming a withheld word gives it as fetchloom wrote it, flags and all
         if _WITHHELD.fullmatch(text):
             return text
-        return _spoken(_as_typed(text, project, placeholders), keywords)
+        return _as_keywords(_as_typed(text, project, placeholders), keywords)
 
     for warning in answer["warnings"]:
         placeholders = _placeholders(warning["details"])
-        message = told(warning["message"], placeholders)
-        help = told(warning["help"], placeholders) if warning["help"] else None
+        message = reworded(warning["message"], placeholders)
+        advice = reworded(warning["help"], placeholders) if warning["help"] else None
         # as fetchloom prints a warning: what a placeholder in it stands for comes before the help
-        said = [message, *_named(warning["details"], message, help), help]
-        warnings.warn(_escaped("; ".join(filter(None, said))), stacklevel=3)
+        parts = [message, *_named(warning["details"], message, advice), advice]
+        warnings.warn(_escaped("; ".join(filter(None, parts))), stacklevel=3)
     if answer["status"] != "ok":
         error = answer["errors"][0]
         placeholders = _placeholders(error["details"])
-        help = error["help"]
+        advice = error["help"]
         if error["kind"] == "project.not_found":
             # a script or notebook often runs in another folder than its project's
-            help = _no_project(project)
-        elif help:
-            help = told(help, placeholders)
-        message = told(error["message"], placeholders)
-        details = _still_named([told(detail, placeholders) for detail in error["details"]], message, help)
+            advice = _no_project(project)
+        elif advice:
+            advice = reworded(advice, placeholders)
+        message = reworded(error["message"], placeholders)
+        details = _still_named([reworded(detail, placeholders) for detail in error["details"]], message, advice)
         raise Error(error["kind"], _escaped(message), [_escaped(detail) for detail in details],
-                    None if help is None else _escaped(help), finished.returncode, answer.get("result"))
+                    None if advice is None else _escaped(advice), finished.returncode, answer.get("result"))
     return answer["result"]
 
 
 def _placeholders(details: list[str]) -> dict[str, str]:
-    """each word fetchloom withheld from a command on windows, by the lines of ``details`` naming
-    it, with the placeholder it shows instead."""
+    """the words fetchloom withheld from a command on windows, each with the placeholder it shows.
+
+    ``details`` holds a line naming each withheld word.
+    """
     return {match.group(2): match.group(1) for match in map(_WITHHELD.fullmatch, details) if match}
 
 
@@ -397,17 +423,22 @@ def _named(details: list[str], *texts: str | None) -> list[str]:
 
 
 def _still_named(details: list[str], *texts: str | None) -> list[str]:
-    """``details`` without a line naming a withheld word whose placeholder neither ``texts`` nor the
-    other details still show, as once the helper takes ``-C=<folder>`` out of a command."""
+    """``details`` without a line naming a withheld word whose placeholder nothing else shows.
+
+    the placeholder may be in ``texts`` or in the other details. this drops the line naming a
+    folder once the helper takes ``-C=<folder>`` out of a command.
+    """
     kept = [detail for detail in details if not _WITHHELD.fullmatch(detail)]
     named = _named(details, *texts, *kept)
     return [detail for detail in details if detail in kept or detail in named]
 
 
 def _folder_shown(folder: str, placeholders: dict[str, str]) -> str | None:
-    """``folder`` as fetchloom shows it after ``-C``: quoted as :func:`_shell_word` quotes it, or,
-    where it withholds a folder no command can hold, the placeholder ``placeholders`` gives it, in
-    double quotes. none for one withheld without one."""
+    """``folder`` as fetchloom shows it after ``-C``, quoted as :func:`_shell_word` quotes it.
+
+    where fetchloom withholds a folder no command can hold, it is the placeholder from
+    ``placeholders`` in double quotes, or None when there is no placeholder for it.
+    """
     if _MARKS.intersection(folder) or (_WINDOWS and _UNSAFE_ON_WINDOWS.intersection(folder)):
         # the line naming a folder holding the marks writes them out
         written = folder.replace("\uf8e0", "\\u{f8e0}").replace("\uf8e1", "\\u{f8e1}")
@@ -417,21 +448,25 @@ def _folder_shown(folder: str, placeholders: dict[str, str]) -> str | None:
 
 
 def _given(project: str | os.PathLike[str], placeholders: dict[str, str]) -> str | None:
-    """the ``-C=<folder>`` word the helper gives fetchloom for ``project``, as fetchloom repeats it in
-    a command line it retypes: quoted as :func:`_shell_word` quotes it, or by the placeholder
-    ``placeholders`` gives it where fetchloom withholds it, or None for one withheld without one."""
+    """the ``-C=<folder>`` word the helper gives fetchloom for ``project``, as fetchloom repeats it.
+
+    fetchloom repeats it in a command line it retypes. the word is quoted as :func:`_shell_word`
+    quotes it, or is the placeholder from ``placeholders`` where fetchloom withholds it, or None
+    when it is withheld without a placeholder.
+    """
     return _folder_shown(f"-C={_local(project)}", placeholders)
 
 
 def _as_typed(text: str, project: str | os.PathLike[str], placeholders: dict[str, str]) -> str:
     """``text`` with each ``fetchloom`` command in backticks as a person types it at a terminal.
 
-    fetchloom words them with the arguments the helper gave it, so each leaves out the
-    ``--json`` and ``--progress`` the helper passes, the ``-C`` that names the working folder
-    when ``project`` is that folder, as the helper gave it, as ``-C=.``, or as fetchloom names the
-    folder a run worked in before each command it suggests, spelled out or by the placeholder
-    ``placeholders`` gives it, and the ``--`` the helper puts before names, unless a name after it
-    starts with ``-``.
+    fetchloom words each command with the arguments the helper gave it, so the helper's additions
+    are taken out. those are the ``--json`` and ``--progress`` it passes, and the ``--`` it puts
+    before names, unless a name after it starts with ``-``.
+
+    when ``project`` is the working folder, the ``-C`` naming it goes too. it is either the one
+    the helper gave, as ``-C=.``, or the one fetchloom puts before each command it suggests to
+    name the folder a run worked in, spelled out or as the placeholder ``placeholders`` gives it.
     """
     given = _given(project, placeholders)
     # how fetchloom names the folder a run worked in: this one, or the project given whole
@@ -471,40 +506,48 @@ def _as_typed(text: str, project: str | os.PathLike[str], placeholders: dict[str
     return text
 
 
-def _meant(help: str | None, project: str | os.PathLike[str], placeholders: dict[str, str]) -> str | None:
-    """the name fetchloom guessed was meant in ``help``, its did-you-mean for a name given to
-    ``path`` in ``project``, whose folder ``placeholders`` may name, that names nothing, or None
-    for any other help and for a name a shell needs quoted. that help repeats the command line as
-    typed, so the folder after ``-C`` is ``project`` as the helper gave it."""
+def _guessed_name(advice: str | None, project: str | os.PathLike[str], placeholders: dict[str, str]) -> str | None:
+    """the name fetchloom guessed was meant, read from its did-you-mean in ``advice``.
+
+    the guess answers a name given to ``path`` in ``project`` that names nothing. ``project`` is a
+    folder ``placeholders`` may name. it is None for any other advice and for a name a shell needs
+    quoted. that advice repeats the command line as typed, so the folder after ``-C`` is
+    ``project`` as the helper gave it.
+    """
     folder = _typed_folder(project, placeholders)
     if folder is None:
         return None
     flags = "(?: --(?:yes|offline|locked))*"
     guess = re.fullmatch(
-        rf"did you mean `fetchloom {re.escape(folder)}path{flags} ([A-Za-z0-9_./:@%+=,~-]+)`\?", help or ""
+        rf"did you mean `fetchloom {re.escape(folder)}path{flags} ([A-Za-z0-9_./:@%+=,~-]+)`\?", advice or ""
     )
     return guess.group(1) if guess else None
 
 
-def _meant_names(help: str | None, project: str | os.PathLike[str], placeholders: dict[str, str]) -> list[str] | None:
-    """the names fetchloom guessed were meant in ``help``, its did-you-mean for names given to
-    ``sync``, as :func:`_meant` reads one given to ``path``."""
+def _guessed_names(advice: str | None, project: str | os.PathLike[str], placeholders: dict[str, str]) -> list[str] | None:
+    """the names fetchloom guessed were meant, read from its did-you-mean in ``advice``.
+
+    this is the guess for names given to ``sync``, read as :func:`_guessed_name` reads one given
+    to ``path``.
+    """
     folder = _typed_folder(project, placeholders)
     if folder is None:
         return None
     flags = "(?: --(?:yes|offline|locked|verify|strict))*"
     name = "[A-Za-z0-9_./:@%+=,~][A-Za-z0-9_./:@%+=,~-]*"
-    guess = re.fullmatch(rf"did you mean `fetchloom {re.escape(folder)}sync{flags}((?: {name})+)`\?", help or "")
+    guess = re.fullmatch(rf"did you mean `fetchloom {re.escape(folder)}sync{flags}((?: {name})+)`\?", advice or "")
     return guess.group(1).split() if guess else None
 
 
-def _meant_link(help: str | None) -> tuple[str, str] | None:
-    """the link fetchloom guessed was meant in ``help``, its did-you-mean for a link given to
-    ``get``, with what the help says after it, or None for any other help. fetchloom shows a link
-    with no character a shell reads as it is, and puts any other in double quotes."""
+def _guessed_link(advice: str | None) -> tuple[str, str] | None:
+    """the link fetchloom guessed was meant, with what ``advice`` says after it, or None.
+
+    this reads its did-you-mean for a link given to ``get``. fetchloom shows a link with no
+    character a shell reads as it is, and puts any other in double quotes.
+    """
     guess = re.fullmatch(
         r'did you mean `fetchloom get(?: [^`]*)? (?:"([^"$`!\\]*)"|([A-Za-z0-9_./:@%+=,~-]+))`\?(.*)',
-        help or "",
+        advice or "",
         re.DOTALL,
     )
     if guess is None:
@@ -513,8 +556,11 @@ def _meant_link(help: str | None) -> tuple[str, str] | None:
 
 
 def _typed_folder(project: str | os.PathLike[str], placeholders: dict[str, str]) -> str | None:
-    """the ``-C=<folder>`` word for ``project`` as fetchloom repeats it in a command line typed with
-    it, with the space after, nothing for the working folder, or None for a folder it withholds."""
+    """the ``-C=<folder>`` word for ``project`` as fetchloom repeats it in a command it retypes.
+
+    the word has a space after it. it is empty for the working folder, and None for a folder
+    fetchloom withholds.
+    """
     if os.fspath(project) == ".":
         return ""
     given = _given(project, placeholders)
@@ -578,7 +624,7 @@ def _call(argv: list[str]) -> subprocess.CompletedProcess[str]:
     ) as process:
         readers = [
             threading.Thread(target=lambda: answer.append(process.stdout.read()), daemon=True),
-            threading.Thread(target=_forward, args=(process.stderr, tail), daemon=True),
+            threading.Thread(target=_copy_to_stderr, args=(process.stderr, tail), daemon=True),
         ]
         for reader in readers:
             reader.start()
@@ -593,7 +639,7 @@ def _call(argv: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(argv, process.returncode, "".join(answer), "".join(tail))
 
 
-def _forward(stream: IO[str], tail: collections.deque[str]) -> None:
+def _copy_to_stderr(stream: IO[str], tail: collections.deque[str]) -> None:
     """pass each line of ``stream`` on to ``sys.stderr`` as it comes, keeping the last in ``tail``."""
     for line in stream:
         tail.append(line)
@@ -606,8 +652,11 @@ def _forward(stream: IO[str], tail: collections.deque[str]) -> None:
 
 
 def _no_project(project: str | os.PathLike[str]) -> str:
-    """the help for a ``project`` that holds no data.toml, and has none above it. a folder windows
-    commands cannot hold is shown as ``"<folder>"``, which the end of the help names."""
+    """the help for a ``project`` that holds no data.toml and has none above it.
+
+    a folder windows commands cannot hold is shown as ``"<folder>"``, which the end of the help
+    names.
+    """
     folder = _local(project)
     given = _given(project, {}) or '-C "<folder>"'
     add = "fetchloom add <link>" if os.fspath(project) == "." else f"fetchloom {given} add <link>"
@@ -617,12 +666,13 @@ def _no_project(project: str | os.PathLike[str]) -> str:
     )
 
 
-def _spoken(text: str, keywords: set[str]) -> str:
-    """``text`` with each flag a helper sets for one of ``keywords`` named as a python caller
-    sets it: ``add --force`` reads ``pass force=True``, ``-o`` reads ``the path argument``, and
-    an example in backticks, as `` `-o results/iris.csv` `` or `` `--output=results/iris.csv` ``,
-    reads `` `path='results/iris.csv'` ``. a command in backticks stays as a person types it at
-    a terminal, and input fetchloom quotes, as ``"--dir=zzz"``, stays as it was given.
+def _as_keywords(text: str, keywords: set[str]) -> str:
+    """``text`` with each flag a helper sets for one of ``keywords`` named as a python caller sets it.
+
+    ``add --force`` reads ``pass force=True`` and ``-o`` reads ``the path argument``. an example
+    in backticks, as `` `-o results/iris.csv` `` or `` `--output=results/iris.csv` ``, reads
+    `` `path='results/iris.csv'` ``. a command in backticks stays as a person types it at a
+    terminal, and input fetchloom quotes, as ``"--dir=zzz"``, stays as it was given.
     """
     switches = {flag: name for flag, name in _SWITCHES.items() if name in keywords}
     values = {flag: name for flag, name in _VALUES.items() if name in keywords}
@@ -642,13 +692,13 @@ def _spoken(text: str, keywords: set[str]) -> str:
     for quoted in _QUOTED.finditer(text):
         spoken.append(found.sub(named, text[prose:quoted.start()]))
         part = quoted.group()
-        spoken.append(f"`{_example(part[1:-1], switches, values)}`" if part.startswith("`") else part)
+        spoken.append(f"`{_example_as_keywords(part[1:-1], switches, values)}`" if part.startswith("`") else part)
         prose = quoted.end()
     spoken.append(found.sub(named, text[prose:]))
     return "".join(spoken)
 
 
-def _example(code: str, switches: dict[str, str], values: dict[str, str]) -> str:
+def _example_as_keywords(code: str, switches: dict[str, str], values: dict[str, str]) -> str:
     """``code`` from backticks as keyword arguments when it is flags alone, else as it is."""
     words = code.split()
     spoken = []
@@ -667,15 +717,14 @@ def _example(code: str, switches: dict[str, str], values: dict[str, str]) -> str
 
 
 def _program(windows: bool = sys.platform == "win32") -> str:
-    """the fetchloom program to run: the one installed with this package, else the one in the
-    interpreter's scripts folder, its base interpreter's or the user's, else the first on PATH
-    that :func:`_on_path` accepts.
+    """the fetchloom program to run, or FileNotFoundError pointing at the install steps.
 
-    raises FileNotFoundError, pointing at the install steps, when there is none.
+    this is the one installed with this package, else the one in the interpreter's scripts folder,
+    its base interpreter's or the user's, else the first on PATH that :func:`_on_path` accepts.
     """
     name = "fetchloom.exe" if windows else "fetchloom"
     package = Path(__file__).resolve().parent
-    # --target keeps scripts beside the package; --prefix puts them above site-packages.
+    # --target keeps scripts beside the package, and --prefix puts them above site-packages
     folders = [package.parent / "bin"]
     site = package.parent
     if site.name in {"site-packages", "dist-packages"}:
@@ -708,11 +757,13 @@ def _program(windows: bool = sys.platform == "win32") -> str:
 
 
 def _on_path(windows: bool) -> str | None:
-    """the fetchloom program in the first absolute folder of PATH that holds it as a file this
-    user may run, on ``windows`` only ``fetchloom.exe``: windows runs a ``.cmd`` or ``.bat``
-    through cmd.exe, which would read a link or a path given to it as commands. a relative folder,
-    an empty entry among them, is passed over, and so is the working folder, which python's own
-    search tries first on windows: a cloned project could hold a program of that name."""
+    """the fetchloom program in the first absolute folder of PATH that holds it as a runnable file.
+
+    on ``windows`` only ``fetchloom.exe`` counts, since windows runs a ``.cmd`` or ``.bat``
+    through cmd.exe, which would read a link or a path given to it as commands. a relative
+    folder, an empty entry among them, is passed over. so is the working folder, which python's
+    own search tries first on windows, since a cloned project could hold a program of that name.
+    """
     paths = ntpath if windows else posixpath
     name = "fetchloom.exe" if windows else "fetchloom"
     for folder in os.environ.get("PATH", paths.defpath).split(paths.pathsep):
@@ -725,10 +776,12 @@ def _on_path(windows: bool) -> str | None:
 
 
 def _absolute(folder: str, windows: bool) -> bool:
-    """whether ``folder`` is one place wherever the program runs, as rust's ``Path::is_absolute``
-    reads it. on ``windows`` that is a drive with a root, as ``C:\\tools``, or a share, as
-    ``\\\\lab\\share``: ``\\tools`` and ``C:tools`` depend on the working drive or its folder, though
-    python before 3.13 counts the first as absolute."""
+    """whether ``folder`` is one place wherever the program runs, as rust's ``Path::is_absolute`` reads it.
+
+    on ``windows`` that is a drive with a root, as ``C:\\tools``, or a share, as
+    ``\\\\lab\\share``. ``\\tools`` and ``C:tools`` depend on the working drive or its folder,
+    though python before 3.13 counts the first as absolute.
+    """
     if not windows:
         return posixpath.isabs(folder)
     drive, rest = ntpath.splitdrive(folder)

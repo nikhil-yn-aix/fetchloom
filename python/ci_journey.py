@@ -6,7 +6,6 @@ import http.server
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import socketserver
@@ -17,6 +16,7 @@ import tempfile
 import threading
 import urllib.parse
 import zipfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = b"sepal_length,species\n5.1,setosa\n"
@@ -24,11 +24,13 @@ DIGEST = "8b1ffd452ff4bb8e22402d04ac3f2eab66202dd50aee35e61d420bdd99b285eb"
 
 
 def require(condition, message):
+    """raise AssertionError with ``message`` unless ``condition`` holds."""
     if not condition:
         raise AssertionError(message)
 
 
 def digest(path):
+    """the SHA-256 of the file at ``path``, as lowercase hex."""
     value = hashlib.sha256()
     with Path(path).open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -37,8 +39,11 @@ def digest(path):
 
 
 def wheel_version(version):
-    """the version a wheel records for Cargo's `version`: maturin writes pep 440's spelling, so
-    0.1.0-rc.1 becomes 0.1.0rc1, -alpha.N becomes aN and -beta.N becomes bN."""
+    """the version a wheel records for Cargo's ``version``.
+
+    maturin writes pep 440's spelling, so 0.1.0-rc.1 becomes 0.1.0rc1, -alpha.N becomes aN and
+    -beta.N becomes bN.
+    """
     match = re.fullmatch(r"([0-9]+\.[0-9]+\.[0-9]+)(?:-(alpha|beta|rc)\.([0-9]+))?", version)
     require(match is not None, f"{version} is not a release or an alpha, beta or rc pre-release, such as 0.1.0-rc.1")
     release, kind, number = match.groups()
@@ -48,9 +53,11 @@ def wheel_version(version):
 
 
 def environment(home, cache=None, origin=None):
-    """this environment without credentials, proxies, python paths or the user's caches and
-    settings, ``home`` as every home folder and loopback reached directly; ``cache`` is
-    fetchloom's cache and ``origin`` the one origin it may download from."""
+    """this environment without credentials, proxies, python paths or the user's caches and settings.
+
+    every home folder is ``home``, and loopback is reached directly. ``cache`` is fetchloom's
+    cache, and ``origin`` is the one origin it may download from.
+    """
     env = {name: value for name, value in os.environ.items()
            if not name.upper().startswith(("FETCHLOOM_", "AWS_", "HF_", "KAGGLE_", "DATAVERSE_", "ONEDRIVE"))
            and not name.upper().endswith(("_TOKEN", "_PROXY"))
@@ -65,8 +72,10 @@ def environment(home, cache=None, origin=None):
 
 
 def check_version(binary, version, env=None, commit=None, cwd=None):
-    """refuse ``binary`` unless ``--version`` says ``version``, and ``-v`` names ``commit`` when
-    given; ``binary`` may be a command, as ``python -I -m fetchloom``."""
+    """refuse ``binary`` unless ``--version`` says ``version``, and ``-v`` names ``commit`` if given.
+
+    ``binary`` may be a command, as ``python -I -m fetchloom``.
+    """
     command = [str(part) for part in binary] if isinstance(binary, (list, tuple)) else [str(binary)]
     said = subprocess.check_output([*command, "--version", *(["-v"] if commit else [])], env=env, cwd=cwd,
                                    text=True, timeout=20)
@@ -205,8 +214,11 @@ class Journey:
 
     def check(self, version, commit=None, helper=False):
         """add, restore offline from the shared cache, keep an edit, refuse corrupt bytes and
-        unpack an archive, then return the proof check_artifacts.py records; ``helper`` restores
-        through the installed python helper."""
+        unpack an archive.
+
+        it returns the proof check_artifacts.py records. with ``helper``, the restore goes through
+        the installed python helper.
+        """
         require(hashlib.sha256(DATA).hexdigest() == DIGEST, "the independent fixture hash is wrong")
         check_version(self.binary, version, self.env, commit)
         project = self.project("original")
@@ -282,6 +294,7 @@ def fixtures():
 def helper_worker(project, binary):
     """inside the installed wheel: the helper must run ``binary`` and sync, find and refuse as its
     documentation says."""
+    # imported here because only the installed wheel's interpreter has the helper
     import fetchloom
     require(Path(fetchloom.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), "source tree shadowed the installed helper")
     require(Path(fetchloom._program()).resolve() == binary.resolve(), "the helper selected another executable")

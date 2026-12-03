@@ -1,9 +1,9 @@
-//! folders a web server lists, each one dataset by its link ending in `/`: every file in it and
-//! in the folders inside it, at its path there, pinned by the SHA-256 its download gives. one
-//! reader takes the listings apache, nginx, lighttpd, caddy, rclone and python's http.server
-//! write, under any title a site gives apache's, NCBI's that GEO's folders have among them. a
-//! listing is a page anyone could have written, so only links on the folder's own origin and
-//! below it are followed, each once, and a name no file may have stops it.
+//! a folder a web server lists is one dataset, named by its link ending in `/`. it holds every
+//! file in the folder and in the folders inside it, at its path there, pinned by the SHA-256 its
+//! download gives. one reader takes the listings apache, nginx, lighttpd, caddy, rclone and
+//! python's http.server write, and apache's under any title a site gives it, among them NCBI's,
+//! which GEO's folders have. a listing is a page anyone could have written, so only links on the
+//! folder's own origin and below it are followed, each once, and a name no file may have stops it.
 
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
@@ -21,8 +21,9 @@ use crate::glob::Glob;
 use crate::net::{Api, Extra, Response};
 use crate::shown::Shown;
 
-/// how a refusal of a web page says to keep the page itself, where no entry of data.toml asks
-/// for it yet, as for a `get` or an add not written.
+/// the words a refusal of a web page uses to say how to keep the page itself. they are used where
+/// no entry of data.toml asks for it yet, as in a `get` or an add that has not written one. a
+/// download of a data.toml entry swaps them for the setting that entry takes instead.
 pub(crate) const PAGE_FLAG: &str = "add --web-page";
 
 /// how a server's listing begins its title, lowercase, before the path of the folder it lists.
@@ -32,7 +33,7 @@ const TITLES: [&str; 3] = [
     "directory listing of /",
 ];
 
-/// what a request for a listing accepts: a web page before anything else, since caddy answers a
+/// what a request for a listing accepts: a web page before anything else. caddy answers a
 /// request that prefers json, as fetchloom's do, with its listing as json.
 const LISTING: Extra = &[("accept", "text/html, */*;q=0.1")];
 
@@ -40,10 +41,10 @@ const LISTING: Extra = &[("accept", "text/html, */*;q=0.1")];
 /// apache's and lighttpd's `<table>`, python's `<ul>`.
 const LISTS: [&str; 3] = ["pre", "table", "ul"];
 
-/// one entry of a listing: a file, or a folder, whose link ends in `/`, by its name with its
-/// character references and percent escapes undone, its link, and the size in bytes its row
-/// states, as nginx's `621` at a row's end or ncei's in a size column, or else about the bytes of
-/// one it rounds to a unit, as apache's `1.3M`.
+/// one entry of a listing, a file or a folder whose link ends in `/`. `name` has its character
+/// references and percent escapes undone. `size` is the bytes its row states, as nginx's `621` at
+/// a row's end or ncei's in a size column. `about` is the bytes of one the row rounds to a unit,
+/// as apache's `1.3M`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     pub(super) name: String,
@@ -62,8 +63,8 @@ enum Stated {
 }
 
 /// what a listing holds: the entries of its folder, each once, in the order it gives them, and
-/// its other links that lead outside the folder, or deeper than its entries, as each leads. the
-/// link to the folder above and those with a query or a fragment, as a column's sort link, are
+/// its other links, as each leads, that go outside the folder or deeper than its entries. the
+/// link to the folder above and links with a query or a fragment, as a column's sort link, are
 /// in neither.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Index {
@@ -71,11 +72,11 @@ pub(super) struct Index {
     pub(super) elsewhere: Vec<String>,
 }
 
-/// a link of a list on a listing's page: its `href`, its character references undone, the link
-/// it makes against the page, none for one that makes none, whether its text reads "Parent
-/// Directory" and whether it reads as a way up at all, and the size its row states. a link whose
-/// text names a folder, ending in `/`, while its `href` does not, as ncei's do, makes the
-/// folder's link, with the `/`.
+/// a link of a list on a listing's page. it holds its `href`, with its character references
+/// undone, and the link it makes against the page, none for one that makes none. it also holds
+/// whether its text reads "Parent Directory", whether it reads as a way up at all, and the size
+/// its row states. when a link's text names a folder, ending in `/`, and its `href` does not, as
+/// ncei's do, the link it makes is the folder's, with the `/`.
 struct Link {
     href: String,
     url: Option<Url>,
@@ -216,8 +217,8 @@ pub(super) fn read(html: &str, page: &Url, folder: &Url) -> Result<Index, Unread
 }
 
 /// the name, as `link` writes it, of the entry `link` makes of `folder`, and whether it is a
-/// folder, its link ending in `/`: one on the folder's own origin, one step below its path. none
-/// for any other link.
+/// folder, its link ending in `/`. the entry's link is on the folder's own origin and one step
+/// below its path. none for any other link.
 fn below<'a>(link: &'a Url, folder: &Url) -> Option<(&'a str, bool)> {
     let same_origin = link.scheme() == folder.scheme()
         && link.host_str() == folder.host_str()
@@ -233,10 +234,10 @@ fn below<'a>(link: &'a Url, folder: &Url) -> Option<(&'a str, bool)> {
     (!name.contains('/')).then_some((name, is_folder))
 }
 
-/// whether the page says it lists `folder` in words: its title or first heading begins as a
-/// server's listing does, as `Index of /data/`, or its title is the folder's path, decoded, as
-/// rclone's `/data` is, or, where its list `links_above` the folder, the folder's name, as
-/// caddy's `data` is.
+/// whether the page says in words that it lists `folder`. its title or first heading begins as a
+/// server's listing does, as `Index of /data/`. or its title is the folder's path, decoded, as
+/// rclone's `/data` is. or, where its list `links_above` the folder, its title is the folder's
+/// name, as caddy's `data` is.
 fn titled(html: &str, lower: &str, folder: &Url, links_above: bool) -> bool {
     let begins = |text: &String| {
         let text = text.to_lowercase();
@@ -290,8 +291,8 @@ fn words(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// where each list of the lowercase page `lower` holds its entries, between its tags, in order,
-/// up to its last whole list, so a list a page cut short leaves open is none. one pass reads
+/// where each list of the lowercase page `lower` holds its entries, between its tags, in order.
+/// it stops at the last whole list, so a list a cut-short page leaves open is none. one pass reads
 /// the page, so a page of many lists takes no longer than its length.
 fn lists(lower: &str) -> Vec<(&'static str, usize, usize)> {
     let mut found = Vec::new();
@@ -351,10 +352,11 @@ struct Anchor {
     size: Option<Stated>,
 }
 
-/// each link in `list`, a list written as the element `tag`, in order; `lower` is the list in
-/// lowercase. a row's size is its own when a table heads a column "Size", or in a `<pre>` list
-/// whose first line heads no description and none of whose rows ends in words, as apache's
-/// descriptions, which may end in a number too, would end them. one pass reads the list.
+/// each link in `list`, a list written as the element `tag`, in order. `lower` is the list in
+/// lowercase. in a table, a row's size is the cell in the column headed "Size". in a `<pre>` list,
+/// a row's size is its last word when that is a size. the list states no size when its first
+/// line heads a description or any of its rows ends in words. apache's descriptions end rows in
+/// words, and one may end in a number too, which would read as a size. one pass reads the list.
 fn links(list: &str, lower: &str, tag: &str) -> Vec<Anchor> {
     let mut described =
         tag == "pre" && lower[..lower.find('\n').unwrap_or(lower.len())].contains("description");
@@ -408,10 +410,11 @@ fn links(list: &str, lower: &str, tag: &str) -> Vec<Anchor> {
     found
 }
 
-/// a table's rows as [`links`] reads them, in its pass: the column the table heads "Size", as
-/// apache, lighttpd, rclone and caddy head theirs, once its heading is read, and the row being
-/// read. a cell there that is a size, as `3659` or `9.3K`, is the size of the row's links; any
-/// other, as `-`, states none, and so do rows above the heading.
+/// the state [`links`] keeps while it reads a table's rows in one pass: the column the table
+/// heads "Size", as apache, lighttpd, rclone and caddy head theirs, once that heading is read,
+/// and the row being read. a cell in that column that is a size, as `3659` or `9.3K`, is the
+/// size of the row's links. any other cell, as `-`, states none, and so do rows above the
+/// heading.
 #[derive(Default)]
 struct Rows {
     column: Option<usize>,
@@ -482,9 +485,9 @@ impl Rows {
 /// and rclone's.
 const UP: [&str; 5] = ["parent directory", "..", "../", "up", "go up"];
 
-/// what the text of a link says: whether it ends in `/`, as a folder's name does, whether it
-/// reads "Parent Directory", as apache's link to the folder above does, and whether it reads as
-/// any server's link to the folder above.
+/// what the text of a link says. it says whether the text ends in `/`, as a folder's name does,
+/// reads "Parent Directory", as apache's link to the folder above does, or reads as any
+/// server's link to the folder above.
 struct Says {
     names_folder: bool,
     names_parent: bool,
@@ -755,10 +758,10 @@ impl Folder {
         format!("{}{path}", self.url.host_str().unwrap_or_default())
     }
 
-    /// every file in the folder and in the folders inside it, by their listings, or only those in
-    /// the folders the `select` patterns may reach, when each says where its files lie, and none
-    /// in a folder an `exclude` pattern leaves out whole, which is not listed. a link ending in `/`
-    /// that answers with a file, not a page, is that file's plain link.
+    /// lists every file in the folder and in the folders inside it, by their listings. when every
+    /// `select` pattern says where its files lie, only the folders those patterns may reach are
+    /// listed. a folder an `exclude` pattern leaves out whole is not listed either. a link ending
+    /// in `/` that answers with a file, not a page, is that file's plain link.
     pub(super) async fn resolve(
         &self,
         api: &impl Api,
@@ -833,7 +836,7 @@ impl Folder {
         })
     }
 
-    /// lists the folders `walk` queues, `window` at once, reading each answer in the order the
+    /// lists the folders `walk` queues, `window` at once. it reads each answer in the order the
     /// walk queued its folder, so the walk finds, warns of and stops at what it would asking for
     /// one listing at a time.
     async fn list_together(
@@ -951,8 +954,8 @@ impl fmt::Display for Folder {
     }
 }
 
-/// the refusal of the folder `url`, whose server sent fetchloom on to `answered`, outside it, as
-/// to the page of an S3 bucket, whose folders fetchloom lists by their s3 links.
+/// the refusal of the folder `url` whose server sent fetchloom on to `answered`, outside the
+/// folder, as to the page of an S3 bucket. fetchloom lists a bucket's folders by their s3 links.
 fn sent_outside(url: &Url, answered: &Url) -> Error {
     let sent = format!("{} sends fetchloom on to {}", Shown(url), Shown(answered));
     if let Some(bucket) = bucket_of(answered) {
@@ -969,9 +972,9 @@ fn sent_outside(url: &Url, answered: &Url) -> Error {
         .help("fetchloom reads no listing outside the folder it was given. if that is the same folder, give its link instead")
 }
 
-/// the refusal of the web page `link`, a folder's link, answered with that is no listing
-/// fetchloom reads, with `asked` saying how to keep the page itself. a git repository's page on a
-/// forge fetchloom reads no folders of says what works there instead.
+/// the refusal of the web page that `link`, a folder's link, answered with, which is no listing
+/// fetchloom reads. `asked` says how to keep the page itself. for a git repository's page on a
+/// forge whose folders fetchloom does not read, it says what works there instead.
 pub(crate) fn no_listing(link: &Url, asked: &str) -> Error {
     if let Some(host) = forge(link) {
         return Error::new(
@@ -998,10 +1001,11 @@ pub(crate) fn no_listing(link: &Url, asked: &str) -> Error {
     ))
 }
 
-/// the host of the forge whose git repository's page `link` is, as its path shows one: gitea's and
-/// forgejo's, as codeberg's `/<owner>/<repo>/src/branch/<branch>/…`, on any host; gogs's,
-/// gin's and bitbucket's `/<owner>/<repo>/src/<ref>/…` on their own hosts; and sourcehut's
-/// `/~<owner>/<repo>/tree/…`. fetchloom reads the folders of none of them.
+/// the host of the forge whose git repository page `link` is, as its path shows. gitea's and
+/// forgejo's pages look like codeberg's `/<owner>/<repo>/src/branch/<branch>/…` and are matched
+/// on any host. gogs's, gin's and bitbucket's look like `/<owner>/<repo>/src/<ref>/…` and are
+/// matched on their own hosts, and sourcehut's look like `/~<owner>/<repo>/tree/…`. fetchloom
+/// reads the folders of none of them.
 pub(crate) fn forge(link: &Url) -> Option<&str> {
     let host = link.host_str()?;
     let parts: Vec<&str> = link.path_segments()?.collect();

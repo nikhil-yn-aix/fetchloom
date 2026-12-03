@@ -228,7 +228,7 @@ fn written_first(error: Error, lock_changed: bool) -> Error {
     };
     error.detail(format!(
         "{written} updated; after fixing the error, `{}` removes the files they leave out",
-        super::project::command("sync")
+        crate::suggested::command("sync")
     ))
 }
 
@@ -352,7 +352,7 @@ fn removal(manifest: &Manifest, arg: &Path) -> Option<String> {
         .filter(|name| manifest.datasets.contains_key(*name))?;
     Some(format!(
         "to take {name} out, run `{}`; to leave out some of its files, name them as {}/<file>",
-        super::project::command(&format!("remove {name}")),
+        crate::suggested::command(&format!("remove {name}")),
         plan::folder(manifest, name)
     ))
 }
@@ -379,7 +379,8 @@ fn meant(manifest: &Manifest, (root, here): (&Path, &Path), arg: &Path) -> Optio
         }
     };
     let seen = format!("{}{path}", super::up_to(root, here));
-    let instead = super::project::command(&format!("exclude {}", super::shell_word(&seen)));
+    let instead =
+        crate::suggested::command(&format!("exclude {}", crate::suggested::shell_word(&seen)));
     Some(format!(
         "did you mean `{}`?",
         super::meant(&[typed], &[&seen], instead)
@@ -510,13 +511,13 @@ fn unplanned(
         )
         .help(format!(
             "run `{}` first, so fetchloom knows what {archive} holds",
-            super::project::command("sync")
+            crate::suggested::command("sync")
         ));
     }
     if let Some(by) = left_out(manifest, lock, cache, path) {
         return Error::new(Kind::Usage, format!("{path} is left out already, {by}")).help(format!(
             "to bring it back, delete that pattern from data.toml and run `{}`",
-            super::project::command("sync")
+            crate::suggested::command("sync")
         ));
     }
     let owners: Vec<&str> = manifest
@@ -546,7 +547,10 @@ fn unplanned(
                 super::meant(
                     &[typed],
                     &[&retyped],
-                    format!("fetchloom exclude {}", super::shell_word(&retyped)),
+                    format!(
+                        "fetchloom exclude {}",
+                        crate::suggested::shell_word(&retyped)
+                    ),
                 )
             ),
             _ => format!("did you mean {meant}?"),
@@ -626,7 +630,7 @@ fn exclude_help(
     sorted: &[(String, &Target)],
     path: &str,
 ) -> String {
-    let sync = super::project::command("sync");
+    let sync = crate::suggested::command("sync");
     let anywhere = format!(
         "to leave out every file a pattern matches, add it to exclude in data.toml, or to the archive's members table for files inside an archive, by hand, then run `{sync}`"
     );
@@ -904,7 +908,7 @@ fn missing_pin(dataset: &str) -> Error {
     )
     .help(format!(
         "run `{}`, then exclude again",
-        super::project::command("sync")
+        crate::suggested::command("sync")
     ))
 }
 
@@ -923,7 +927,7 @@ fn unpacked(
         )
         .help(format!(
             "run `{}`, then exclude again",
-            super::project::command("sync")
+            crate::suggested::command("sync")
         ))
     })?;
     let filter = match manifest
@@ -1102,7 +1106,7 @@ fn refuse_what_breaks(
             )
             .help(format!(
                 "to take the whole dataset out of the project, run `{}`",
-                super::project::command(&format!("remove {dataset}"))
+                crate::suggested::command(&format!("remove {dataset}"))
             )));
         }
         if edit.leaving.is_empty() {
@@ -1118,7 +1122,7 @@ fn refuse_what_breaks(
             )
             .help(format!(
                 "run `{}` to bring data.lock in line, then exclude again",
-                super::project::command("sync")
+                crate::suggested::command("sync")
             )));
         }
         let pinned = archives::pinned(&locked.files);
@@ -1145,7 +1149,7 @@ fn refuse_what_breaks(
             )
             .help(format!(
                 "keep the files, or leave them out with exclude in datasets.{dataset} in data.toml and run `{}`, which moves the files of {only}",
-                super::project::command("sync")
+                crate::suggested::command("sync")
             )));
         }
     }

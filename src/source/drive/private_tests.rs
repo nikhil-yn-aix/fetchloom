@@ -204,7 +204,7 @@ fn a_private_folder_takes_in_at_most_the_files_and_folders_allowed() {
 }
 
 /// a listing google says is incomplete, a path that would leave the dataset's folder, and a
-/// folder met twice are refused rather than pinned, and so is a folder link to a file.
+/// folder met twice are refused rather than pinned. so is a folder link to a file.
 #[test]
 fn a_listing_fetchloom_cannot_trust_is_refused() {
     let incomplete = br#"{"files":[],"incompleteSearch":true}"#.to_vec();

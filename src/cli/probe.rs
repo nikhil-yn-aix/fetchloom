@@ -585,10 +585,7 @@ async fn each(
             }
             Err(err) => {
                 tasks.abort_all();
-                return Err(Error::new(
-                    Kind::LocalIo,
-                    format!("a check of a source stopped unexpectedly: {err}"),
-                ));
+                return Err(Error::task_ended("a check of a source", &err));
             }
         }
     }

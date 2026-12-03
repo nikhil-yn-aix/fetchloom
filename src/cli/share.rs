@@ -12,7 +12,7 @@ use crate::source::share::{cloud_download, service};
 pub(in crate::cli) fn page_refused(url: &Url) -> Option<Error> {
     let browser = format!(
         "download the file from that page in a browser, then add the file it saved with `{}`",
-        super::project::command("add <file>")
+        crate::suggested::command("add <file>")
     );
     if let Some(service) = service(url) {
         return Some(

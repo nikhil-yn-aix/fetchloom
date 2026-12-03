@@ -459,8 +459,8 @@ fn category_page(start: usize) -> String {
 
 /// a category's month comes page by page from arXiv's API, each paper at the version the API
 /// names, from the mirror where it holds that version. a paper submitted in the next month is
-/// left out, one whose newest version is a withdrawal too, as arXiv's record tells, and one
-/// revised since the mirror took it comes from export.arxiv.org.
+/// left out. so is one whose newest version is a withdrawal, as arXiv's record tells. one revised
+/// since the mirror took it comes from export.arxiv.org.
 #[test]
 fn a_category_month_pages_through_the_api_and_downloads_from_the_mirror() {
     let first: Vec<(String, String)> = (1..=1000)
@@ -547,8 +547,8 @@ fn a_category_month_pages_through_the_api_and_downloads_from_the_mirror() {
     );
 }
 
-/// a category with no papers in the month says how arXiv writes categories, and a page that
-/// comes back empty before the count is reached is no listing.
+/// a category with no papers in the month says how arXiv writes categories. a page that comes
+/// back empty before the count is reached is no listing.
 #[test]
 fn a_category_month_that_lists_nothing_or_stops_early_is_refused() {
     let recorded = Recorded::default().on(&category_page(0), 200, feed(0, &[]));
@@ -574,8 +574,8 @@ fn a_category_month_that_lists_nothing_or_stops_early_is_refused() {
     );
 }
 
-/// a version arXiv's API names is checked against the versions the mirror holds of that paper,
-/// so a huge number costs no scan of every number below it.
+/// a version arXiv's API names is checked against the versions the mirror holds of that paper.
+/// a huge number then costs no scan of every number below it.
 #[test]
 fn a_huge_version_the_mirror_lacks_is_checked_at_once() {
     let page = [(

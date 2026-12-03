@@ -87,7 +87,7 @@ fn folder_links_read_back_in_one_form() {
     }
 }
 
-/// a repository's own link, as people share one, is its root at the default branch, written
+/// a repository's own link, as people share one, is its root at the default branch. it is written
 /// without a closing `/`, `.git`, a query or a fragment, and named after the repository.
 #[test]
 fn a_repository_link_is_its_top_folder_at_the_default_branch() {
@@ -404,8 +404,8 @@ fn blobs(listing: &Listing) -> Vec<Option<(String, String)>> {
         .collect()
 }
 
-/// each file carries its blob in its own repository, by the id the tree states, which a later
-/// listing's file of that id is taken from the cache by.
+/// each file carries its blob in its own repository, by the id the tree states. a later listing
+/// takes its file of that id from the cache by that id.
 #[test]
 fn each_file_carries_its_blob_in_its_own_repository() {
     let id = "ab6cbfe20b8e805f6b37252a0cbdc2f1c5dc2cdf";
@@ -434,9 +434,9 @@ fn each_file_carries_its_blob_in_its_own_repository() {
     assert_eq!(blobs(&listing), [Some((page, empty))]);
 }
 
-/// past its limits github cuts a tree's answer short, the folder's own as the whole one, so the
-/// folders on the way to the one asked for are listed one by one, then its subtrees whole, each
-/// cut short one in turn.
+/// past its limits github cuts a tree's answer short, the folder's own as the whole one. the
+/// folders on the way to the one asked for are then listed one by one, then its subtrees whole,
+/// each cut short one in turn.
 #[test]
 fn a_tree_github_cuts_short_is_walked_folder_by_folder() {
     let at = |id: &str, recursive: bool| {
@@ -524,8 +524,8 @@ fn a_tree_github_cuts_short_is_walked_folder_by_folder() {
     assert_eq!(asked.len(), 9, "{asked:?}");
 }
 
-/// a folder of more entries than github's api gives at once, even alone, cannot be listed whole,
-/// so it is refused with what to pin instead, never pinned in part.
+/// a folder of more entries than github's api gives at once, even alone, cannot be listed whole.
+/// it is refused with what to pin instead, never pinned in part.
 #[test]
 fn a_folder_github_cannot_list_whole_is_refused() {
     let at = |recursive: bool| {
@@ -551,7 +551,7 @@ fn a_folder_github_cannot_list_whole_is_refused() {
 }
 
 /// a folder the tree lacks, or a file the link names as a folder, which github answers its own
-/// tree for with no tree, says which once the whole tree is read, and so does a folder of git's
+/// tree for with no tree, says which once the whole tree is read. so does a folder of git's
 /// links alone, whose own tree holds them.
 #[test]
 fn a_folder_missing_a_file_or_links_alone_say_which() {
@@ -868,8 +868,8 @@ fn gitlab_answers_outside_the_folder_are_refused() {
     );
 }
 
-/// a folder on another gitlab server is asked of that server alone and its files link there,
-/// where the key saved for that server goes and no other key does.
+/// a folder on another gitlab server is asked of that server alone and its files link there. the
+/// key saved for that server goes there and no other key does.
 #[test]
 fn a_folder_on_another_server_asks_and_links_that_server_alone() {
     let server = "https://code.example.org:8443/api/v4/projects/lab%2Fsurvey";
@@ -902,7 +902,7 @@ fn a_folder_on_another_server_asks_and_links_that_server_alone() {
 }
 
 /// a file's link at a commit, as github and gitlab serve one raw, has no bytes on its server when
-/// it answers 404, since such a link never moves; a link at a branch, or anywhere else, may have
+/// it answers 404, since such a link never moves. a link at a branch, or anywhere else, may have
 /// moved.
 #[test]
 fn a_commit_links_404_says_its_server_has_no_bytes() {
@@ -960,7 +960,7 @@ fn a_commit_links_404_says_its_server_has_no_bytes() {
 }
 
 /// a folder below the top is asked for by its own tree first, `<commit>:<path>`, and lists as the
-/// walk from the top does, in one request where github answers it whole; where github cuts that
+/// walk from the top does, in one request where github answers it whole. where github cuts that
 /// answer short, has no such tree or finds a file there, the walk from the top answers next.
 #[test]
 fn a_folder_asked_by_its_own_tree_lists_as_the_walk_does() {

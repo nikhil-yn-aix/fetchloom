@@ -461,8 +461,8 @@ fn live_dryad() {
     assert_eq!(asked(&work), 2);
 }
 
-/// dryad's answers for doi:10.5061/dryad.j1fd7 whose version 26724 lists its files on pages of
-/// `counts[i]` files each, every page stating `totals[i]` files in all, each answer taking a
+/// dryad's answers for doi:10.5061/dryad.j1fd7, whose version 26724 lists its files on pages of
+/// `counts[i]` files each. every page states `totals[i]` files in all, and each answer takes a
 /// second of a paused clock.
 fn paged(counts: &[usize], totals: &[usize]) -> Recorded {
     let template: serde_json::Value =
@@ -512,8 +512,8 @@ fn paged_resolve(recorded: &Recorded) -> (Result<Listing, Error>, u64, usize) {
 }
 
 /// a version of 1,000 files on ten pages is the same listing whether its pages go one at a time
-/// or four at once once the first says how many there are, in five rounds of requests rather
-/// than eleven, with no request more.
+/// or four at once. once the first page says how many there are, four at once takes five rounds
+/// of requests rather than eleven, with no request more.
 #[test]
 fn pages_dryad_counts_go_together_in_fewer_rounds() {
     let (counts, totals) = ([100; 10], [1_000; 10]);
@@ -531,9 +531,10 @@ fn pages_dryad_counts_go_together_in_fewer_rounds() {
 /// most files the run lists, when it lists fewer than the default.
 type Case = (&'static str, Vec<usize>, Vec<usize>, Option<usize>);
 
-/// pages asked together end as pages one at a time do when the count changes on the way, a page
-/// comes back short or empty, a page is missing, or the count passes the most files a run lists,
-/// asking at most the three pages beside the one the walk one at a time stops at.
+/// pages asked together end as pages one at a time do. the cases are a count that changes on the
+/// way, or a page that comes back short or empty. others are a page that is missing and a count
+/// that passes the most files a run lists. they ask at most the three pages beside the one the
+/// walk one at a time stops at.
 #[test]
 fn pages_asked_together_end_as_pages_one_at_a_time_do() {
     let full = [100; 10];

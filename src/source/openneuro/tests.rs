@@ -262,8 +262,9 @@ fn what_openneuro_says_went_wrong_is_told_as_such() {
     );
 }
 
-/// the cases are another snapshot, a file under no key, a key whose size differs from the
-/// listing's, a folder without a usable id, one listed inside itself, and a name with a `/`.
+/// the cases are another snapshot, a file under no key, and a key whose size differs from the
+/// listing's. the rest are a folder without a usable id, one listed inside itself, and a name
+/// with a `/`.
 #[test]
 fn a_listing_that_cannot_be_trusted_says_why() {
     let answer = |tag: &str, files: &str| {
@@ -562,8 +563,8 @@ fn study_rounds(recorded: &Recorded) -> (Result<Listing, Error>, u64, usize) {
     })
 }
 
-/// a study of 16 subjects takes a request a folder either way, 49, but asking four folders at a
-/// time waits through 13 rounds where one at a time waits through all 49, and lists the same.
+/// a study of 16 subjects takes a request a folder either way, 49. asking four folders at a time
+/// waits through 13 rounds where one at a time waits through all 49, and lists the same.
 #[test]
 fn a_study_asking_four_folders_at_a_time_waits_through_a_quarter_of_the_rounds() {
     let second = std::time::Duration::from_secs(1);
@@ -577,9 +578,9 @@ fn a_study_asking_four_folders_at_a_time_waits_through_a_quarter_of_the_rounds()
     assert_eq!((alone_rounds, together_rounds), (49, 13));
 }
 
-/// a study past the most files a run lists ends in the same refusal either way, and the walk
-/// asking folders together asks at most the folder the walk one at a time stops before and the
-/// three asked beside it.
+/// a study past the most files a run lists ends in the same refusal either way. the walk asking
+/// folders together asks at most the folder the walk one at a time stops before and the three
+/// asked beside it.
 #[test]
 fn a_study_past_the_most_files_ends_alike_asking_folders_together() {
     let (alone, _, alone_asked) = study_rounds(&study(16).most(12));
@@ -620,9 +621,9 @@ fn ds000001_pin() -> Pin {
     pin_of(&listed("openneuro:ds000001@1.0.0", &ds000001()).unwrap())
 }
 
-/// ds000001's cut with its one-query answer, openneuro's own recursive answer for snapshot 1.0.0
-/// cut to the files the cut's folders hold, in the order openneuro sent them, and data.lock
-/// pinning `pin` of that snapshot.
+/// ds000001's cut with its one-query answer: openneuro's own recursive answer for snapshot 1.0.0,
+/// cut to the files the cut's folders hold, in the order openneuro sent them. data.lock pins
+/// `pin` of that snapshot.
 fn ds000001_whole(pin: Pin) -> Recorded {
     ds000001()
         .fixture(&whole("ds000001", "1.0.0"), "openneuro/whole.json")
@@ -645,10 +646,10 @@ fn answered(snapshot: &mut serde_json::Value) -> &mut Vec<serde_json::Value> {
 /// the header each query carries, as a recorded network notes it after the link.
 const PREFLIGHT_SAID: &str = " apollo-require-preflight: true";
 
-/// a snapshot data.lock pins whole lists, in one query, the files, in the walk's order, and the
-/// title, license, DOI and warnings its walk lists, a query a folder, from the same snapshot:
-/// openneuro answers the folders from a stack, sub-01's func before its anat, which the walk lists
-/// the other way round.
+/// a snapshot data.lock pins whole lists, in one query, the same files, in the walk's order, with
+/// the same title, license, DOI and warnings as the walk lists, a query a folder, from that
+/// snapshot. openneuro answers the folders from a stack, sub-01's func before its anat, which the
+/// walk lists the other way round.
 #[test]
 fn a_pinned_snapshot_lists_in_one_query_what_its_walk_lists() {
     let walked = ds000001();
@@ -663,9 +664,9 @@ fn a_pinned_snapshot_lists_in_one_query_what_its_walk_lists() {
     );
 }
 
-/// the walk lists the snapshot where data.lock pins nothing whole, pins another snapshot, pins
-/// more files than one query takes or than half the most a dataset may list, or select patterns
-/// narrow what is listed.
+/// the walk lists the snapshot, with no one-query listing, where data.lock pins nothing whole,
+/// pins another snapshot, or pins more files than one query takes or than half the most a dataset
+/// may list. it also does when select patterns narrow what is listed.
 #[test]
 fn a_snapshot_the_one_query_gate_leaves_out_is_walked() {
     let anat = [crate::glob::Glob::new("sub-01/anat/**").unwrap()];
@@ -709,11 +710,11 @@ fn a_snapshot_the_one_query_gate_leaves_out_is_walked() {
 }
 
 /// a one-query answer that cannot be used is followed by the walk, whose listing stands as if the
-/// query had not been asked, and the run's other listings of the snapshot walk at once: an error,
-/// a status, another snapshot, an answer of another shape, a folder named or the top folder alone,
-/// an entry the walk would judge, and an answer that holds other files than data.lock pins, cut
-/// short as openneuro answers without a folder whose tree it could not read, or a file listed
-/// twice in another's place.
+/// query had not been asked. the run's other listings of the snapshot walk at once. the answers
+/// that cannot be used are an error, a status, another snapshot, an answer of another shape, and
+/// a folder named or the top folder alone. they also include an entry the walk would judge. the
+/// last kind holds other files than data.lock pins, cut short as openneuro answers without a
+/// folder whose tree it could not read, or with a file listed twice in another's place.
 #[test]
 fn an_unusable_one_query_answer_is_followed_by_the_walk() {
     let walk = listed("openneuro:ds000001@1.0.0", &ds000001()).unwrap();
@@ -790,9 +791,9 @@ fn an_unusable_one_query_answer_is_followed_by_the_walk() {
     }
 }
 
-/// a one query the walk's small queries need not fail as it failed, past the most an answer may
-/// hold or a server's error through every retry, is followed by the walk, once: the run's next
-/// listing of the snapshot walks at once.
+/// a one query that the walk's small queries need not fail as it failed, past the most an answer
+/// may hold or a server's error through every retry, is followed by the walk, once. the run's
+/// next listing of the snapshot walks at once.
 #[test]
 fn a_one_query_the_server_fails_is_followed_by_the_walk_once() {
     let walk = listed("openneuro:ds000001@1.0.0", &ds000001()).unwrap();
@@ -836,9 +837,9 @@ fn a_one_query_the_server_fails_is_followed_by_the_walk_once() {
     }
 }
 
-/// a one query a stop, a refusal, a rate limit, a lost network or a timeout ends, as any of them
-/// would end the walk's first query, fails the listing with it and nothing more is asked; so does
-/// a private dataset, in the words the walk's first query gets.
+/// a one query that a stop, a refusal, a rate limit, a lost network or a timeout ends fails the
+/// listing with it, as any of them would end the walk's first query. nothing more is asked. a
+/// private dataset does the same, in the words the walk's first query gets.
 #[test]
 fn a_one_query_ended_as_the_walks_first_query_would_be_fails_the_listing() {
     let link = whole("ds000001", "1.0.0");
@@ -1049,10 +1050,10 @@ struct Shapes {
     interleaved: usize,
 }
 
-/// a snapshot of ds000003 grown from `seed`: in each folder up to five entries, files and folders
-/// in any order, a `.gitattributes` among them now and then, folders up to five deep, some
-/// holding a tree made before, as git names a folder by what it holds, some empty, and
-/// `DataLad`'s folder at the top.
+/// a snapshot of ds000003 grown from `seed`. each folder holds up to five entries, files and
+/// folders in any order, with a `.gitattributes` among them now and then. folders go up to five
+/// deep. some hold a tree made before, as git names a folder by what it holds, and some are
+/// empty. `DataLad`'s folder is at the top.
 fn grown(seed: u64, shapes: &mut Shapes) -> Kept {
     /// the entries of a folder `depth` folders down, its trees kept in `kept`.
     fn entries(
@@ -1118,8 +1119,8 @@ fn grown(seed: u64, shapes: &mut Shapes) -> Kept {
 }
 
 /// for 400 snapshots of every shape [`grown`] makes, the one query lists what the walk lists, in
-/// its order, with the same warnings, from openneuro's answer as its server makes it from the
-/// same trees, in one request.
+/// its order, with the same warnings. it does so from openneuro's answer as its server makes it
+/// from the same trees, in one request.
 #[test]
 fn the_one_query_lists_every_shape_of_snapshot_as_the_walk_does() {
     let mut shapes = Shapes::default();
@@ -1154,8 +1155,8 @@ fn the_one_query_lists_every_shape_of_snapshot_as_the_walk_does() {
 }
 
 /// an answer of more folders and files than half the most files is read no further and walked,
-/// though data.lock pins it whole under the gate, as one file 15 folders down beside ten at the
-/// top makes it at 26 for the most of 51; at 52 it lists in one query.
+/// though data.lock pins it whole under the gate. one file 15 folders down beside ten at the top
+/// makes it at 26 for the most of 51. at 52 it lists in one query.
 #[test]
 fn a_one_query_past_half_the_most_files_with_its_folders_is_walked() {
     let mut top: Vec<(String, String, bool)> = (0..10)
@@ -1191,7 +1192,7 @@ fn a_one_query_past_half_the_most_files_with_its_folders_is_walked() {
 }
 
 /// a folder holding no file at any depth, as git's empty tree, leaves no trace in openneuro's one
-/// query answer, so it counts toward the most files only in the walk: the walk refuses a snapshot
+/// query answer, so it counts toward the most files only in the walk. the walk refuses a snapshot
 /// of one file beside 25 such folders where the most is 20, and the one query lists its file.
 #[test]
 fn folders_holding_no_file_count_toward_the_most_only_in_the_walk() {

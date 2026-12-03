@@ -653,10 +653,10 @@ impl Survey {
         ask: impl Fn(&winapi_util::Handle) -> std::io::Result<Facts>,
         read_metadata: impl Fn(&fs::File) -> std::io::Result<fs::Metadata>,
     ) {
+        use crate::volume::win32::{
+            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        };
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_ATTRIBUTE_READONLY: u64 = 1;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
         tracing::debug!("looks through the hardlinks, one information call each");
         for (path, placed) in &self.state.files {
             if placed.method != Method::Hardlink {
@@ -676,12 +676,12 @@ impl Survey {
             };
             let handle = winapi_util::Handle::from_file(file);
             let (look, read_only, alone) = match ask(&handle) {
-                Ok(facts) if facts.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 => (
+                Ok(facts) if facts.attributes & u64::from(FILE_ATTRIBUTE_REPARSE_POINT) == 0 => (
                     Look {
                         size: facts.size,
                         modified: since_1970(facts.written),
                     },
-                    facts.attributes & FILE_ATTRIBUTE_READONLY != 0,
+                    facts.attributes & u64::from(FILE_ATTRIBUTE_READONLY) != 0,
                     facts.names == 1,
                 ),
                 // std's metadata also asks a reparse point for its tag, and fails where that fails
