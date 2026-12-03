@@ -1986,11 +1986,21 @@ pub(super) async fn prepared(
     let queue = Queue::grouped(urls, |index, _| {
         std::mem::take(&mut descriptions[index].host)
     });
+    let hosts = queue.hosts();
     let jobs = queue.map(|(index, url)| (index, make(index, url)));
     let results = naming_meanwhile(
         cache,
         batched,
-        run_each(context, net, cache, count, overall, jobs, false, &|_| {}),
+        run_each(
+            context,
+            net,
+            cache,
+            (count, hosts),
+            overall,
+            jobs,
+            false,
+            &|_| {},
+        ),
     )
     .await;
     let published = publish(cache, batched);
@@ -2119,6 +2129,11 @@ impl<T> Queue<T> {
         }
         Self { hosts }
     }
+
+    /// how many hosts still have items waiting.
+    fn hosts(&self) -> usize {
+        self.hosts.len()
+    }
 }
 
 impl<T> Iterator for Queue<T> {
@@ -2148,7 +2163,18 @@ async fn each(
     let count = jobs.len();
     let overall = Arc::new(Overall::of(context, &jobs, cached).planned(plan));
     let queue = Queue::new(jobs);
-    run_each(context, net, cache, count, overall, queue, apart, came).await
+    let hosts = queue.hosts();
+    run_each(
+        context,
+        net,
+        cache,
+        (count, hosts),
+        overall,
+        queue,
+        apart,
+        came,
+    )
+    .await
 }
 
 /// the job at `index`, its fetch carrying the name its progress line shows, which retry lines
@@ -2172,6 +2198,66 @@ fn admitted(jobs: usize, open_files: Option<u64>) -> usize {
     })
 }
 
+/// the downloads a run would have at once with no limit on open files: no more than `jobs`, files
+/// that wait, or `host_jobs` for each of the `hosts` they come from.
+fn unlimited(jobs: usize, host_jobs: usize, hosts: usize, count: usize) -> usize {
+    jobs.min(count).min(host_jobs.saturating_mul(hosts))
+}
+
+/// what to do about the limit [`slowed`] tells of, given what it is: a shell's soft limit is
+/// raised at start, so only a hard one this low is left, and a shell cannot raise that.
+fn more_open_files(open: u64) -> String {
+    format!(
+        concat!(
+            "the hard limit on open files (`ulimit -Hn`) is {}; raise it in the system's settings, ",
+            crate::error::raise_in!()
+        ),
+        units::grouped(open)
+    )
+}
+
+/// that `open_files` lets fewer downloads run at once than the run would have otherwise, as
+/// [`unlimited`] finds, which makes them take longer, and what to do about it: none where
+/// another limit binds first.
+fn slowed(
+    (jobs, host_jobs, hosts): (usize, usize, usize),
+    open_files: Option<u64>,
+    count: usize,
+) -> Option<(String, String)> {
+    let (open, admitted) = (open_files?, admitted(jobs, open_files));
+    let unlimited = unlimited(jobs, host_jobs, hosts, count);
+    (admitted < unlimited).then(|| {
+        let said = format!(
+            "the limit of {} open files lets {} run at a time rather than {unlimited}, so downloading takes longer",
+            units::grouped(open),
+            units::count(
+                u64::try_from(admitted).unwrap_or(u64::MAX),
+                "download",
+                "downloads",
+            )
+        );
+        (said, more_open_files(open))
+    })
+}
+
+/// how many of `count` downloads, from `hosts` hosts, run at once, as [`admitted`] finds it for
+/// this run, saying once a run when its open-file limit slows them, as [`slowed`] finds.
+fn in_flight(context: &Context, count: usize, hosts: usize) -> usize {
+    let (jobs, open_files) = (
+        context.settings.jobs.value,
+        context.settings.machine.open_files,
+    );
+    let limits = (jobs, context.settings.host_jobs.value, hosts);
+    if let Some((said, help)) = slowed(limits, open_files, count)
+        && context.output.once("downloads slowed")
+    {
+        context
+            .output
+            .warn_with(Warning::DownloadOpenFiles, &said, &help);
+    }
+    admitted(jobs, open_files)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one part of the run that a batch of downloads shares"
@@ -2180,7 +2266,7 @@ async fn run_each(
     context: &Context,
     net: &Arc<Net>,
     cache: &Cache,
-    count: usize,
+    (count, hosts): (usize, usize),
     overall: Arc<Overall>,
     mut queue: impl Iterator<Item = (usize, Job)>,
     apart: bool,
@@ -2190,10 +2276,7 @@ async fn run_each(
     let mut results: Vec<Option<Result<Fetched, Error>>> =
         std::iter::repeat_with(|| None).take(count).collect();
     let mut tasks = JoinSet::new();
-    let in_flight = admitted(
-        context.settings.jobs.value,
-        context.settings.machine.open_files,
-    );
+    let in_flight = in_flight(context, count, hosts);
     let approval = Arc::new(approving(context, cache, &overall).await);
     let listings = again::Listings::default();
     // what each unfinished download holds, which a stop keeps for the next run
@@ -3121,6 +3204,53 @@ mod tests {
         assert_eq!(admitted(8, Some(64)), 5);
         assert_eq!(admitted(8, Some(4)), 1);
         assert_eq!(admitted(256, Some(1024)), 85);
+    }
+
+    #[test]
+    fn a_run_says_when_the_open_file_limit_slows_its_downloads() {
+        let said = |limits, open, count| slowed(limits, open, count).map(|told| told.0);
+        assert_eq!(
+            said((8, 4, 1), Some(20), 300).as_deref(),
+            Some(
+                "the limit of 20 open files lets 1 download run at a time rather than 4, so downloading takes longer"
+            )
+        );
+        assert_eq!(
+            said((16, 16, 1), Some(191), 300).as_deref(),
+            Some(
+                "the limit of 191 open files lets 15 downloads run at a time rather than 16, so downloading takes longer"
+            )
+        );
+        // a limit that lets as many run as `jobs`, hosts and files would, or no limit at all
+        assert_eq!(said((8, 8, 1), Some(96), 300), None);
+        assert!(said((8, 8, 1), Some(90), 300).is_some());
+        assert_eq!(said((8, 8, 1), Some(1 << 20), 300), None);
+        assert_eq!(said((8, 8, 1), None, 300), None);
+        assert_eq!(said((8, 8, 1), Some(64), 5), None);
+        assert!(said((8, 8, 1), Some(64), 6).is_some());
+        // one transfer at a time per host runs the same whatever the limit lets wait
+        assert_eq!(said((8, 1, 1), Some(191), 20), None);
+        assert_eq!(said((8, 1, 1), Some(20), 20), None);
+        assert_eq!(said((8, 1, 2), Some(191), 20), None);
+        assert!(said((8, 1, 8), Some(20), 20).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_open_file_help_names_the_hard_limit() {
+        assert_eq!(
+            more_open_files(1000),
+            "the hard limit on open files (`ulimit -Hn`) is 1,000; raise it in the system's settings, such as limits.conf or systemd's LimitNOFILE"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_open_file_help_names_the_hard_limit() {
+        assert_eq!(
+            more_open_files(1000),
+            "the hard limit on open files (`ulimit -Hn`) is 1,000; raise it in the system's settings, such as `launchctl limit maxfiles`"
+        );
     }
 
     #[test]

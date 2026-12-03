@@ -21,7 +21,7 @@ def aa(case, **wall):
     """an a/a result of ab.py for ``case``, its wall metric changed by ``wall``."""
     return dict(case=case, variant="fetchloom+aa", failed=dict(base=0, variant=0), unmatched=dict(base=[], variant=[]),
                 metrics=dict(wall=dict(dict(n_log_pairs=20, missing_metric_pairs=0, nonpositive_pairs=0,
-                                            bootstrap_95_median_ratio=[.99, 1.01], log_ratio_robust_sd=.01,
+                                            interval_95_median_ratio=[.99, 1.01], log_ratio_robust_sd=.01,
                                             plain_median=1, median_ratio=1), **wall)))
 
 
@@ -172,12 +172,13 @@ class IslandCheckTests(unittest.TestCase):
         def result(scenario):
             return dict(case=f"ext4/lan/{scenario}", variant="fetchloom+aa", failed=dict(base=0, variant=0),
                         unmatched=dict(base=[], variant=[]), metrics=dict(wall=dict(n_log_pairs=20,
-                        missing_metric_pairs=0, nonpositive_pairs=0, bootstrap_95_median_ratio=[.99, 1.01],
+                        missing_metric_pairs=0, nonpositive_pairs=0, interval_95_median_ratio=[.99, 1.01],
                         log_ratio_robust_sd=.01, plain_median=1, median_ratio=1)))
         quiet = [result(s) for s in island.SCENARIOS]
         loaded = [result(s) for s in island.SCENARIOS]
         noise = dict(results=[dict(case=f"ext4/lan/{s}", variant="fetchloom+aa",
-                                   metrics=dict(wall=dict(log_ratio_robust_sd=.01, plain_median=1, median_ratio=1)))
+                                   metrics=dict(wall=dict(interval_95_median_ratio=[.99, 1.01], log_ratio_robust_sd=.01,
+                                                          plain_median=1, median_ratio=1)))
                               for s in island.SCENARIOS])
         self.assertTrue(all(r["passed"] for r in island.compare_noise(quiet, loaded, noise)))
         loaded[0]["metrics"]["wall"]["plain_median"] = 1.2
@@ -408,16 +409,16 @@ class CheckTests(unittest.TestCase):
 
 class NoiseTests(unittest.TestCase):
     def test_each_reason_an_island_fails_is_named(self):
-        noise = dict(results=[aa("ext4/lan/s2", bootstrap_95_median_ratio=[.995, 1.005])])
+        noise = dict(results=[aa("ext4/lan/s2", interval_95_median_ratio=[.995, 1.005])])
         for case, quiet, loaded, said in [
             ("failed pairs", aa("ext4/lan/s2"), dict(aa("ext4/lan/s2"), failed=dict(base=1, variant=0)),
              "loaded: failed, missing or insufficient paired observations"),
             ("too few pairs", aa("ext4/lan/s2", n_log_pairs=9), aa("ext4/lan/s2"), "quiet: failed, missing or insufficient paired observations"),
-            ("outside the band", aa("ext4/lan/s2"), aa("ext4/lan/s2", bootstrap_95_median_ratio=[1.02, 1.04]),
+            ("outside the band", aa("ext4/lan/s2"), aa("ext4/lan/s2", interval_95_median_ratio=[1.02, 1.04]),
              "loaded: A/A interval is outside the chosen equivalence band"),
-            ("no interval", aa("ext4/lan/s2", bootstrap_95_median_ratio=None), aa("ext4/lan/s2"),
+            ("no interval", aa("ext4/lan/s2", interval_95_median_ratio=None), aa("ext4/lan/s2"),
              "quiet: A/A interval is outside the chosen equivalence band"),
-            ("wider", aa("ext4/lan/s2", bootstrap_95_median_ratio=[.999, 1.001]), aa("ext4/lan/s2", bootstrap_95_median_ratio=[.975, 1.025]),
+            ("wider", aa("ext4/lan/s2", interval_95_median_ratio=[.999, 1.001]), aa("ext4/lan/s2", interval_95_median_ratio=[.975, 1.025]),
              "loaded A/A interval width exceeds the quiet/historical limit"),
             ("biased", aa("ext4/lan/s2"), aa("ext4/lan/s2", median_ratio=1.02), "loaded A/A bias shifted by more than one third"),
             ("noisier", aa("ext4/lan/s2"), aa("ext4/lan/s2", log_ratio_robust_sd=.05),
@@ -436,6 +437,14 @@ class NoiseTests(unittest.TestCase):
         for noise in ([], dict(results={}), "results"):
             with self.subTest(noise=noise), self.assertRaisesRegex(ValueError, "the noise file must be ab.py --json output"):
                 island.noise_reference(noise)
+        # a file from before the exact intervals has only bootstrap ones, and is refused rather than read as having no width
+        old = aa("ext4/lan/s2")
+        old["metrics"]["wall"] = {key: value for key, value in old["metrics"]["wall"].items() if key != "interval_95_median_ratio"}
+        old["metrics"]["wall"]["bootstrap_95_median_ratio"] = [.99, 1.01]
+        with self.assertRaisesRegex(ValueError, "written by an older ab.py, with bootstrap intervals; regenerate it from the raw rounds"):
+            island.noise_reference(dict(results=[old]))
+        with self.assertRaisesRegex(ValueError, "older ab.py"):
+            island.compare_noise([aa("ext4/lan/s2")], [aa("ext4/lan/s2")], dict(results=[old]), cases=("ext4/lan/s2",))
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -31,6 +32,16 @@ TIME = "/usr/bin/time"
 POLL = .01
 # a command measured in a cgroup waits here until it is in it, so everything it starts is there too
 GATE = 'read -r _ <&3 && exec "$0" "$@" 3<&-'
+
+
+def placement(project):
+    """how fetchloom placed the files of a project, method to count, from the state it keeps there; None
+    when there is none to read."""
+    try:
+        state = (project / ".fetchloom" / "state").read_bytes()
+    except OSError:
+        return None
+    return dict(Counter(match.decode() for match in re.findall(rb'"method":"(reflink|hardlink|copy)"', state)))
 
 
 def verify(outputs):
@@ -356,7 +367,7 @@ def repo_head():
 
 
 def native_versions(packages=("nginx", "aria2", "curl", "git-annex", "git", "iproute2",
-                              "python3", "xfsprogs", "e2fsprogs", "unzip", "openssl", "time", "rsync", "coreutils")):
+                              "python3", "xfsprogs", "e2fsprogs", "unzip", "openssl", "time", "rsync", "coreutils", "ethtool")):
     """each package with its installed debian version or not installed; a note when dpkg cannot
     answer."""
     try:
@@ -406,10 +417,13 @@ def metadata(args, adapters):
     cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                 if line.startswith("model name")), platform.machine())
     memory = next(line for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemTotal"))
+    layout = json.loads((lab.ROOT / "owned.json").read_text())
     return dict(schema_version=1, kind="lab", date=datetime.now(timezone.utc).isoformat(),
                 machine=dict(cpu=cpu, cores=os.cpu_count(), memory=memory, architecture=platform.machine()),
                 kernel=platform.release(), distro=platform.freedesktop_os_release(),
-                lab_layout=json.loads((lab.ROOT / "owned.json").read_text()),
+                lab_layout={key: found for key, found in layout.items() if key != "offloads"},
+                # what `ethtool -k` showed at both ends of the veth as this run started
+                offloads=getattr(args, "offloads", None),
                 backing_filesystem=subprocess.check_output(["findmnt", "-n", "-T", str(lab.ROOT),
                                                             "-o", "FSTYPE,SOURCE,OPTIONS"], text=True).strip(),
                 filesystems={fs: subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE,OPTIONS", str(lab.ROOT / "fs" / fs)], text=True).strip()
@@ -541,6 +555,8 @@ def one_run(tool, case, workdir, out, number, warmup, timeout, *, cpus=None, run
         # flagged rather than failed: the budget is shown, not asserted
         row["over_budget"] = max(row["peak_in_flight"].values(), default=0) > tools.BUDGET
         row["checks"] = verify(tool.outputs(case, workdir))
+        if tool.name.startswith(tools.Fetchloom.name):
+            row["placement"] = placement(workdir / "project")
         if case.get("base") in fixtures.REDIRECTED and case["id"] not in fixtures.WARM:
             unseen = [host for host in (lab.HOST, lab.STORE) if not row["hosts"].get(host)]
             if unseen:
@@ -710,6 +726,8 @@ def whole_run(parser, args):
     for fs in args.fs:
         for case in cases:
             for tool in args.comparators.get(f"{fs}/{case['profile']}/{case['id']}", []):
+                if not fixtures.may_rival(case["id"], tool):
+                    parser.error(f"{tool}, frozen for {fs}/{case['profile']}/{case['id']}, only describes it and is never a rival")
                 if tool not in adapters or not adapters[tool].supports(case):
                     parser.error(f"{tool}, a comparator frozen for {fs}/{case['profile']}/{case['id']}, is not measured in it")
     if (args.out / "runs.jsonl").exists():
@@ -724,6 +742,11 @@ def whole_run(parser, args):
         lab.trees()
     except RuntimeError as error:
         parser.error(str(error))
+    # an older lab, or one changed since setup, may still segment: read the veth's state now, not setup's
+    try:
+        args.offloads = lab.live_offloads()
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
+        parser.error(f"{error}; run lab.py teardown, then setup again")
     return lock, adapters, cases
 
 

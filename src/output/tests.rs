@@ -1283,7 +1283,7 @@ fn a_line_wraps_at_the_width_the_terminal_has_as_it_is_told() {
         output.said(),
         [
             format!(" Downloaded {text}"),
-            " Downloaded s9.bin - 2.0 MiB\n            in 5.2 s -\n            393.2 KiB/s"
+            " Downloaded s9.bin - 2.0 MiB\n            in 5.2 s\n            - 393.2 KiB/s"
                 .to_owned()
         ]
     );
@@ -1993,6 +1993,56 @@ fn a_backtick_in_a_name_never_opens_a_command_early() {
     let seven = "`& \"C:\\Program Files\\7-Zip\\7z.exe\" x \"da.7z\" -o\"data\"`";
     let hint = format!("unpack da`ta.7z with {seven}, once `winget install 7zip.7zip` is done");
     keeps_whole("hint", &hint, seven).unwrap();
+}
+
+/// the lines status and sync tell of an output at ``data/proc`x`` with a file git tracks,
+/// ``tracked`name.csv``, in it: the backticks of the names are prose, so each line wraps within
+/// the width, past a command wider than it, and keeps its commands whole.
+#[test]
+fn a_backtick_in_a_name_never_stops_its_line_wrapping() {
+    use crate::source::local::{Since, ways_on};
+    let files = ["data/proc`x/tracked`name.csv".to_owned()];
+    let since = Since::Tracked {
+        files: &files,
+        yes: false,
+    };
+    let help = ways_on("proc-x", "data/proc`x", since);
+    let (ways, named) = crate::suggested::withheld(&help);
+    let commands = ["`sync --force`", "`fetchloom add \"<name>\" --as proc-x`"];
+    assert!(
+        commands.iter().all(|command| ways.contains(command)),
+        "{ways}"
+    );
+    let lines = [
+        format!("  hint: data/proc`x changed since proc-x was pinned, 2 extra files: {ways}"),
+        format!("        {}", named[0]),
+        "warning: data/proc`x changed since proc-x was pinned: 2 extra files, so sync leaves it as it is".to_owned(),
+        format!("  help: {ways}"),
+    ];
+    for width in 40..=200 {
+        for line in &lines {
+            let fitted = super::fit::fit(line, width);
+            for shown in fitted.lines() {
+                let command = shown
+                    .trim_start()
+                    .split_inclusive('`')
+                    .take(2)
+                    .collect::<String>();
+                assert!(
+                    console::measure_text_width(shown) <= width
+                        || (command.starts_with('`')
+                            && console::measure_text_width(&command) > width),
+                    "{width}\n{fitted}"
+                );
+            }
+            for command in commands.iter().filter(|command| line.contains(*command)) {
+                assert!(
+                    fitted.lines().any(|shown| shown.contains(command)),
+                    "{width}\n{fitted}"
+                );
+            }
+        }
+    }
 }
 
 /// stray backticks at any place in the prose of the line-ends help, one, two or one before a

@@ -17,6 +17,13 @@ BUDGET = 4
 CONTROL = ("control", {"FETCHLOOM_EXP_NONE": "1"})
 
 
+# awk programs over the paths of files that failed their check, then a list of `path url` lines or of
+# sums: the stale files' transfers as a curl config, one `next` apart, and their lines of the sums
+STALE_TRANSFERS = ('NR == FNR { stale[$0]; next } '
+                   '$1 in stale { print (n++ ? "next\\n" : "") "location\\noutput = \\"" $1 "\\"\\nurl = \\"" $2 "\\"" }')
+STALE_SUMS = "NR == FNR { stale[$0]; next } $2 in stale"
+
+
 def shell(argv):
     """argv as one shell-quoted line."""
     return shlex.join([str(x) for x in argv])
@@ -84,7 +91,10 @@ class Tool:
         workdir.mkdir(parents=True, exist_ok=True)
         for folder in ("home", "cache", "project", "scratch"):
             (workdir / folder).mkdir(exist_ok=True)
-        if scenario["id"] in fixtures.WARM:
+        if self.name in fixtures.REDOWNLOADS.get(scenario["id"], ()):
+            # it fetches everything again whatever is in place, so an untimed first project would serve nobody
+            self.populate(scenario, workdir)
+        elif scenario["id"] in fixtures.WARM:
             base = dict(scenario, id=fixtures.WARM[scenario["id"]])
             self.populate(base, workdir)
             self.untimed(base, workdir)
@@ -251,6 +261,8 @@ class Curl(Tool):
         return script(workdir / "command.sh", self.steps(scenario, workdir))
 
     def steps(self, scenario, workdir):
+        if scenario["id"] in fixtures.NEXT:
+            return self.update(scenario, workdir)
         argv = ["curl", "-q", "--parallel", "--parallel-max", str(BUDGET)]
         for i, item in enumerate(scenario["files"]):
             if i:
@@ -264,6 +276,23 @@ class Curl(Tool):
             argv.extend(["--output", "data/" + item["name"], item["url"]])
         return [shell(["cd", workdir / "project"]), shell(argv), self.checks(scenario, workdir),
                 *self.unpack(scenario)]
+
+    def update(self, scenario, workdir):
+        """what a careful curl user does with the next version's list of hashes: check the files
+        already there against it, fetch only the ones missing or wrong, then check those."""
+        sums, stale = workdir / "SHA256SUMS", workdir / "stale.txt"
+        check = self.checks(scenario, workdir)
+        urls, config, fetched = workdir / "urls.txt", workdir / "fetch.conf", workdir / "fetched.sums"
+        urls.write_text("".join(f'data/{item["name"]} {item["url"]}\n' for item in scenario["files"]))
+        return [shell(["cd", workdir / "project"]),
+                # a missing file is listed as failed too; the list's status is sed's, so the check's own is ignored
+                f"{check} 2>/dev/null | sed -n 's/: FAILED.*$//p' > {shell([stale])} || true",
+                shell(["awk", STALE_TRANSFERS, stale, urls]) + f" > {shell([config])}",
+                f"if [ -s {shell([config])} ]; then",
+                "  " + shell(["curl", "-q", "--parallel", "--parallel-max", BUDGET, "-K", config]),
+                "  " + shell(["awk", STALE_SUMS, stale, sums]) + f" > {shell([fetched])}",
+                "  " + shell(["sha256sum", "-c", fetched]),
+                "fi"]
 
 
 class DurableCurl(Curl):
@@ -422,7 +451,7 @@ class Datalad(Tool):
 
     def populate(self, scenario, workdir):
         # like DVC's project copy, cloning the prepared dataset is setup, not retrieval
-        self.setup(["datalad", "clone", Path(scenario["prepared"]) / self.name, workdir / "project"], workdir, workdir)
+        self.clone(Path(scenario["prepared"]) / self.name, workdir)
         if scenario.get("version"):
             self.setup(["git", "reset", "-q", "--hard", scenario["version"]], workdir)
 
@@ -438,7 +467,13 @@ class Datalad(Tool):
 
     def join(self, scenario, workdir):
         # the second teammate clones the shared sibling, which datalad get then reads from
-        self.setup(["datalad", "clone", workdir / "shared", workdir / "project"], workdir, workdir)
+        self.clone(workdir / "shared", workdir)
+
+    def clone(self, source, workdir):
+        """a clone of source as the project, with the lab's address allowed for git-annex's downloads, as
+        the setup it is, outside the clock."""
+        self.setup(["datalad", "clone", source, workdir / "project"], workdir, workdir)
+        self.setup(["git", "config", "annex.security.allowed-ip-addresses", lab.SERVER_ADDRESS], workdir)
 
     def setup(self, argv, workdir, cwd=None):
         """runs an untimed step in the project, or in cwd, logging it beside the preparation."""
@@ -449,15 +484,13 @@ class Datalad(Tool):
     def second_project(self, scenario, workdir):
         # a second project is a clone of the first, made before the clock starts as DVC's copy is
         (workdir / "project").rename(workdir / "first-project")
-        self.setup(["datalad", "clone", workdir / "first-project", workdir / "project"], workdir, workdir)
+        self.clone(workdir / "first-project", workdir)
 
     def command(self, scenario, workdir):
         if scenario["id"] in fixtures.CHECKED:
             # git-annex's documented check of every annexed file's content against its key
             return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), "git annex fsck data"])
-        lines = [shell(["cd", workdir / "project"]),
-                 f"git config annex.security.allowed-ip-addresses {lab.SERVER_ADDRESS}", f"datalad get -J {BUDGET} data"]
-        return script(workdir / "command.sh", lines)
+        return script(workdir / "command.sh", [shell(["cd", workdir / "project"]), f"datalad get -J {BUDGET} data"])
 
 
 class Sha256sum(Curl):
@@ -476,6 +509,7 @@ class Rsync(Tool):
     whole-file checksum."""
     name = "rsync"
     scenarios = set(fixtures.SHARED)
+    flags = ("-a",)
 
     def populate(self, scenario, workdir):
         data = workdir / "project" / "data"
@@ -487,16 +521,48 @@ class Rsync(Tool):
         """nothing: the first teammate's files are copied in place."""
 
     def push(self, scenario, workdir):
-        return ["rsync", "-a", "data/", f"{workdir / 'shared'}/"]
+        return ["rsync", *self.flags, "data/", f"{workdir / 'shared'}/"]
 
     def join(self, scenario, workdir):
         (workdir / "project" / "data").mkdir(parents=True)
 
     def command(self, scenario, workdir):
-        return ["rsync", "-a", f"{workdir / 'shared'}/", "data/"]
+        return ["rsync", *self.flags, f"{workdir / 'shared'}/", "data/"]
 
 
-CLASSES = (Fetchloom, Curl, DurableCurl, Aria2c, Pooch, Dvc, Datalad, Rsync, Sha256sum)
+class DurableRsync(Rsync):
+    """rsync as above with `--fsync`, its own switch to flush each file it writes, which a careful
+    user copying to the team's folder could turn on; a row that describes, never a rival."""
+    name = "rsync+fsync"
+    flags = ("-a", "--fsync")
+
+    def version(self):
+        return Rsync("unused").version()
+
+    @property
+    def prepared_as(self):
+        return Rsync.name
+
+
+class Cp(Rsync):
+    """a second project filled from the first, which still holds the checked files, with `cp -a
+    --reflink=auto`, as someone with those files at hand does; the baseline for the tools that
+    download again, and one that checks nothing."""
+    name = "cp"
+    scenarios = {"s5"}
+
+    def populate(self, scenario, workdir):
+        if scenario["id"] in fixtures.WARM:
+            (workdir / "project" / "data").mkdir(exist_ok=True)
+        else:
+            # the first project, its files as the lab's server has them
+            super().populate(scenario, workdir)
+
+    def command(self, scenario, workdir):
+        return ["cp", "-a", "--reflink=auto", f"{workdir / 'first-project' / 'data'}/.", f"{workdir / 'project' / 'data'}/"]
+
+
+CLASSES = (Fetchloom, Curl, DurableCurl, Aria2c, Pooch, Dvc, Datalad, Rsync, DurableRsync, Sha256sum, Cp)
 
 
 def available(fetchloom, variants=(), only=None):

@@ -68,19 +68,27 @@ class ServerTests(unittest.TestCase):
 
 class SummaryTests(unittest.TestCase):
     def test_ratios_pair_rounds_and_name_a_clear_win_or_loss(self):
-        result = native.summarize([2.0, 2.2, 1.8, 2.1, 1.9], [1.0, 1.1, 0.9, 1.05, 0.95], "seed")
+        result = native.summarize([2.0, 2.2, 1.8, 2.1, 1.9, 2.0], [1.0, 1.1, 0.9, 1.05, 0.95, 1.0], "seed")
         self.assertAlmostEqual(result["ratio"], 0.5)
         self.assertEqual(result["verdict"], "candidate faster")
-        self.assertEqual(result["pairs"], 5)
-        result = native.summarize([1.0, 1.1, 0.9, 1.05, 0.95], [2.0, 2.2, 1.8, 2.1, 1.9], "seed")
+        self.assertEqual(result["pairs"], 6)
+        result = native.summarize([1.0, 1.1, 0.9, 1.05, 0.95, 1.0], [2.0, 2.2, 1.8, 2.1, 1.9, 2.0], "seed")
         self.assertEqual((result["ratio"], result["verdict"]), (2.0, "candidate slower"))
 
     def test_equal_builds_show_no_clear_difference(self):
-        result = native.summarize([1.0, 1.1, 0.9, 1.0, 1.05], [1.05, 1.0, 0.95, 1.0, 1.1], "seed")
+        result = native.summarize([1.0, 1.1, 0.9, 1.0, 1.05, 1.0], [1.05, 1.0, 0.95, 1.0, 1.1, 1.0], "seed")
         self.assertEqual(result["verdict"], "no clear difference")
 
     def test_two_rounds_are_too_few(self):
         self.assertEqual(native.summarize([1, 1], [2, 2], "seed")["verdict"], "too few rounds")
+
+    def test_five_pairs_fit_no_95_percent_interval_so_they_describe_and_claim_nothing(self):
+        # a bootstrap of five pairs read [0.5, 0.5] here and called the candidate faster; the sign test needs six
+        result = native.summarize([2.0, 2.0, 2.0, 2.0, 2.0], [1.0, 1.0, 1.0, 1.0, 1.0], "seed")
+        self.assertEqual((result["verdict"], result["interval"], result["pairs"]), ("too few rounds", None, 5))
+        self.assertEqual(result["spread"], [.5, .5])
+        self.assertEqual(native.table({"small/cold": dict(result, baseline_median=2.0, candidate_median=1.0)}).splitlines()[2],
+                         "small | cold | 2.000 | 1.000 | 0.500 | spread [0.500, 0.500] | too few rounds")
 
 
 class RemoveTests(unittest.TestCase):
@@ -181,7 +189,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual((self.root / "bench/www/large/file-00000.bin").stat().st_size, 1 << 20)
         table = (self.root / "bench/results/native.md").read_text()
         self.assertEqual(shown.getvalue(), table)
-        self.assertEqual(table.splitlines()[:2], ["scenario | step | baseline s | candidate s | candidate/baseline | 95% interval | verdict",
+        self.assertEqual(table.splitlines()[:2], ["scenario | step | baseline s | candidate s | candidate/baseline | 95% interval, or bootstrap spread | verdict",
                                                   "--- | --- | ---: | ---: | ---: | --- | ---"])
 
     def test_the_command_refuses_unknown_scenarios_and_sizes_that_are_not_positive(self):

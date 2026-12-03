@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import errno
+import hashlib
 import io
 import json
 import os
@@ -461,16 +462,20 @@ class MeasurementTests(unittest.TestCase):
                 calls.append([str(x) for x in argv])
             with mock.patch.object(tools.lab, "run_group", record):
                 tool.prepare(dict(id="s1", prepared=str(root / "prepared")), work)
-                self.assertEqual(calls, [["datalad", "clone", str(prepared), str(work / "project")]])
+                allow = ["git", "config", "annex.security.allowed-ip-addresses", lab.SERVER_ADDRESS]
+                # the lab's address is allowed in the clone before the clock starts
+                self.assertEqual(calls, [["datalad", "clone", str(prepared), str(work / "project")], allow])
                 self.assertNotIn("datalad clone", tools.shell(tool.command(dict(id="s1"), work)) + (work / "command.sh").read_text())
+                self.assertEqual((work / "command.sh").read_text().splitlines()[1:], [f"cd {work / 'project'}", "datalad get -J 4 data"])
                 tools.reset(work)
                 calls.clear()
                 (work / "project").mkdir(parents=True, exist_ok=True)
                 tool.prepare(dict(id="s5", prepared=str(root / "prepared")), work)
-                self.assertEqual(calls[0], ["datalad", "clone", str(prepared), str(work / "project")])
-                self.assertEqual(calls[-1], ["datalad", "clone", str(work / "first-project"), str(work / "project")])
+                self.assertEqual(calls[0:2], [["datalad", "clone", str(prepared), str(work / "project")], allow])
+                self.assertEqual(calls[-2:], [["datalad", "clone", str(work / "first-project"), str(work / "project")], allow])
                 tool.command(dict(id="s5"), work)
                 self.assertNotIn("datalad clone", (work / "command.sh").read_text())
+                self.assertNotIn("allowed-ip-addresses", (work / "command.sh").read_text())
         finally:
             shutil.rmtree(root)
 
@@ -627,7 +632,7 @@ class ScenarioTests(unittest.TestCase):
             tools.Pooch("unused").command(case, work)
             self.assertIn("processor=pooch.Untar(extract_dir='unpacked')", (work / "retrieve.py").read_text())
         self.assertEqual([adapter.name for adapter in tools.CLASSES if not adapter("unused").supports(case)],
-                         ["dvc", "datalad", "rsync", "sha256sum"])
+                         ["dvc", "datalad", "rsync", "rsync+fsync", "sha256sum", "cp"])
 
     def test_the_large_no_op_skips_work_as_the_small_one_does(self):
         from pathlib import Path
@@ -639,6 +644,11 @@ class ScenarioTests(unittest.TestCase):
             for adapter, flag in ((tools.Curl, "-z"), (tools.Aria2c, "--check-integrity=true")):
                 adapter("unused").command(dict(id="s9", files=files, members=[]), work)
                 self.assertIn(flag, (work / "command.sh").read_text().split(), adapter.name)
+            # curl asks the server with -z and, as the page says, still hashes every file after it
+            tools.Curl("unused").command(dict(id="s6", files=files, members=[]), work)
+            lines = (work / "command.sh").read_text().splitlines()
+            self.assertIn("-z", lines[2].split())
+            self.assertEqual(lines[3], f"sha256sum -c {work / 'SHA256SUMS'}")
             seen = []
             class Probe(tools.Tool):
                 name = "probe"
@@ -793,14 +803,52 @@ class ToolTests(unittest.TestCase):
             "fetchloom", ("untimed", before, before), ("told", after),
             "dvc", ["dvc", "config", "cache.dir", str(work / "cache/tool")], ["git", "checkout", "-q", "previous"],
             ("untimed", before, None), ["git", "checkout", "-q", "next"],
-            "datalad", ["datalad", "clone", str(prepared / "datalad"), str(work / "project")], ["git", "reset", "-q", "--hard"],
+            "datalad", ["datalad", "clone", str(prepared / "datalad"), str(work / "project")],
+            ["git", "config", "annex.security.allowed-ip-addresses", lab.SERVER_ADDRESS], ["git", "reset", "-q", "--hard"],
             ("untimed", before, None), ["datalad", "update", "--how", "merge"],
             "pooch", ("untimed", before, None), "aria2c", ("untimed", before, None), "curl", ("untimed", before, None)])
-        # aria2c checks each file it has and fetches again the ones whose hash changed; curl fetches all
+        # aria2c checks each file it has and fetches again the ones whose hash changed
         self.assertIn("--check-integrity=true", self.lines(tools.Aria2c, "s12", files)[2].split())
-        self.assertEqual([word for word in self.lines(tools.Curl, "s12", files)[2].split() if word.startswith("https://")],
-                         [item["url"] for item in files])
         self.assertFalse(tools.DurableCurl("unused").supports(case))
+
+    def test_curl_checks_the_files_it_has_against_the_next_list_and_fetches_only_the_stale_ones(self):
+        new = {name: f"next {name}".encode() for name in ("file-0.bin", "file-1.bin", "file-2.bin", "file-3.bin")}
+        files = [dict(name=name, sha256=hashlib.sha256(body).hexdigest(), url=f"https://lab.flb/next/{name}")
+                 for name, body in new.items()]
+        bodies = self.work / "bodies.json"
+        bodies.write_text(json.dumps({item["url"]: new[item["name"]].decode() for item in files}))
+        fetched = self.work / "fetched.log"
+        (self.work / "bin").mkdir()
+        # curl as the script calls it: a config of transfers, each written where its output says
+        stand_in(self.work / "bin/curl", (
+            "import json, sys\n"
+            f"bodies = json.load(open({str(bodies)!r}))\n"
+            "path = None\n"
+            "for line in open(sys.argv[sys.argv.index('-K') + 1]).read().splitlines():\n"
+            "    if line.startswith('output = '):\n"
+            "        path = json.loads(line[9:])\n"
+            "    if line.startswith('url = '):\n"
+            "        url = json.loads(line[6:])\n"
+            f"        open({str(fetched)!r}, 'a').write(url + '\\n')\n"
+            "        open(path, 'w').write(bodies[url])\n"))
+        env = {**os.environ, "PATH": f"{self.work / 'bin'}:{os.environ['PATH']}"}
+        data = self.work / "project/data"
+        data.mkdir(parents=True)
+        # the version before: file-0 and file-1 as the next has them, file-2 changed, file-3 missing
+        for name, body in (("file-0.bin", new["file-0.bin"]), ("file-1.bin", new["file-1.bin"]), ("file-2.bin", b"before")):
+            (data / name).write_bytes(body)
+        argv = tools.Curl("unused").command(dict(id="s12", files=files, members=[]), self.work)
+        self.assertEqual(subprocess.run(argv, env=env, capture_output=True).returncode, 0)
+        self.assertEqual(fetched.read_text().splitlines(), [files[2]["url"], files[3]["url"]])
+        self.assertEqual({path.name: path.read_bytes() for path in data.iterdir()}, {name: body for name, body in new.items()})
+        # everything in place and right: nothing is fetched, nothing is left to check
+        fetched.unlink()
+        self.assertEqual(subprocess.run(argv, env=env, capture_output=True).returncode, 0)
+        self.assertFalse(fetched.exists())
+        # a fetched file that is still wrong fails the run
+        (data / "file-1.bin").write_bytes(b"damaged")
+        bodies.write_text(json.dumps({item["url"]: "wrong" for item in files}))
+        self.assertNotEqual(subprocess.run(argv, env=env, capture_output=True).returncode, 0)
 
     def test_one_teammate_pushes_to_the_shared_folder_and_another_gets_from_it_with_empty_caches(self):
         prepared = self.work / "prepared"
@@ -815,7 +863,7 @@ class ToolTests(unittest.TestCase):
              mock.patch.object(tools.shutil, "copytree", side_effect=lambda source, target, **kwargs: Path(target).mkdir(exist_ok=True)), \
              mock.patch.object(tools.shutil, "copyfile"), \
              mock.patch.object(lab, "run_group", side_effect=lambda argv, **kwargs: steps.append([str(x) for x in argv])):
-            for adapter in (tools.Fetchloom, tools.Dvc, tools.Datalad, tools.Rsync):
+            for adapter in (tools.Fetchloom, tools.Dvc, tools.Datalad, tools.Rsync, tools.DurableRsync):
                 tool = adapter("unused")
                 steps.append(adapter.name)
                 tools.reset(work)
@@ -833,14 +881,17 @@ class ToolTests(unittest.TestCase):
             ("get", ["unused", "-q", "--yes", "sync", "--locked", "--mirror", shared]),
             "dvc", ("push", ["dvc", "push", "-r", "shared"]), ("get", ["dvc", "pull", "-r", "shared"]),
             "datalad", ("push", ["datalad", "push", "--to", "shared"]), ("get", ["bash", str(work / "command.sh")]),
-            "rsync", ("push", ["rsync", "-a", "data/", shared + "/"]), ("get", ["rsync", "-a", shared + "/", "data/"])])
+            "rsync", ("push", ["rsync", "-a", "data/", shared + "/"]), ("get", ["rsync", "-a", shared + "/", "data/"]),
+            # a careful user's own switch flushes each file both ways
+            "rsync+fsync", ("push", ["rsync", "-a", "--fsync", "data/", shared + "/"]),
+            ("get", ["rsync", "-a", "--fsync", shared + "/", "data/"])])
         # the first teammate fetched the data from the lab server, untimed, and each shared folder was set up its tool's way
         self.assertEqual(steps.count(("untimed", "s2r")), 3)
         self.assertEqual(steps.count(["dvc", "remote", "add", "shared", shared]), 2)
         self.assertIn(["datalad", "create-sibling", "-s", "shared", shared], steps)
         self.assertIn(["datalad", "clone", shared, str(work / "project")], steps)
         self.assertEqual([tool.name for tool in tools.available("unused").values() if tool.supports(case)],
-                         ["fetchloom", "dvc", "datalad", "rsync"])
+                         ["fetchloom", "dvc", "datalad", "rsync", "rsync+fsync"])
 
     def test_each_tool_checks_every_file_it_has_its_documented_way_after_an_untimed_download(self):
         case = dict(id="s13", base="s13", files=self.FILES, members=[], prepared=str(self.work / "prepared"))
@@ -933,13 +984,13 @@ class ToolTests(unittest.TestCase):
 
     def test_each_case_runs_the_tools_of_the_design(self):
         self.assertEqual([cls.name for cls in tools.CLASSES],
-                         ["fetchloom", "curl", "curl+sync", "aria2c", "pooch", "dvc", "datalad", "rsync", "sha256sum"])
+                         ["fetchloom", "curl", "curl+sync", "aria2c", "pooch", "dvc", "datalad", "rsync", "rsync+fsync", "sha256sum", "cp"])
         six = {"fetchloom", "curl", "aria2c", "pooch", "dvc", "datalad"}
-        # the flush shows its cost only where many files are written, and a tool with no cache downloads again for
-        # a second project; dvc and datalad track files, not archives
-        expected = {"s1": six, "s2r": six | {"curl+sync"}, "s3": six | {"curl+sync"}, "s5": six | {"curl+sync"}, "s6": six,
+        # the flush shows its cost only where many files are written, a tool with no cache downloads again for
+        # a second project and cp copies the first; dvc and datalad track files, not archives
+        expected = {"s1": six, "s2r": six | {"curl+sync"}, "s3": six | {"curl+sync"}, "s5": six | {"curl+sync", "cp"}, "s6": six,
                     "s7": six, "s9": six, "s10": six, "s12": six, "s4": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"},
-                    "s8": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"}, "s11": {"fetchloom", "dvc", "datalad", "rsync"},
+                    "s8": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"}, "s11": {"fetchloom", "dvc", "datalad", "rsync", "rsync+fsync"},
                     "s13": {"fetchloom", "sha256sum", "pooch", "datalad"}}
         adapters = tools.available("unused")
         self.assertEqual({scenario: {name for name, tool in adapters.items() if tool.supports(dict(id=scenario))}
@@ -965,6 +1016,33 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertEqual(sorted(path.name for path in (self.work / "first-project").iterdir()), ["s2r"])
         self.assertEqual(sorted(path.name for path in (self.work / "project").iterdir()), ["s5"])
+
+    def test_the_second_project_is_filled_by_a_copy_of_the_first_and_no_downloader_primes_one_it_never_reuses(self):
+        served = self.work / "www"
+        (served / "key").mkdir(parents=True)
+        (served / "key/file-00000.bin").write_bytes(b"abc")
+        case = dict(id="s5", base="s2r", members=[], files=[dict(name="file-00000.bin", sha256=hashlib.sha256(b"abc").hexdigest(),
+                                                               size=3, url="https://lab.flb/r/key/file-00000.bin")])
+        primed = []
+        with mock.patch.object(lab, "ROOT", self.work), \
+             mock.patch.object(tools.Tool, "untimed", lambda tool, scenario, workdir: primed.append((tool.name, scenario["id"]))):
+            for adapter in (tools.Cp, tools.Curl, tools.DurableCurl, tools.Aria2c):
+                tools.reset(self.work / adapter.name)
+                adapter("unused").prepare(case, self.work / adapter.name)
+            # the first project holds the files as the server has them; the second starts empty
+            cp = tools.Cp("unused")
+            work = self.work / "cp"
+            self.assertEqual((work / "first-project/data/file-00000.bin").read_bytes(), b"abc")
+            self.assertEqual(list((work / "project/data").iterdir()), [])
+            self.assertEqual(cp.command(case, work), ["cp", "-a", "--reflink=auto", f"{work}/first-project/data/.", f"{work}/project/data/"])
+            subprocess.run(cp.command(case, work), check=True)
+            self.assertEqual((work / "project/data/file-00000.bin").read_bytes(), b"abc")
+            self.assertEqual(cp.outputs(case, work), [(work / "project/data/file-00000.bin", hashlib.sha256(b"abc").hexdigest())])
+        # curl, curl+sync and aria2c fetch everything again, so none of them fetched a first project for nothing
+        self.assertEqual(primed, [])
+        for name in ("curl", "curl+sync", "aria2c"):
+            self.assertFalse((self.work / name / "first-project").exists(), name)
+            self.assertTrue((self.work / name / "project/data").is_dir(), name)
 
     def test_dvc_pulls_into_a_copy_of_its_prepared_project_with_its_cache_in_the_work_folder(self):
         prepared = self.work / "prepared"
@@ -1022,6 +1100,65 @@ class DiskTests(unittest.TestCase):
             raise FileNotFoundError("lsblk")
         found = self.disks(missing, {"/lab": (259, 2)})
         self.assertEqual(found["root"], dict(path="/lab", device="259:2"))
+
+    def test_a_volume_on_a_partition_is_named_by_the_disk_under_both(self):
+        listed = json.dumps({"blockdevices": [
+            {"name": "nvme0n1", "maj:min": "259:0", "model": "Samsung SSD 990 PRO", "rota": False, "tran": "nvme", "type": "disk",
+             "pkname": None, "children": [
+                 {"name": "nvme0n1p3", "maj:min": "259:3", "model": None, "rota": False, "tran": "nvme", "type": "part",
+                  "pkname": "nvme0n1", "children": [
+                      {"name": "dm_crypt-0", "maj:min": "253:0", "model": None, "rota": False, "tran": None, "type": "crypt",
+                       "pkname": "nvme0n1p3", "children": [
+                           {"name": "vg-root", "maj:min": "253:1", "model": None, "rota": False, "tran": None, "type": "lvm",
+                            "pkname": "dm_crypt-0"}]}]}]}]})
+        found = self.disks(lambda *args, **kwargs: listed, {"/lab": (253, 1)})
+        self.assertEqual(found["root"], dict(path="/lab", device="/dev/vg-root", disk="nvme0n1", model="Samsung SSD 990 PRO",
+                                             rotational=False, transport="nvme"))
+        self.assertIsNone(lab.unsuitable(found["root"]))
+
+    def test_a_rotational_or_network_attached_disk_is_unsuitable(self):
+        for record, reason in (
+                (dict(disk="sdb", model="Virtual Disk", rotational=True, transport=None), "rotational"),
+                (dict(disk="nvme1n1", model="Amazon Elastic Block Store", rotational=False, transport="nvme"), "network-attached"),
+                (dict(disk="nvme0n1", model="MSFT NVMe Accelerator v1.0", rotational=False, transport="nvme"), "network-attached"),
+                (dict(disk="sdc", model="PersistentDisk", rotational=False, transport=None), "network-attached"),
+                (dict(disk="sdd", model="LIO-ORG", rotational=False, transport="iscsi"), "network-attached"),
+                (dict(disk="nbd0", model=None, rotational=False, transport=None), "network-attached"),
+                (dict(disk="nvme0n1", model="Microsoft NVMe Direct Disk", rotational=False, transport="nvme"), None),
+                (dict(disk="sda", model="Samsung SSD 870", rotational=False, transport="sata"), None),
+                # btrfs and zfs name no block device, so lsblk cannot say
+                (dict(path="/lab", device="0:45"), None)):
+            with self.subTest(record=record):
+                self.assertEqual(lab.unsuitable(record), reason)
+
+    def require_local_disk(self, number):
+        def stat(path, *args, **kwargs):
+            if str(path) != "/lab":
+                raise FileNotFoundError(errno.ENOENT, "missing", str(path))
+            return mock.Mock(st_dev=os.makedev(*number))
+        stderr = io.StringIO()
+        with mock.patch.object(lab, "ROOT", Path("/lab/fl-bench/root")), \
+             mock.patch.object(lab.subprocess, "check_output", return_value=self.LSBLK), \
+             mock.patch.object(lab.os, "stat", side_effect=stat), contextlib.redirect_stderr(stderr):
+            lab.require_local_disk()
+        return stderr.getvalue()
+
+    def test_setup_refuses_a_root_on_a_rotational_disk_before_it_exists(self):
+        with self.assertRaises(SystemExit) as refused:
+            self.require_local_disk((8, 17))
+        self.assertIn("/dev/sdb1 (Virtual Disk), a rotational disk; set FL_BENCH_ROOT to a folder on a local SSD",
+                      str(refused.exception))
+        self.assertEqual(self.require_local_disk((259, 2)), "")
+        self.assertIn("could not tell which disk holds /lab", self.require_local_disk((0, 45)))
+
+    def test_setup_checks_the_disk_before_it_changes_anything(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "owned.json").write_text("{}")
+            with mock.patch.object(lab, "ROOT", Path(folder)), mock.patch.object(lab, "require_root"), \
+                 mock.patch.object(lab, "require_local_disk", side_effect=SystemExit("refused")), \
+                 mock.patch.object(lab, "teardown") as teardown, self.assertRaises(SystemExit):
+                lab.setup()
+            teardown.assert_not_called()
 
 
 class LabHelperTests(unittest.TestCase):
@@ -1151,9 +1288,9 @@ class LabLifecycleTests(unittest.TestCase):
         with self.machine(), mock.patch.object(lab, "teardown", side_effect=teardown), \
              mock.patch.object(lab, "call", side_effect=subprocess.CalledProcessError(1, "openssl")) as call, \
              self.assertRaises(subprocess.CalledProcessError):
-            lab.setup(image_gib=3)
+            lab.setup()
         # the lab already there first, then the one set up again, whose marker lets teardown know it is the lab's
-        self.assertEqual(seen, [{}, {"image_gib": 3}])
+        self.assertEqual(seen, [{}, {"image_gib": 12}])
         self.assertEqual(call.call_args.args[0][:2], ["openssl", "req"])
         self.assertEqual(self.hosts.read_text(), "127.0.0.1 localhost\n")
 
@@ -1191,6 +1328,114 @@ class LabLifecycleTests(unittest.TestCase):
         self.assertEqual((self.ca.exists(), self.root.exists()), (False, False))
         self.assertEqual(said.getvalue(), "lab removed, including its results; copy wanted results before teardown\n")
 
+    def veth(self, **states):
+        """ethtool stood in for one veth end: -k lists its features, -K sets the ones named unless the device holds it on."""
+        listed = {"tcp-segmentation-offload": "on", "generic-segmentation-offload": "on", "generic-receive-offload": "on",
+                  "large-receive-offload": "off [fixed]", **states}
+        commands = []
+
+        def show(argv, **_):
+            self.assertEqual(argv[-3:-1], ["ethtool", "-k"])
+            return "Features for dev:\nrx-checksumming: on\n" + "".join(
+                f"{name}: {state}\n\ttx-nocache-copy: off\n" for name, state in listed.items())
+
+        def set_off(argv, **_):
+            commands.append(argv)
+            names = dict(lab.OFFLOADS)
+            for short in argv[argv.index("-K") + 2::2]:
+                if listed[names[short]] != "on [fixed]":
+                    listed[names[short]] = "off"
+
+        return commands, mock.patch.object(lab.subprocess, "check_output", side_effect=show), mock.patch.object(lab, "call", side_effect=set_off)
+
+    def test_the_offloads_go_off_with_ethtool_at_both_ends_and_what_is_left_is_recorded(self):
+        commands, shown, set_off = self.veth()
+        with shown, set_off:
+            client = lab.disable_offloads([], lab.CLIENT)
+            server = lab.disable_offloads(["ip", "netns", "exec", lab.NS], lab.SERVER)
+        # lro is listed fixed off here, so there is nothing to set for it
+        self.assertEqual(commands, [["ethtool", "-K", lab.CLIENT, "tso", "off", "gso", "off", "gro", "off"],
+                                    ["ip", "netns", "exec", lab.NS, "ethtool", "-K", lab.SERVER, "tso", "off", "gso", "off", "gro", "off"]])
+        self.assertEqual(client, server)
+        self.assertEqual(client, {"tcp-segmentation-offload": "off", "generic-segmentation-offload": "off",
+                                  "generic-receive-offload": "off", "large-receive-offload": "off [fixed]"})
+        # a device that lets lro be set gets it set too
+        commands, shown, set_off = self.veth(**{"large-receive-offload": "on"})
+        with shown, set_off:
+            self.assertEqual(lab.disable_offloads([], lab.CLIENT)["large-receive-offload"], "off")
+        self.assertEqual(commands[0][-2:], ["lro", "off"])
+
+    def test_an_offload_that_stays_on_or_is_not_listed_stops_setup(self):
+        _, shown, set_off = self.veth(**{"generic-receive-offload": "on [fixed]"})
+        with shown, set_off, self.assertRaisesRegex(RuntimeError, "flb-client has generic-receive-offload on"):
+            lab.disable_offloads([], lab.CLIENT)
+        with mock.patch.object(lab.subprocess, "check_output", return_value="Features for dev:\nrx-checksumming: on\n"), \
+             mock.patch.object(lab, "call"), self.assertRaisesRegex(RuntimeError, "shows no tcp-segmentation-offload"):
+            lab.disable_offloads([], lab.CLIENT)
+        # setup tears the lab down and raises, rather than shaping a link whose queue limit counts 64 KB packets
+        with self.machine(), mock.patch.object(lab, "require_local_disk"), mock.patch.object(lab.shutil, "copyfile"), \
+             mock.patch.object(lab, "call"), mock.patch.object(lab, "disable_offloads", side_effect=RuntimeError("still on")), \
+             mock.patch.object(lab, "teardown") as teardown, self.assertRaisesRegex(RuntimeError, "still on"):
+            lab.setup()
+        teardown.assert_called()
+
+    def test_setup_turns_the_offloads_off_before_nginx_and_keeps_the_state_for_the_results(self):
+        state = {"client": {"tcp-segmentation-offload": "off"}, "server": {"tcp-segmentation-offload": "off"}}
+        steps = []
+
+        def call(argv, **_):
+            steps.append(argv[:2] if argv[0] != "ip" else argv[:4])
+            if "nginx" in argv:
+                raise RuntimeError("stop here")
+
+        with self.machine(), mock.patch.object(lab, "require_local_disk"), mock.patch.object(lab.shutil, "copyfile"), \
+             mock.patch.object(lab, "call", side_effect=call), mock.patch.object(lab, "teardown"), \
+             mock.patch.object(lab, "disable_offloads", side_effect=[state["client"], state["server"]]) as disable, \
+             self.assertRaisesRegex(RuntimeError, "stop here"):
+            lab.setup()
+        self.assertEqual(disable.call_args_list, [mock.call([], lab.CLIENT), mock.call(["ip", "netns", "exec", lab.NS], lab.SERVER)])
+        self.assertEqual(json.loads((self.root / "owned.json").read_text()), {"image_gib": lab.IMAGE_GIB, "offloads": state})
+
+    def test_a_run_reads_the_veths_offloads_as_they_are_now_and_refuses_one_left_on(self):
+        from types import SimpleNamespace
+        import run
+        off = {"tcp-segmentation-offload": "off", "generic-segmentation-offload": "off", "generic-receive-offload": "off",
+               "large-receive-offload": "off [fixed]"}
+        on = dict(off, **{"generic-receive-offload": "on"})
+        reads = []
+
+        def read(prefix, dev):
+            reads.append((list(prefix), dev))
+            return on if dev == lab.SERVER else off
+
+        with mock.patch.object(lab, "offload_state", side_effect=read), \
+             self.assertRaisesRegex(RuntimeError, "flb-server has generic-receive-offload on"):
+            lab.live_offloads()
+        # an older marker with a snapshot that says off changes nothing: the live state decides, at the server's end too
+        self.assertEqual(reads, [([], lab.CLIENT), (["ip", "netns", "exec", lab.NS], lab.SERVER)])
+        with mock.patch.object(lab, "offload_state", return_value=off):
+            self.assertEqual(lab.live_offloads(), {"client": off, "server": off})
+        # the run stops at its preflight, through the parser, before anything is measured
+        self.root.mkdir()
+        (self.root / "owned.json").write_text(json.dumps({"image_gib": 12, "offloads": {"client": off, "server": off}}))
+        argv = ["run.py", "--fetchloom", "/unused", "--only-tools", "fetchloom", "--fs", "ext4", "--profiles", "home",
+                "--scenarios", "s2r", "--out", str(self.root / "results")]
+        said = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "require_root"), \
+             mock.patch.object(run.os.path, "ismount", return_value=True), mock.patch.object(lab, "exclusive"), \
+             mock.patch.object(lab, "trees"), mock.patch.object(lab, "offload_state", side_effect=read), \
+             mock.patch.object(lab, "pin_server", side_effect=AssertionError("the lab was used")), \
+             contextlib.redirect_stderr(said), self.assertRaises(SystemExit):
+            run.main()
+        self.assertTrue(said.getvalue().endswith("flb-server has generic-receive-offload on, so netem's queue limit would count "
+                                                  "packets of up to 64 KB; run lab.py teardown, then setup again\n"))
+        # and the results keep what was read
+        with mock.patch.object(lab, "ROOT", self.root), mock.patch.object(run, "native_versions", return_value=[]), \
+             mock.patch.object(run, "python_packages", return_value=[]), mock.patch.object(run, "repo_head", return_value="head"), \
+             mock.patch.object(run.subprocess, "check_output", return_value="ext4"):
+            meta = run.metadata(SimpleNamespace(fs=[], seed=1, quick=True, profiles=["lan"], offloads={"client": off, "server": off}), {})
+        self.assertEqual((meta["offloads"], meta["lab_layout"]), ({"client": off, "server": off}, {"image_gib": 12}))
+
     def test_a_profile_starts_from_no_shaping_and_must_take_at_both_ends(self):
         with self.machine(), mock.patch.object(lab, "call") as call, \
              self.assertRaisesRegex(RuntimeError, "run lab.py setup before changing a profile"):
@@ -1223,7 +1468,7 @@ class LabLifecycleTests(unittest.TestCase):
                                               "loss", "3%", "rate", "10mbit", "limit", "959"]])
 
     def test_the_command_sets_up_tears_down_or_changes_the_profile_under_the_lock(self):
-        for argv, calls in [(["setup", "--image-gib", "3"], [mock.call.setup(3, (1,))]),
+        for argv, calls in [(["setup"], [mock.call.setup((1,))]),
                             (["teardown"], [mock.call.teardown()]),
                             (["profile", "--profile", "poor"], [mock.call.exclusive(), mock.call.exclusive().__enter__(),
                                                                 mock.call.profile("poor"), mock.call.exclusive().__exit__(None, None, None)])]:

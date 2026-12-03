@@ -183,6 +183,25 @@ class RecordTests(unittest.TestCase):
         self.assertEqual([dataset["service"] for dataset in meta["datasets"]], ["zenodo"])
         self.assertEqual([order["tools"] for order in meta["orders"]], [[row["tool"] for row in rows[1:3]]])
 
+    def test_a_dataset_that_cannot_be_compared_is_reported_once_and_never_run(self):
+        import json
+        from pathlib import Path
+        from unittest import mock
+        import live
+        import run
+        said = "datahugger fetches an ingested tabular file as its .tab conversion"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "owned.json").write_text("{}")
+            out = root / "results"
+            code, shown, _ = self.whole_run(root, ["--services", "dataverse", "--out", str(out)],
+                                           catalog=mock.patch.object(live, "catalog", side_effect=live.Incompatible(said)),
+                                           measure=mock.patch.object(run, "measure", side_effect=AssertionError("a run was measured")))
+            rows = [json.loads(line) for line in (out / "runs.jsonl").read_text().splitlines()]
+        # one skipped row with the cause as it is, not as an unreachable service, and no pair of runs
+        self.assertEqual((code, rows), (0, [dict(kind="live", service="dataverse", status="skipped", reason=said, quick=False)]))
+        self.assertEqual(shown, f"dataverse: skipped: {said}\n")
+
     def test_a_full_run_has_ten_rounds_in_alternating_order(self):
         import json
         from pathlib import Path
@@ -384,27 +403,35 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no matching files"):
             self.catalog("figshare", True, answers)
 
-    def test_dataverse_takes_original_files_by_folder(self):
+    def test_dataverse_takes_original_files_by_folder_and_refuses_an_ingested_table_its_tool_fetches_another_way(self):
+        import live
         base = "https://dataverse.harvard.edu"
         answers = {base + "/api/datasets/:persistentId/?persistentId=doi:10.7910/DVN/TJCLKP": "dataverse/dataset.json"}
-        entry = self.catalog("dataverse", False, answers)
+        # the full dataset holds a tabular file that dataverse ingested: fetchloom takes the original .tsv and datahugger the
+        # default .tab, so no pair of runs could pass the shared check, and the service is refused once, with the reason
+        with self.assertRaisesRegex(live.Incompatible, "datahugger fetches an ingested tabular file as its .tab conversion, "
+                                    "fetchloom the original upload, so data/2026-06-24.tsv differ in bytes and name"):
+            self.catalog("dataverse", False, answers)
+
+        # a file restricted to some users is left out, as it cannot be fetched without an account
+        def restrict(answer):
+            answer["data"]["latestVersion"]["files"][0]["restricted"] = True
+
+        entry = self.catalog("dataverse", False, answers, edit=restrict)
         self.assertEqual(entry["version"], "5.0")
         self.assertEqual(entry["files"], [
-            dict(name="data/2026-06-24.tsv", size=25314, url=base + "/api/access/datafile/14027661?format=original", checksum=None),
             dict(name="code/language.py", size=590, url=base + "/api/access/datafile/6867336?format=original", checksum=None),
             dict(name="data/primary/primary-data.zip", size=276577, url=base + "/api/access/datafile/14027662?format=original",
                  checksum=None),
         ])
-        # a file restricted to some users is left out, as it cannot be fetched without an account
-
-        def restrict(answer):
-            answer["data"]["latestVersion"]["files"][2]["restricted"] = True
-
-        open_files = self.catalog("dataverse", False, answers, edit=restrict)["files"]
-        self.assertEqual([item["name"] for item in open_files], ["data/2026-06-24.tsv", "code/language.py"])
         smoke = self.catalog("dataverse", True, answers)
         self.assertEqual(([item["name"] for item in smoke["files"]], smoke["select"], smoke["max_file_size"]),
                          (["code/language.py"], ["**/language.py"], 1024))
+
+    def test_the_real_run_leaves_out_the_service_whose_full_dataset_cannot_be_compared(self):
+        import live
+        self.assertEqual(live.RUN, ("zenodo", "huggingface", "kaggle"))
+        self.assertIn("dataverse", live.SERVICES)
 
 
 class ClientTests(unittest.TestCase):

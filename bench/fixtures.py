@@ -49,8 +49,21 @@ POOR_FLOOR = (1024 * 1024, 10)
 # tool frozen from the pilot, and the eight share a 5% error
 HEADLINE = (("ext4", "home", "s1"), ("ext4", "poor", "s1"), ("ext4", "home", "s2r"), ("ext4", "poor", "s2r"),
             ("ext4", "lan", "s5"), ("ext4", "home", "s7"), ("ext4", "home", "s10"), ("ext4", "home", "s12"))
+# the flush controls, which add the cost of a flush to a tool already measured, and in each scenario the
+# tools that download everything again where the others reuse local files: they describe, and are never a rival
+CONTROLS = ("curl+sync", "rsync+fsync")
+REDOWNLOADS = {"s5": ("curl", "curl+sync", "aria2c")}
+# the tools whose checked files are not in the second project: pooch returns paths in its own cache, so its row
+# times a lookup the checker reads there, and describes
+UNPLACED = {"s5": ("pooch",)}
 # every member written on 2020-01-01, so an archive's bytes depend only on its members
 EPOCH = 1577836800
+
+
+def may_rival(scenario, tool):
+    """whether a tool may be a case's frozen rival: not a flush control, not one that downloads again
+    where files can be reused, and not one that never fills the project the checker reads."""
+    return tool not in CONTROLS and tool not in REDOWNLOADS.get(scenario, ()) and tool not in UNPLACED.get(scenario, ())
 
 
 def content(seed, name, size):

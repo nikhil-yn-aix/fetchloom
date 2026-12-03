@@ -52,6 +52,8 @@ pub(crate) enum Warning {
     CacheUntagged,
     /// a server sent a file compressed, which is kept as it came.
     DownloadEncoded,
+    /// the limit on open files lets fewer downloads run at once than `jobs`, hosts and files would.
+    DownloadOpenFiles,
     /// a server gave no name for a file.
     DownloadUnnamed,
     /// a link meant for a data file answered with a web page.
@@ -196,6 +198,7 @@ impl Warning {
             Warning::CacheUnregistered => "cache.unregistered",
             Warning::CacheUntagged => "cache.untagged",
             Warning::DownloadEncoded => "download.encoded",
+            Warning::DownloadOpenFiles => "download.open_files",
             Warning::DownloadUnnamed => "download.unnamed",
             Warning::DownloadWebPage => "download.web_page",
             Warning::ExportIncomplete => "export.incomplete",
@@ -293,6 +296,7 @@ mod tests {
             CacheUnshared,
             CacheUntagged,
             DownloadEncoded,
+            DownloadOpenFiles,
             DownloadUnnamed,
             DownloadWebPage,
             ExportIncomplete,

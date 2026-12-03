@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use crate::support::{Part, Result, Sandbox, Server, file, json, reply, sha256_hex, text};
+use crate::support::{
+    Part, Result, Routes, Sandbox, Server, file, json, kinds, reply, sha256_hex, text, warning,
+};
 
 /// where fetchloom looks for its settings file in `sandbox`, which gives it `home` as the home
 /// and application data folder.
@@ -326,6 +328,70 @@ fn settings_show_the_machine_a_debug_build_is_given() -> Result {
             && !spent.contains("this run may use"),
         "{spent}"
     );
+    Ok(())
+}
+
+/// a run whose open-file limit lets fewer downloads run at once than its `jobs`, hosts and files
+/// would says once why it takes longer, in `--json` as `download.open_files`; a run whose limit
+/// lets them all run, or whose `host_jobs` holds them back anyway, says nothing of it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_low_open_file_limit_says_once_why_downloads_take_longer() -> Result {
+    let said = "the limit of 20 open files lets 1 download run at a time rather than 4, so downloading takes longer";
+    let help = if cfg!(target_os = "macos") {
+        "the hard limit on open files (`ulimit -Hn`) is 20; raise it in the system's settings, such as `launchctl limit maxfiles`"
+    } else {
+        "the hard limit on open files (`ulimit -Hn`) is 20; raise it in the system's settings, such as limits.conf or systemd's LimitNOFILE"
+    };
+    let routes = Routes::start(
+        (0..4)
+            .map(|index| {
+                let body = format!("{index}\n");
+                (
+                    format!("/f/{index}.csv"),
+                    file(body.as_bytes(), &format!("\"{index}\"")),
+                )
+            })
+            .collect(),
+    )?;
+    let added = |open: &str, host_jobs: &str, args: &[&str]| -> Result<std::process::Output> {
+        let sandbox = Sandbox::new()?;
+        sandbox.allow(&routes.url);
+        let links: Vec<String> = (0..4)
+            .map(|index| format!("{}/f/{index}.csv", routes.url))
+            .collect();
+        std::fs::write(sandbox.work().join("files.txt"), links.join("\n"))?;
+        let output = sandbox
+            .command(args)
+            .env("FETCHLOOM_JOBS", "8")
+            .env("FETCHLOOM_HOST_JOBS", host_jobs)
+            .env("FETCHLOOM_TEST_OPEN_FILES", open)
+            .output()?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        Ok(output)
+    };
+    let add = ["add", "list:files.txt"];
+    let told = text(&added("20", "4", &add)?.stderr)?;
+    assert_eq!(told.matches(said).count(), 1, "{told}");
+    assert!(told.contains(help), "{told}");
+    let document = json(&added("20", "4", &["--json", "add", "list:files.txt"])?)?;
+    let slowed = kinds(&document)
+        .into_iter()
+        .filter(|kind| *kind == "download.open_files")
+        .count();
+    assert_eq!(slowed, 1, "{document}");
+    let warned = warning(&document, "download.open_files");
+    assert_eq!(warned["message"], said);
+    assert_eq!(warned["help"], help);
+    let roomy = json(&added(
+        "1048576",
+        "4",
+        &["--json", "add", "list:files.txt"],
+    )?)?;
+    assert!(!kinds(&roomy).contains(&"download.open_files"), "{roomy}");
+    // one transfer at a time from the one host runs the same under any limit
+    let single = json(&added("20", "1", &["--json", "add", "list:files.txt"])?)?;
+    assert!(!kinds(&single).contains(&"download.open_files"), "{single}");
     Ok(())
 }
 

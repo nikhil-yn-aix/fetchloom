@@ -489,14 +489,37 @@ pub(crate) const FEWER_FILES: &str =
 /// [`FEWER_FILES`] where an archive's members were being made, which keeping it packed avoids.
 pub(crate) const FEWER_MEMBERS: &str = "remove files you no longer need from that disk, or keep the archive packed with extract = false in data.toml or --no-extract, then run the same command again";
 
+/// where a system's settings raise the hard limit on open files, as a literal a help can be built
+/// from with `concat!`. macos has no limits.conf or systemd.
+#[cfg(target_os = "macos")]
+macro_rules! raise_in {
+    () => {
+        "such as `launchctl limit maxfiles`"
+    };
+}
+
+#[cfg(not(target_os = "macos"))]
+macro_rules! raise_in {
+    () => {
+        "such as limits.conf or systemd's LimitNOFILE"
+    };
+}
+
+pub(crate) use raise_in;
+
 /// what a run that already has as many files open as it may was refused: the shell's limit on
 /// open files, not anything about the disk or the cache.
 #[cfg(unix)]
 pub(crate) const NO_HANDLES: &str = "fetchloom has as many files open as this shell allows";
 
-/// what to do about [`NO_HANDLES`].
+/// what to do about [`NO_HANDLES`]: a soft limit is raised at start, so only the hard one is left,
+/// which a shell cannot raise.
 #[cfg(unix)]
-pub(crate) const MORE_HANDLES: &str = "raise the shell's limit on open files, such as with `ulimit -n 4096`, then run the same command again";
+pub(crate) const MORE_HANDLES: &str = concat!(
+    "the hard limit on open files (`ulimit -Hn`) is too low; raise it in the system's settings, ",
+    raise_in!(),
+    ", then run the same command again"
+);
 
 /// what a run was refused when the whole system has as many files open as it allows, which no
 /// limit of the shell's changes.

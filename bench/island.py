@@ -137,7 +137,12 @@ def noise_reference(noise):
     results = noise.get("results") if isinstance(noise, dict) else None
     if not isinstance(results, list):
         raise ValueError("the noise file must be ab.py --json output of a quiet a/a run")
-    return {r["case"]: r for r in results if r.get("variant") == AA}
+    reference = {r["case"]: r for r in results if r.get("variant") == AA}
+    # a file from before ab.py's exact intervals holds bootstrap ones, which undercover and would read as no width
+    if any("interval_95_median_ratio" not in r.get("metrics", {}).get("wall", {}) for r in reference.values()):
+        raise ValueError("the noise file was written by an older ab.py, with bootstrap intervals; regenerate it from the raw "
+                         "rounds of the quiet a/a run with the current ab.py")
+    return reference
 
 
 def compare_noise(quiet, loaded, noise, *, effect=.03, noise_multiple=2, rounds=20, cases=DEFAULT_CASES):
@@ -192,7 +197,7 @@ def arm_reasons(name, result, *, effect, limit, rounds):
     """why one arm's a/a result fails: failed, unmatched or too few pairs, an interval outside the
     equivalence band, or paired noise past the limit."""
     wall = result["metrics"]["wall"]
-    bounds = wall["bootstrap_95_median_ratio"]
+    bounds = wall["interval_95_median_ratio"]
     reasons = []
     if (any(result["failed"].values()) or any(result["unmatched"].values())
             or wall["n_log_pairs"] < rounds or wall["missing_metric_pairs"] or wall["nonpositive_pairs"]):
@@ -207,7 +212,7 @@ def arm_reasons(name, result, *, effect, limit, rounds):
 
 def width(wall):
     """the width of a wall result's 95% interval, or None without one."""
-    bounds = wall.get("bootstrap_95_median_ratio")
+    bounds = wall.get("interval_95_median_ratio")
     return bounds[1] - bounds[0] if bounds is not None else None
 
 

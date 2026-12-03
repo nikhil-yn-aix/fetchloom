@@ -169,10 +169,11 @@ def measure_round(binary, template, work):
 def summarize(baseline, candidate, seed):
     """paired log ratios of candidate over baseline, matched by round."""
     logs = [math.log(c) - math.log(b) for b, c in zip(baseline, candidate) if b > 0 and c > 0]
-    interval = ab.bootstrap(logs, seed, RESAMPLES)
+    exact, spread = ab.sign_interval(logs), ab.bootstrap(logs, seed, RESAMPLES)
     ratio = math.exp(statistics.median(logs)) if logs else None
-    bounds = [math.exp(bound) for bound in interval] if interval else None
-    if bounds is None or len(logs) < 3:
+    bounds = [math.exp(bound) for bound in exact] if exact else None
+    # 6 pairs are the fewest that reach 95%; fewer only describe, with the bootstrap's spread
+    if bounds is None:
         verdict = "too few rounds"
     elif bounds[1] < 1:
         verdict = "candidate faster"
@@ -181,7 +182,8 @@ def summarize(baseline, candidate, seed):
     else:
         verdict = "no clear difference"
     return dict(baseline_median=statistics.median(baseline), candidate_median=statistics.median(candidate),
-                ratio=ratio, interval=bounds, pairs=len(logs), verdict=verdict)
+                ratio=ratio, interval=bounds, spread=[math.exp(bound) for bound in spread] if spread else None,
+                pairs=len(logs), verdict=verdict)
 
 
 def probe(argv):
@@ -260,12 +262,13 @@ def remove(path):
 
 
 def table(summary):
-    lines = ["scenario | step | baseline s | candidate s | candidate/baseline | 95% interval | verdict",
+    lines = ["scenario | step | baseline s | candidate s | candidate/baseline | 95% interval, or bootstrap spread | verdict",
              "--- | --- | ---: | ---: | ---: | --- | ---"]
     for key, item in summary.items():
         scenario, step = key.split("/")
-        bounds = item["interval"]
-        interval = f"[{bounds[0]:.3f}, {bounds[1]:.3f}]" if bounds else "-"
+        bounds, spread = item["interval"], item.get("spread")
+        interval = (f"[{bounds[0]:.3f}, {bounds[1]:.3f}]" if bounds
+                    else f"spread [{spread[0]:.3f}, {spread[1]:.3f}]" if spread else "-")
         ratio = f"{item['ratio']:.3f}" if item["ratio"] is not None else "-"
         lines.append(f"{scenario} | {step} | {item['baseline_median']:.3f} | {item['candidate_median']:.3f} | "
                      f"{ratio} | {interval} | {item['verdict']}")
@@ -281,7 +284,7 @@ def main(argv=None):
                              "fixtures, caches and projects go here")
     parser.add_argument("--scenarios", default="small,zip,large",
                         type=lambda text: [name for name in text.split(",") if name])
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--large-mib", type=int, default=1024, help="size of the large scenario's file")
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--out", type=Path, help="folder for native.json and native.md; defaults to ROOT/results")

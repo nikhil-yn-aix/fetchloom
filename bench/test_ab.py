@@ -1,6 +1,7 @@
 import json
 import math
 from pathlib import Path
+import random
 import tempfile
 import unittest
 
@@ -67,17 +68,55 @@ class PairedTests(unittest.TestCase):
         [result] = ab.compare(rows)
         wall = result["metrics"]["wall"]
         self.assertAlmostEqual(wall["log_ratio_median"], math.log(1e300) - math.log(1e-300))
-        self.assertIsNone(wall["bootstrap_95_median_ratio"])
+        self.assertIsNone(wall["interval_95_median_ratio"])
 
     def test_constant_effect_has_exact_interval_and_threshold(self):
         rows = [r for n in range(1, 11) for r in (row("fetchloom", n, 2), row("fetchloom+aa", n, 1))]
         [result] = ab.compare(rows)
         wall = result["metrics"]["wall"]
-        self.assertEqual(wall["bootstrap_95_median_ratio"], [.5, .5])
+        self.assertEqual(wall["interval_95_median_ratio"], [.5, .5])
+        self.assertEqual(wall["bootstrap_spread_95_median_ratio"], [.5, .5])
         self.assertAlmostEqual(wall["log_ratio_median"], math.log(.5))
         self.assertEqual((wall["decision"], wall["wins"]["variant"], wall["n_log_pairs"]), ("win", 10, 10))
         self.assertIn("95%", ab.table([result]))
         self.assertIn("upper", ab.table([result]))
+
+    def test_the_interval_is_the_sign_tests_from_order_statistics_and_none_when_too_few_pairs_reach_its_level(self):
+        values = [float(n) for n in range(1, 21)]
+        # ranks from the binomial tails: P(X <= 1) = 11/1024 <= .025 < P(X <= 2) for 10 pairs, P(X <= 5) <= .025 < P(X <= 6) for 20
+        self.assertEqual(ab.sign_interval(values[:10]), [2, 9])
+        self.assertEqual(ab.sign_interval(values), [6, 15])
+        # 6 pairs is the fewest that reach 95%, and it spans them all; 5 give none, not a narrower interval
+        self.assertEqual(ab.sign_interval(values[:6]), [1, 6])
+        self.assertIsNone(ab.sign_interval(values[:5]))
+        self.assertIsNone(ab.sign_interval([]))
+        # at the headline family's level 9 pairs are the fewest, and 10 span from the smallest to the largest
+        family = 1 - .05 / 8
+        self.assertIsNone(ab.sign_interval(values[:8], family))
+        self.assertEqual(ab.sign_interval(values[:9], family), [1, 9])
+        self.assertEqual(ab.sign_interval(list(reversed(values[:10])), family), [1, 10])
+        # the case a bootstrap of the median calls certain: nine ratios of 0.9 and one of 1.1
+        odd = [math.log(.9)] * 9 + [math.log(1.1)]
+        self.assertEqual([round(math.exp(bound), 9) for bound in ab.sign_interval(odd, family)], [.9, 1.1])
+        self.assertEqual(ab.bootstrap(odd, 1729, 2000, family), [math.log(.9)] * 2)
+
+    def test_the_interval_covers_the_true_median_at_least_at_its_level(self):
+        rng = random.Random(7)
+        for level, pairs in ((.95, 10), (.95, 6), (1 - .05 / 8, 10)):
+            covered = sum(low <= 0 <= high for low, high in (ab.sign_interval([rng.gauss(0, 1) for _ in range(pairs)], level)
+                                                             for _ in range(4000)))
+            with self.subTest(level=level, pairs=pairs):
+                self.assertGreaterEqual(covered / 4000, level - .01)
+
+    def test_a_win_needs_the_exact_interval_below_the_threshold_and_ten_pairs(self):
+        def decision(walls):
+            rows = [r for n, wall in enumerate(walls, 1) for r in (row("fetchloom", n, 1), row("fetchloom+aa", n, wall))]
+            return ab.compare(rows)[0]["metrics"]["wall"]["decision"]
+        self.assertEqual(decision([.9] * 10), "win")
+        # one slow round of ten leaves the 95% interval's upper end where it was, two move it
+        self.assertEqual(decision([.9] * 9 + [1.2]), "win")
+        self.assertEqual(decision([.9] * 8 + [1.2] * 2), "not established")
+        self.assertEqual(decision([.9] * 5), "insufficient")
 
     def test_bootstrap_seed_is_stable_when_other_variants_are_added(self):
         rows = [r for n in range(1, 11) for r in (row("fetchloom", n, n), row("fetchloom+aa", n, n * (.8 + n / 50)))]
@@ -110,7 +149,8 @@ class PairedTests(unittest.TestCase):
         self.assertLessEqual(wide["interval"][0], narrow["interval"][0])
         self.assertGreaterEqual(wide["interval"][1], narrow["interval"][1])
         self.assertLess(wide["interval"][0], wide["interval"][1])
-        self.assertEqual(ab.paired(base, {}, seed="x"), dict(pairs=0, level=.95, seed="x", median_ratio=None, interval=None))
+        self.assertEqual(ab.paired(base, {}, seed="x"),
+                         dict(pairs=0, level=.95, seed="x", median_ratio=None, interval=None, spread=None))
 
     def test_comparison_parameters_are_validated(self):
         for arguments in (dict(threshold=-1), dict(threshold=1), dict(threshold=float("nan")),

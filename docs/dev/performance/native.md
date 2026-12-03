@@ -37,7 +37,7 @@ use `py -3` and native executable paths on windows. run from the repository root
 |---|---|
 | `--baseline`, `--candidate`, `--root` | required paths |
 | `--scenarios` | `small,zip,large` |
-| `--rounds` | `5`, a positive integer |
+| `--rounds` | `6`, a positive integer; 6 pairs are the fewest that reach a 95% interval |
 | `--large-mib` | `1024`, a positive integer |
 | `--seed` | `1729` |
 | `--out` | `ROOT/results` |
@@ -48,7 +48,7 @@ the child environment is inherited, apart from `FETCHLOOM_CACHE` and removal of 
 
 `native.json` retains each step's wall time, settings, machine information and executable SHA-256s. `native.md` contains the summary table. filesystem and Defender probes are best effort; unavailable or localized system output can leave fields empty, so record the actual volume and protection settings separately.
 
-the ratio is the exponential of the median paired log ratio, candidate over baseline. its 95% percentile bootstrap interval uses 20,000 resamples through `bench/ab.py`. with at least three positive pairs, an interval wholly below 1 says `candidate faster`, wholly above 1 says `candidate slower`, and otherwise says `no clear difference`. this is not the linux a/b runner's minimum-pair or effect-size acceptance gate.
+the ratio is the exponential of the median paired log ratio, candidate over baseline. its 95% interval is the exact distribution-free interval for the median, the sign test's, from `bench/ab.py`: with at least six positive pairs, an interval wholly below 1 says `candidate faster`, wholly above 1 says `candidate slower`, and otherwise says `no clear difference`. with fewer pairs there is no interval and the verdict is `too few rounds`; the table shows a percentile bootstrap spread, 20,000 resamples, marked as a spread, which describes the rounds and claims no coverage. this is not the linux a/b runner's minimum-pair or effect-size acceptance gate.
 
 the runner checks process exit codes, not output hashes independently. it captures but does not retain successful stdout and stderr, records no CPU time, memory, work counters or server request counts, and has no per-command timeout. a failed command aborts the run before the final report. keep failures and use the [native verification steps](native-checks.md#verify-the-fixture-bytes) before interpreting timings.
 

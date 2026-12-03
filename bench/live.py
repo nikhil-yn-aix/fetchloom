@@ -19,11 +19,17 @@ import run
 import tools
 
 SERVICES = ("zenodo", "huggingface", "kaggle", "figshare", "dataverse")
-# the services the real run measures, as the design names them; figshare stays available to --services
-RUN = ("zenodo", "huggingface", "kaggle", "dataverse")
+# the services the real run measures, as the design names them; figshare stays available to --services, and
+# dataverse, whose full dataset its own tool cannot fetch byte for byte as fetchloom does, only for a smoke run
+RUN = ("zenodo", "huggingface", "kaggle")
 # rounds of a full run; quick runs one
 ROUNDS = 10
 PYTHON = str(lab.VENV / "bin" / "python")
+
+
+class Incompatible(ValueError):
+    """a dataset whose files the service's own tool cannot fetch as fetchloom does, so no pair of runs could
+    pass the shared check."""
 
 
 def compare(first, second):
@@ -111,16 +117,23 @@ def dataverse_dataset(quick):
     base = "https://dataverse.harvard.edu"
     data = get_json(base + "/api/datasets/:persistentId/?persistentId=doi:10.7910/DVN/TJCLKP")["data"]
     version = data["latestVersion"]
-    files = []
+    files, ingested = [], []
     for entry in data.get("files", version.get("files", [])):
         item = entry["dataFile"]
         if entry.get("restricted") or (quick and item["filesize"] > 1024):
             continue
         name = item.get("originalFileName", item["filename"])
         folder = entry.get("directoryLabel", "")
-        files.append(dict(name=f"{folder}/{name}" if folder else name,
+        label = f"{folder}/{name}" if folder else name
+        if item.get("tabularData"):
+            ingested.append(label)
+        files.append(dict(name=label,
                           size=item.get("originalFileSize", item["filesize"]),
                           url=base + f"/api/access/datafile/{item['id']}?format=original", checksum=None))
+    if ingested:
+        # fetchloom asks for the original upload, and datahugger 0.13 for dataverse's default, the ingested .tab conversion
+        raise Incompatible(f"datahugger fetches an ingested tabular file as its .tab conversion, fetchloom the original upload, so "
+                           f"{', '.join(ingested)} differ in bytes and name and no pair of runs could pass the shared check")
     fields = dict(ref="dataverse:dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP",
                   native=base + "/dataset.xhtml?persistentId=doi:10.7910/DVN/TJCLKP", tool="datahugger",
                   max_file_size=1024 if quick else None,
@@ -339,7 +352,8 @@ def main():
                 dataset.update(expected_sha256=expected, reference_seconds=time.monotonic() - begun)
                 meta["datasets"].append(dataset)
             except Exception as error:
-                reason = f"public metadata or reference unavailable: {type(error).__name__}: {error}"
+                reason = str(error) if isinstance(error, Incompatible) else (
+                    f"public metadata or reference unavailable: {type(error).__name__}: {error}")
                 run.append(args.out / "runs.jsonl", dict(kind="live", service=service, status="skipped", reason=reason, quick=args.quick))
                 print(f"{service}: skipped: {reason}", flush=True)
                 continue

@@ -348,7 +348,7 @@ class ManyVariantTests(unittest.TestCase):
                 for n in range(12):
                     argv += ["--variant", f"v{n}:FETCHLOOM_EXP_V{n}={n}"]
                 with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
-                     mock.patch.multiple(lab, require_root=mock.DEFAULT, profile=mock.DEFAULT, trees=mock.DEFAULT, Tree=Tree,
+                     mock.patch.multiple(lab, require_root=mock.DEFAULT, profile=mock.DEFAULT, trees=mock.DEFAULT, live_offloads=mock.DEFAULT, Tree=Tree,
                                          drop_caches=mock.DEFAULT, forget_connections=mock.DEFAULT, flush=mock.DEFAULT), \
                      mock.patch.object(lab, "pin_server", create=True, return_value={}), \
                      mock.patch.object(run, "metadata", side_effect=metadata), \
@@ -415,7 +415,7 @@ class WholeRunTests(unittest.TestCase):
             argv += ["--only-tools", "fetchloom"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
              mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
-             mock.patch.multiple(lab, trees=mock.DEFAULT, Tree=Tree), \
+             mock.patch.multiple(lab, trees=mock.DEFAULT, live_offloads=mock.DEFAULT, Tree=Tree), \
              mock.patch.object(lab, "pin_server", pinned or mock.Mock(return_value={})), \
              mock.patch.object(lab, "drop_caches"), mock.patch.object(lab, "forget_connections"), \
              mock.patch.object(run, "metadata", side_effect=lambda *args: dict(commands={}, orders=[], cases=[])), \
@@ -1071,7 +1071,7 @@ class MainPreparationTests(unittest.TestCase):
                     "--scenarios", "s2r", "--quick", "--out", str(root / "results")]
             with mock.patch.object(sys, "argv", argv), mock.patch.object(lab, "ROOT", root), \
                  mock.patch.object(lab, "require_root"), mock.patch.object(lab, "profile"), \
-                 mock.patch.object(lab, "trees"), \
+                 mock.patch.object(lab, "trees"), mock.patch.object(lab, "live_offloads", return_value={}), \
                  mock.patch.object(lab, "pin_server", return_value={}), \
                  mock.patch.object(run, "metadata", return_value=dict(commands={}, orders=[], cases=[])), \
                  mock.patch.object(run.os.path, "ismount", return_value=True), \
@@ -1085,6 +1085,18 @@ class MainPreparationTests(unittest.TestCase):
                          [(0, True, "failed", "native preparation failed: lock failed"),
                           (1, False, "failed", "native preparation failed: lock failed")])
         self.assertIn("recorded 2 failed runs (including warmups)", shown.getvalue())
+
+
+class PlacementTests(unittest.TestCase):
+    def test_the_state_fetchloom_keeps_says_how_it_placed_each_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            self.assertIsNone(run.placement(project))
+            (project / ".fetchloom").mkdir()
+            records = ",".join(f'"data/{n}":{{"dataset":"d","method":"{method}","look":{{}}}}'
+                               for n, method in enumerate(["hardlink", "hardlink", "copy", "reflink"]))
+            (project / ".fetchloom/state").write_text('{"version":3,"at":0,"files":{' + records + "}}")
+            self.assertEqual(run.placement(project), {"hardlink": 2, "copy": 1, "reflink": 1})
 
 
 class ComparatorTests(unittest.TestCase):
@@ -1145,6 +1157,15 @@ class MainRefusalTests(unittest.TestCase):
         frozen.write_text(json.dumps({"ext4/home/s2r": "curl"}))
         self.assertEqual(self.refused("--comparators", str(frozen)),
                          "run.py: error: curl, a comparator frozen for ext4/home/s2r, is not measured in it")
+        frozen.write_text(json.dumps({"ext4/lan/s5": "curl"}))
+        self.assertEqual(self.refused("--profiles", "lan", "--scenarios", "s5", "--comparators", str(frozen)),
+                         "run.py: error: curl, frozen for ext4/lan/s5, only describes it and is never a rival")
+        frozen.write_text(json.dumps({"ext4/lan/s5": ["pooch"]}))
+        self.assertEqual(self.refused("--profiles", "lan", "--scenarios", "s5", "--comparators", str(frozen)),
+                         "run.py: error: pooch, frozen for ext4/lan/s5, only describes it and is never a rival")
+        frozen.write_text(json.dumps({"ext4/home/s2r": ["curl+sync"]}))
+        self.assertEqual(self.refused("--comparators", str(frozen)),
+                         "run.py: error: curl+sync, frozen for ext4/home/s2r, only describes it and is never a rival")
         (self.root / "results").mkdir(exist_ok=True)
         (self.root / "results/runs.jsonl").write_text("")
         self.assertEqual(self.refused(), "run.py: error: output already contains runs; use a new directory")

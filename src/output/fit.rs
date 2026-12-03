@@ -125,7 +125,8 @@ fn breaks(shown: &[(usize, char)], indent: usize, width: usize) -> Vec<(usize, u
             .rev()
             .find(|&before| shown[before - 1].1 == '/' && shown[before].1 != '/')
             .unwrap_or(at);
-        breaks.push((cut, indent));
+        let (space, cut) = stranded(shown, line, cut).unwrap_or((cut, cut));
+        breaks.push((space, indent));
         column = indent
             + shown[cut..=at]
                 .iter()
@@ -134,6 +135,30 @@ fn breaks(shown: &[(usize, char)], indent: usize, width: usize) -> Vec<(usize, u
         line = cut;
     }
     breaks
+}
+
+/// where to break instead of at `cut`, a cut of the line that starts at `line` that would leave
+/// a separator at its end: the space before the separator, and the separator, which then starts
+/// the next line.
+fn stranded(shown: &[(usize, char)], line: usize, cut: usize) -> Option<(usize, usize)> {
+    let mut end = cut;
+    while end > line && shown[end - 1].1 == ' ' {
+        end -= 1;
+    }
+    let separator = end.checked_sub(1).filter(|&at| at > line && end < cut)?;
+    if !is_separator(shown, separator) {
+        return None;
+    }
+    let mut space = separator - 1;
+    while space > line && shown[space - 1].1 == ' ' {
+        space -= 1;
+    }
+    (space > line).then_some((space, separator))
+}
+
+/// whether the character at `at` is a `·` alone, or the `-` it is where only ascii shows.
+fn is_separator(shown: &[(usize, char)], at: usize) -> bool {
+    matches!(shown[at].1, '\u{b7}' | '-') && (at == 0 || shown[at - 1].1 == ' ')
 }
 
 /// the first words of the commands fetchloom suggests. a backtick before one and a space opens
@@ -206,29 +231,39 @@ const PROGRAMS: &[&str] = &[
     "help",
 ];
 
-/// whether each of `shown` belongs to a command in backticks, the backticks with it: between two
-/// backticks paired in order, or from a backtick a program's name and a space follow, as in
-/// `` `fetchloom sync` ``, to the next backtick or the end of the line. a backtick that came with
-/// a name, as in a file ``a`b.csv``, can only make more of a line a command, never end one early.
+/// whether each of `shown` belongs to a command in backticks, the backticks with it: from a
+/// backtick a program's name and a space follow, as in `` `fetchloom sync` ``, to the next
+/// backtick or the end of the line, or from a backtick that starts a word to the next one that
+/// ends a word, as in `` `--mirror <folder>` ``, with no such command between them. any other
+/// backtick is prose, as one a name brings into a line, as ``data/a`b.csv``, is.
 fn spans(shown: &[(usize, char)]) -> Vec<bool> {
-    let mut inside = false;
-    let mut spans: Vec<bool> = shown
-        .iter()
-        .map(|&(_, c)| {
-            if c == '`' {
-                inside = !inside;
-                return true;
-            }
-            inside
-        })
-        .collect();
-    for (at, &(_, c)) in shown.iter().enumerate() {
-        if c == '`' && opens(&shown[at + 1..]) {
-            let end = shown[at + 1..]
-                .iter()
-                .position(|&(_, c)| c == '`')
-                .map_or(shown.len() - 1, |next| at + 1 + next);
+    let mut spans = vec![false; shown.len()];
+    let ticks: Vec<usize> = (0..shown.len()).filter(|&at| shown[at].1 == '`').collect();
+    for (index, &at) in ticks.iter().enumerate() {
+        if opens(&shown[at + 1..]) {
+            let end = ticks.get(index + 1).copied().unwrap_or(shown.len() - 1);
             spans[at..=end].fill(true);
+        }
+    }
+    let mut open = None;
+    for &at in &ticks {
+        if spans[at] {
+            open = None;
+            continue;
+        }
+        let before = at.checked_sub(1).map(|before| shown[before].1);
+        let after = shown.get(at + 1).map(|&(_, c)| c);
+        let ends = before.is_some_and(|c| c != ' ')
+            && after.is_none_or(|c| c == ' ' || c.is_ascii_punctuation());
+        let starts = before.is_none_or(|c| c == ' ' || "([\"'".contains(c))
+            && after.is_some_and(|c| c != ' ');
+        match open {
+            Some(start) if ends => {
+                spans[start..=at].fill(true);
+                open = None;
+            }
+            _ if starts => open = Some(at),
+            _ => {}
         }
     }
     spans
@@ -294,7 +329,7 @@ fn spanning(shown: &[(usize, char)], indent: usize, room: usize) -> Vec<bool> {
 
 /// whether each of `shown` is a space a line may break at: the one that ends the label or verb
 /// before `indent`, or one past it, the first of a run of spaces, outside backticks and double
-/// quotes, and not between a number and its unit.
+/// quotes, and not between a number and its unit, nor after a `·` that separates two parts.
 fn breakable(shown: &[(usize, char)], indent: usize) -> Vec<bool> {
     let mut breakable = vec![false; shown.len()];
     let mut column = 0;
@@ -302,6 +337,8 @@ fn breakable(shown: &[(usize, char)], indent: usize) -> Vec<bool> {
     let mut quoted = false;
     // whether the word before this character is a number, such as the 2.0 of 2.0 MiB
     let mut number = false;
+    // whether it is a `·` alone, or the `-` it is where only ascii shows
+    let mut separator = false;
     for (at, &(_, c)) in shown.iter().enumerate() {
         match c {
             '"' if !ticked[at] => quoted = !quoted,
@@ -310,6 +347,7 @@ fn breakable(shown: &[(usize, char)], indent: usize) -> Vec<bool> {
             ' ' if !ticked[at]
                 && !quoted
                 && !number
+                && !separator
                 && column + 1 >= indent
                 && at > 0
                 && shown[at - 1].1 != ' ' =>
@@ -318,6 +356,7 @@ fn breakable(shown: &[(usize, char)], indent: usize) -> Vec<bool> {
             }
             _ => {}
         }
+        separator = is_separator(shown, at);
         number = match c {
             '0'..='9' => at == 0 || shown[at - 1].1 == ' ' || number,
             '.' | ',' => number,
@@ -620,6 +659,46 @@ mod tests {
         );
     }
 
+    /// a `·` between the parts of a line, `-` where only ascii shows, never ends a line: it goes
+    /// on with the part after it, as the place of an account `auth` lists does.
+    #[test]
+    fn a_separator_goes_on_with_the_part_after_it() {
+        let row =
+            "  Signed in to 127.0.0.1:18871 with a token · ~/.config/fetchloom/credentials.json";
+        assert_eq!(
+            fit(row, 80),
+            "  Signed in to 127.0.0.1:18871 with a token\n            · ~/.config/fetchloom/credentials.json"
+        );
+        assert_eq!(
+            fit(row, 40),
+            "  Signed in to 127.0.0.1:18871 with a\n            token · ~/.config/\n            fetchloom/credentials.json"
+        );
+        // a number too wide for the line, which the separator after it cannot be left behind by
+        let wide = " Downloaded 11111111111111111111111111 · 2.0 MiB in 4.0 s";
+        assert_eq!(
+            fit(wide, 40),
+            " Downloaded 11111111111111111111111111\n            · 2.0 MiB in 4.0 s"
+        );
+        for row in [row, wide] {
+            for row in [row.to_owned(), row.replace('·', "-")] {
+                for width in 30..=120 {
+                    let fitted = fit(&row, width);
+                    for line in fitted.lines() {
+                        let line = line.trim_end();
+                        assert!(
+                            !line.ends_with(" ·") && !line.ends_with(" -"),
+                            "{width}\n{fitted}"
+                        );
+                        assert!(
+                            console::measure_text_width(line) <= width,
+                            "{width}\n{fitted}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// a line goes on past its label or verb column, a command in backticks stays whole, colors
     /// count for nothing, and a word wider than a line goes whole onto a line of its own.
     #[test]
@@ -636,7 +715,7 @@ mod tests {
                 " Downloaded R04-progress-dumb-long-download-name.bin · 2.0 MiB in 4.0 s",
                 60
             ),
-            " Downloaded R04-progress-dumb-long-download-name.bin ·\n            2.0 MiB in 4.0 s"
+            " Downloaded R04-progress-dumb-long-download-name.bin\n            · 2.0 MiB in 4.0 s"
         );
         assert_eq!(
             fit(

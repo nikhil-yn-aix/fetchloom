@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -46,6 +47,10 @@ PROFILES = {
 }
 PACKET = 1500
 PREPARE_TIMEOUT = 1200
+# the offloads that let a veth carry packets of up to 64 KB, which netem's packet limit would count as one
+# packet each, by ethtool's short name and the name `ethtool -k` lists; lro is only where the device has it
+OFFLOADS = (("tso", "tcp-segmentation-offload"), ("gso", "generic-segmentation-offload"),
+            ("gro", "generic-receive-offload"), ("lro", "large-receive-offload"))
 
 
 def cpu_list(value, available=None):
@@ -211,6 +216,50 @@ def queue_limit(profile):
 def network_profiles():
     """every profile as the results record it, with the queue limit its shaping sets."""
     return {name: dict(shape, limit_packets=queue_limit(name)) for name, shape in PROFILES.items()}
+
+
+def offload_state(prefix, dev):
+    """the offloads `ethtool -k` lists on a device, by feature name, as on, off or off [fixed]; one it
+    does not list is left out."""
+    shown = subprocess.check_output([*prefix, "ethtool", "-k", dev], text=True)
+    names = {name for _, name in OFFLOADS}
+    states = {}
+    for line in shown.splitlines():
+        name, _, state = line.partition(":")
+        if name in names:
+            states[name] = state.strip()
+    return states
+
+
+def disable_offloads(prefix, dev):
+    """turns a device's segmentation and receive offloads off, in the namespace `prefix` enters, and
+    returns the state `ethtool -k` then shows; RuntimeError when one is listed and still on, or when
+    the device lists none of tso, gso and gro."""
+    before = offload_state(prefix, dev)
+    # a feature fixed off cannot be set, and needs no change
+    wanted = [short for short, name in OFFLOADS if before.get(name, "off [fixed]") != "off [fixed]"]
+    if wanted:
+        call([*prefix, "ethtool", "-K", dev, *[word for short in wanted for word in (short, "off")]])
+    return require_off(dev, offload_state(prefix, dev))
+
+
+def require_off(dev, state):
+    """state, a device's offloads as offload_state reads them, once none is on; RuntimeError when one is, or
+    when tso, gso or gro is not listed."""
+    missing = [name for _, name in OFFLOADS[:3] if name not in state]
+    if missing:
+        raise RuntimeError(f"ethtool -k shows no {', '.join(missing)} on {dev}")
+    on = [name for name, shown in state.items() if not shown.startswith("off")]
+    if on:
+        raise RuntimeError(f"{dev} has {', '.join(on)} on, so netem's queue limit would count packets of up to 64 KB")
+    return state
+
+
+def live_offloads():
+    """what `ethtool -k` shows now at both ends of the veth, which must have every offload off."""
+    server = ["ip", "netns", "exec", NS]
+    return {"client": require_off(CLIENT, offload_state([], CLIENT)),
+            "server": require_off(SERVER, offload_state(server, SERVER))}
 
 
 def shaping(profile, loss=None):
@@ -463,7 +512,10 @@ def disk(path, devices):
     if device is None:
         return dict(path=str(path), device=key)
     names = {entry.get("name"): entry for entry in devices.values()}
-    whole = names.get(device.get("pkname")) or device
+    whole = device
+    # an encrypted or lvm volume sits on a partition, which sits on the disk
+    while whole.get("pkname") in names:
+        whole = names[whole["pkname"]]
     found = dict(path=str(path), device=f"/dev/{device['name']}", disk=whole.get("name"), model=whole.get("model"),
                  rotational=device.get("rota") in (True, 1, "1"), transport=whole.get("tran"))
     if device.get("type") == "loop":
@@ -480,6 +532,37 @@ def disks(fs):
     devices = block_devices()
     mounted = [name for name in fs if os.path.ismount(ROOT / "fs" / name)]
     return dict(root=disk(ROOT, devices), **{name: disk(ROOT / "fs" / name, devices) for name in mounted})
+
+
+# network disks that call themselves solid-state, by model; the others report themselves rotational
+NETWORK_MODELS = ("Amazon Elastic Block Store", "PersistentDisk", "nvme_card-pd", "MSFT NVMe Accelerator")
+NETWORK_TRANSPORTS = ("iscsi", "fc")
+
+
+def unsuitable(found):
+    """why a disk record rules its disk out for the lab, rotational or network-attached, or None,
+    as for a disk lsblk cannot name."""
+    if found.get("rotational"):
+        return "rotational"
+    if (found.get("transport") in NETWORK_TRANSPORTS or str(found.get("disk") or "").startswith(("nbd", "rbd"))
+            or any(model in (found.get("model") or "") for model in NETWORK_MODELS)):
+        return "network-attached"
+    return None
+
+
+def require_local_disk():
+    """refuses a lab root on a rotational or network-attached disk: each fsync in the lab's images
+    ends in one of the image file, which waits on whatever else that disk has unwritten."""
+    path = ROOT
+    while not path.exists():
+        path = path.parent
+    found = disk(path, block_devices())
+    reason = unsuitable(found)
+    if reason:
+        raise SystemExit(f"refusing to set up the lab on {found['device']} ({found.get('model') or 'no model'}), a {reason} "
+                         f"disk; set FL_BENCH_ROOT to a folder on a local SSD")
+    if "rotational" not in found:
+        print(f"could not tell which disk holds {path}; make sure it is a local SSD", file=sys.stderr)
 
 
 DROP = Path("/proc/sys/vm/drop_caches")
@@ -558,10 +641,14 @@ http {{
 '''
 
 
-def setup(image_gib=12, cpus=None):
+IMAGE_GIB = 12
+
+
+def setup(cpus=None):
     """a 7-day ca and certificate for both lab names, nginx serving www in its own network namespace
     and loop-mounted ext4 and xfs images; refuses what it did not make and undoes itself on failure."""
     require_root()
+    require_local_disk()
     if (ROOT / "owned.json").exists():
         teardown()
     if ROOT.exists() and any(ROOT.iterdir()):
@@ -573,7 +660,7 @@ def setup(image_gib=12, cpus=None):
                                           capture_output=True).returncode == 0:
         raise SystemExit("unowned benchmark network already exists")
     ROOT.mkdir(parents=True, exist_ok=True)
-    (ROOT / "owned.json").write_text(json.dumps({"image_gib": image_gib}))
+    (ROOT / "owned.json").write_text(json.dumps({"image_gib": IMAGE_GIB}))
     try:
         for name in ("www", "cert", "fs", "images", "prepared", "results", "scratch", "home", "cache"):
             (ROOT / name).mkdir(exist_ok=True)
@@ -603,13 +690,15 @@ def setup(image_gib=12, cpus=None):
         for args in (["addr", "add", f"{SERVER_ADDRESS}/24", "dev", SERVER],
                      ["link", "set", SERVER, "up"], ["link", "set", "lo", "up"]):
             call(["ip", "-n", NS, *args])
+        offloads = {"client": disable_offloads([], CLIENT), "server": disable_offloads(["ip", "netns", "exec", NS], SERVER)}
+        (ROOT / "owned.json").write_text(json.dumps({"image_gib": IMAGE_GIB, "offloads": offloads}))
         (ROOT / "nginx.conf").write_text(nginx_config(cert))
         with affinity(cpus):
             call(["ip", "netns", "exec", NS, "nginx", "-c", ROOT / "nginx.conf"])
         for fs in ("ext4", "xfs"):
             image = ROOT / "images" / f"{fs}.img"
             with image.open("wb") as f:
-                f.truncate(image_gib * 1024 ** 3)
+                f.truncate(IMAGE_GIB * 1024 ** 3)
             call([f"mkfs.{fs}", "-F" if fs == "ext4" else "-f", image], **quiet)
             target = ROOT / "fs" / fs
             target.mkdir(exist_ok=True)
@@ -660,11 +749,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("setup", "teardown", "profile"))
     parser.add_argument("--profile", choices=PROFILES, default="lan")
-    parser.add_argument("--image-gib", type=int, default=12)
     parser.add_argument("--cpus", type=cpu_choice, default=os.environ.get("FL_BENCH_CPUS", ""))
     args = parser.parse_args()
     if args.action == "setup":
-        setup(args.image_gib, args.cpus)
+        setup(args.cpus)
     elif args.action == "teardown":
         teardown()
     else:

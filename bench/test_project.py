@@ -110,7 +110,7 @@ class PilotTests(unittest.TestCase):
         # every tool of the design's table, as in s1 at home: the six and fetchloom's control
         self.assertEqual(project.required_arms(("ext4", "home", "s1")),
                          {"fetchloom", "fetchloom+control", "curl", "aria2c", "pooch", "dvc", "datalad"})
-        self.assertEqual(project.required_arms(("ext4", "lan", "s11")), {"fetchloom", "dvc", "datalad", "rsync"})
+        self.assertEqual(project.required_arms(("ext4", "lan", "s11")), {"fetchloom", "dvc", "datalad", "rsync", "rsync+fsync"})
 
     def test_a_pilot_told_to_leave_tools_out_cannot_stand_for_the_real_run(self):
         # as a pilot run with --only-tools fetchloom,curl: every case has its plan's arms, but not the real run's
@@ -191,9 +191,9 @@ class LiveGapTests(unittest.TestCase):
             ("a service it could not reach", [row for row in whole["rows"] if row.get("service") != "kaggle"],
              [lab_meta, dict(live_meta, datasets=[d for d in live_meta["datasets"] if d["service"] != "kaggle"])],
              "live kaggle never measured"),
-            ("a round it never made", whole["rows"][:-1], whole["metas"], "no pilot run of live dataverse dataverse-tool"),
+            ("a round it never made", whole["rows"][:-1], whole["metas"], "no pilot run of live kaggle kaggle-tool"),
             ("a round that failed", whole["rows"][:-1] + [dict(whole["rows"][-1], status="failed")], whole["metas"],
-             "live dataverse dataverse-tool failed its pilot round"),
+             "live kaggle kaggle-tool failed its pilot round"),
             ("no live pilot at all", lab_rows, [lab_meta], "no live pilot"),
         ]:
             with self.subTest(label):
