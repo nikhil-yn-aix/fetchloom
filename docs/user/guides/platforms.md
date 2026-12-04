@@ -9,6 +9,7 @@ The commands are the same everywhere; the disk underneath differs. Reflinks and 
 The release programs aren't signed with a developer certificate.
 
 - **Windows.** A browser marks files it saves as downloaded from the internet, and SmartScreen may warn about an unsigned program from one. For an archive saved from a browser, compare its SHA-256 with its line in the release's `SHA256SUMS`, run `Unblock-File` on the archive, then unpack it. If the warning already showed, "More info" and then "Run anyway" starts the program.
+- **Windows on a work machine.** An IT policy can block a new, unsigned program outright: PowerShell says `Access is denied` before fetchloom prints anything. Microsoft Defender's attack surface reduction rules judge a program by how widely it's seen, and a fresh release isn't seen much yet. fetchloom can't get around this, and you shouldn't try; ask your IT team to allow it.
 - **macOS.** `curl`, the installer and `pip` don't mark their downloads. An archive saved from a browser is quarantined; clear the mark before the first run with `xattr -d com.apple.quarantine fetchloom`.
 
 ## Windows
@@ -23,14 +24,14 @@ The release programs aren't signed with a developer certificate.
 
 **Paths.** Use `/` in `data.toml`, on Windows too. Windows limits path length, so keep the project and cache folders short when a dataset nests deeply.
 
-**A cache outside your profile.** A cache on a Dev Drive or any folder outside your user profile, such as `D:\fetchloom-cache`, takes its permissions from the folders above it, and on a new drive those often let other users write. fetchloom reads the folder's permissions and changes none. Each command warns with `cache.foreign` when someone other than the folder's owner, SYSTEM, Administrators or TrustedInstaller may write in it, delete from it or change its permissions, or when fetchloom can't read them. A drive that keeps no permissions, FAT or exFAT, never warns. To make the folder private, drop its inherited permissions and give only yourself access. In `cmd`:
+**A cache outside your profile.** A cache on a Dev Drive or any folder outside your user profile, such as `D:\fetchloom-cache`, takes its permissions from the folders above it, and on a new drive those often let other users write. fetchloom reads the folder's permissions and changes none. Each command warns with `cache.foreign` when someone other than the folder's owner, SYSTEM, Administrators or TrustedInstaller may write in it, delete from it or change its permissions, or when fetchloom can't read them. A drive that keeps no permissions, FAT or exFAT, never warns. To make the folder private, drop its inherited permissions and give only yourself access:
 
-```text
+```powershell
 mkdir D:\fetchloom-cache
-icacls D:\fetchloom-cache /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+icacls D:\fetchloom-cache /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F"
 ```
 
-PowerShell doesn't expand `%USERNAME%`; write `"${env:USERNAME}:(OI)(CI)F"`. Backup tools that run as another account can't read the folder then.
+In `cmd`, write `"%USERNAME%:(OI)(CI)F"` instead. Backup tools that run as another account can't read the folder then.
 
 The warning ends once you own the folder. One made in an elevated prompt belongs to Administrators, so your own account counts as someone else and it still warns. Make the folder from a normal prompt. A team that shares a cache on purpose can leave the warning.
 

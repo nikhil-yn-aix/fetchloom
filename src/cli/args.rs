@@ -1648,11 +1648,19 @@ mod tests {
     fn help_screens_are_lowercase_but_for_acronyms_and_option_letters() {
         let mut screens = every_help();
         screens.push(("fetchloom".to_owned(), top_help()));
+        // the settings folder is a path the system names, as `%APPDATA%` or `Application Support`
+        let folder = super::examples::settings_folder(std::env::consts::OS);
         for (name, help) in &screens {
-            let prose = help.lines().filter(|line| {
-                !(line.starts_with(' ') && line.trim_start().starts_with("fetchloom "))
-            });
-            for word in prose.flat_map(str::split_whitespace) {
+            let prose: Vec<&str> = help
+                .lines()
+                .filter(|line| {
+                    !(line.starts_with(' ') && line.trim_start().starts_with("fetchloom "))
+                })
+                .flat_map(str::split_whitespace)
+                .collect();
+            // joined first, since a line may break inside the folder's name
+            let prose = prose.join(" ").replace(folder, "");
+            for word in prose.split_whitespace() {
                 let mixed =
                     word.chars().any(char::is_uppercase) && word.chars().any(char::is_lowercase);
                 assert!(!mixed, "{name} says {word}\n{help}");

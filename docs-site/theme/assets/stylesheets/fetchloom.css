@@ -200,7 +200,8 @@ body {
   font-optical-sizing: auto;
 }
 
-/* no shadows, blur or gradients anywhere; corners round only where a panel holds something */
+/* no shadows, blur or gradients anywhere, but the fade where code or a table scrolls on; corners
+   round only where a panel holds something */
 *, *::before, *::after {
   box-shadow: none !important;
   text-shadow: none !important;
@@ -208,8 +209,16 @@ body {
   backdrop-filter: none !important;
 }
 
+/* the colour toggle's inputs each carry the scheme they switch to, so --fl-accent resolves there to
+   that scheme's; the ring takes the page's own, which the body sets for its descendants */
+body[data-md-color-scheme="default"] {
+  --fl-focus: #296a42;
+}
+body[data-md-color-scheme="slate"] {
+  --fl-focus: #97cfa8;
+}
 :focus-visible {
-  outline: 2px solid var(--fl-accent) !important;
+  outline: 2px solid var(--fl-focus, var(--fl-accent)) !important;
   outline-offset: 2px;
 }
 
@@ -329,6 +338,11 @@ body {
   font-size: var(--fl-s-1);
   line-height: var(--fl-lh-small);
 }
+/* a phone's "on this page" button floats over the text, so it needs an edge of its own */
+.md-sidebar--secondary .md-sidebar-button {
+  border: 1px solid color-mix(in srgb, var(--fl-muted) 55%, transparent);
+}
+
 /* the contents wrap each heading in the text's class, which the theme sets at 14px */
 .md-nav .md-typeset {
   font: inherit;
@@ -460,13 +474,17 @@ body {
 }
 .md-typeset code {
   font-size: .85em;
-  padding: .1em .3em;
+  padding: .1em .15em;
   border-radius: 3px;
   background-color: var(--fl-surface);
   color: var(--fl-ink);
 }
 .md-typeset a code {
   color: inherit;
+}
+/* a short command or flag in a sentence stays whole (python/build_site.py marks them) */
+.md-typeset code.fl-whole {
+  white-space: nowrap;
 }
 /* by day a panel's tone barely parts from the near-white sheet, so a thin line edges each panel,
    and code in a sentence takes the band's deeper tone */
@@ -499,6 +517,20 @@ body {
 .md-typeset .highlight {
   background: none;
 }
+/* code or a table wider than its box scrolls, and the side with more of it fades out (the theme's
+   script of this page marks which) so the cut reads as "more this way" */
+.md-typeset :is(pre > code, .md-typeset__scrollwrap):is(.fl-more-left, .fl-more-right) {
+  --fl-fade-left: #000;
+  --fl-fade-right: #000;
+  -webkit-mask-image: linear-gradient(to right, var(--fl-fade-left), #000 2.5rem, #000 calc(100% - 2.5rem), var(--fl-fade-right));
+  mask-image: linear-gradient(to right, var(--fl-fade-left), #000 2.5rem, #000 calc(100% - 2.5rem), var(--fl-fade-right));
+}
+.md-typeset :is(pre > code, .md-typeset__scrollwrap).fl-more-left {
+  --fl-fade-left: transparent;
+}
+.md-typeset :is(pre > code, .md-typeset__scrollwrap).fl-more-right {
+  --fl-fade-right: transparent;
+}
 /* what a person types: commands in the accent, as fetchloom's help shows its examples */
 .md-typeset :is(.language-sh, .language-powershell) code {
   color: var(--fl-accent);
@@ -520,6 +552,10 @@ body {
 .md-code__button,
 :hover > * > .md-code__button {
   color: var(--fl-muted);
+}
+/* a block of output alone has nothing to copy (python/build_site.py marks it) */
+.md-typeset .fl-output .md-code__nav {
+  display: none;
 }
 .md-code__button:hover,
 .md-code__button.focus-visible {
@@ -713,8 +749,24 @@ body {
 .md-typeset .fl-step code {
   white-space: nowrap;
 }
+/* a label belongs to the block under it, so it keeps more room from the block above */
+.md-typeset :is(.highlight, .fl-aside) + .fl-step {
+  margin-top: calc(3 * var(--fl-u));
+}
+.md-typeset .fl-aside {
+  margin: calc(.75 * var(--fl-u)) 0 0;
+  font-family: var(--fl-ui);
+  font-size: var(--fl-s0);
+  line-height: var(--fl-lh-small);
+  color: var(--fl-muted);
+}
 .md-typeset .fl-intro pre {
   margin-bottom: calc(2 * var(--fl-u));
+}
+/* the commands that start a project are read whole, so they wrap rather than scroll */
+.md-typeset .fl-intro pre > code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .md-typeset .fl-intro pre:last-child {
   margin-bottom: 0;
@@ -891,10 +943,6 @@ body {
   }
   .md-typeset h3 {
     font-size: var(--fl-s0);
-  }
-  .md-typeset .fl-intro pre > code {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
   /* a phone selects text to copy it, so code goes without its button there */
   .md-code__nav {

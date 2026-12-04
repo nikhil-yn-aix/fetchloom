@@ -6,11 +6,13 @@
 
 <p class="fl-lede">fetchloom adds a dataset to your project and records each file's size and <span style="white-space: nowrap">SHA-256</span> in data.lock. One shared cache keeps every file once, and anyone who clones the project gets exactly the same bytes.</p>
 
-<p class="fl-step">Install it with Rust</p>
+<p class="fl-step">Install it</p>
 
 ```sh
-cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom
+curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh
 ```
+
+<p class="fl-aside" markdown>On Windows, or with pip, apt or Rust: [Install](user/start/install.md).</p>
 
 <p class="fl-step">Add your first dataset</p>
 

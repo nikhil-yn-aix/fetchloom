@@ -713,6 +713,7 @@ fn the_first_project_page_shows_what_its_add_prints() -> Result {
 }
 
 /// the first block of `page` fenced as text that starts with `first`, without its fences.
+#[cfg(all(debug_assertions, target_os = "linux"))]
 fn text_block(page: &str, first: &str) -> Option<String> {
     page.split("```text\n")
         .skip(1)

@@ -78,7 +78,7 @@ UV_PROJECT_ENVIRONMENT="$FL_BENCH_VENV" uv sync --project bench --locked --pytho
 python3 -m unittest discover -s bench -p 'test_*.py'
 ```
 
-Setup creates the network namespace `flb-srv` with a veth pair, a private CA, nginx, and two 12 GiB sparse ext4 and xfs images mounted under `FL_BENCH_ROOT`. It turns off segmentation offloads on the veth ends and fails if any stays on. It never edits `/etc/hosts` or the system trust store, and it replaces only a lab that carries its own ownership marker. [How the benchmark is designed](../docs/dev/performance/method.md#what-the-lab-changes-on-the-machine) lists what the lab changes on the machine.
+Setup creates the network namespace `flb-srv` with a veth pair, a private CA, nginx, and two 12 GiB sparse ext4 and xfs images mounted under `FL_BENCH_ROOT`. It turns off segmentation offloads on the veth ends and fails if any stays on. It never edits `/etc/hosts` or the system trust store, and it replaces only a lab that carries its own ownership marker. [How the benchmark works](../docs/dev/performance/method.md#what-the-lab-changes-on-the-machine) lists what the lab changes on the machine.
 
 ## Run
 
@@ -185,4 +185,4 @@ The second setup checks that the lifecycle repeats cleanly. The Python environme
 
 ## Where next
 
-[How the benchmark is designed](../docs/dev/performance/method.md) explains each case, the variants and A/B comparison with `ab.py`, the CPU island check and how to add a client. [Performance](../docs/dev/performance/README.md) says how to measure a change.
+[How the benchmark works](../docs/dev/performance/method.md) explains each case, the variants and A/B comparison with `ab.py`, the CPU island check and how to add a client. [Performance](../docs/dev/performance/README.md) says how to measure a change.

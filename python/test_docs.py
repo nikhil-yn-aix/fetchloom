@@ -2,6 +2,7 @@
 
 import inspect
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -210,8 +211,10 @@ class DocumentationLinks(unittest.TestCase):
 
     def test_links_reach_their_files_and_headings(self):
         pages = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", ROOT / "llms.txt"]
-        for folder in ("docs", "bench", "skills", "python", ".github"):
-            pages += sorted((ROOT / folder).rglob("*.md"))
+        # pages in the repository only: CI installs node packages under .github, with docs of their own
+        tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "docs", "bench", "skills", "python", ".github"],
+                                          cwd=ROOT, text=True)
+        pages += sorted(ROOT / name for name in tracked.split("\0") if name.endswith(".md"))
         for page in pages:
             for number, link in links(page):
                 path, _, fragment = link.partition("#")

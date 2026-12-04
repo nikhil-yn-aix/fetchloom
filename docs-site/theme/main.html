@@ -40,18 +40,37 @@
         });
       });
     }).observe(document.body, { childList: true });
-    // a table wider than its column scrolls in its own box, which a keyboard reaches by tab
+    // code or a table wider than its box scrolls in a box of its own: a keyboard reaches a table by
+    // tab, and the side with more to show fades out
+    var boxes = ".md-typeset__scrollwrap, .md-typeset pre > code";
+    function edges(box) {
+      var left = Math.abs(box.scrollLeft);
+      var right = box.scrollWidth - box.clientWidth - left;
+      box.classList.toggle("fl-more-left", left > 1);
+      box.classList.toggle("fl-more-right", right > 1);
+    }
     function scrollable() {
-      document.querySelectorAll(".md-typeset__scrollwrap").forEach(function (box) {
-        if (box.scrollWidth > box.clientWidth) {
-          box.tabIndex = 0;
-        } else {
-          box.removeAttribute("tabindex");
+      document.querySelectorAll(boxes).forEach(function (box) {
+        if (box.classList.contains("md-typeset__scrollwrap")) {
+          if (box.scrollWidth > box.clientWidth) {
+            box.tabIndex = 0;
+          } else {
+            box.removeAttribute("tabindex");
+          }
         }
+        edges(box);
       });
     }
     window.addEventListener("load", scrollable);
     window.addEventListener("resize", scrollable);
+    if (document.fonts) {
+      document.fonts.ready.then(scrollable);
+    }
+    document.addEventListener("scroll", function (event) {
+      if (event.target.matches && event.target.matches(boxes)) {
+        edges(event.target);
+      }
+    }, true);
     // the theme draws a nav for each section and each code block's buttons, which a screen reader
     // lists by name: each gets the name of its section, told apart where two would match
     function named() {
@@ -74,8 +93,27 @@
         nav.setAttribute("aria-label", seen[name] > 1 ? name + ", " + seen[name] : name);
       });
     }
+    // a section's chevron in the nav has an icon and no words: it takes its section's name and says
+    // whether the section is open
+    function toggles() {
+      document.querySelectorAll("label.md-nav__link[for]").forEach(function (label) {
+        var link = label.parentElement.querySelector("a.md-nav__link");
+        var input = document.getElementById(label.htmlFor);
+        if (label.textContent.trim() || !link || !input) {
+          return;
+        }
+        var name = link.textContent.trim().replace(/\s+/g, " ");
+        label.setAttribute("role", "button");
+        label.setAttribute("aria-label", name);
+        label.setAttribute("aria-expanded", String(input.checked));
+        input.addEventListener("change", function () {
+          label.setAttribute("aria-expanded", String(input.checked));
+        });
+      });
+    }
     window.addEventListener("load", function () {
       setTimeout(named);
+      toggles();
     });
   </script>
   {% if page and page.content and 'class="mermaid"' in page.content %}
