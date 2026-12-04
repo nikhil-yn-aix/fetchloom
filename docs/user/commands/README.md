@@ -1,29 +1,54 @@
-# commands
+# Commands
 
-fetchloom adds, pins, restores and checks research data from one executable.
+This page maps the 19 commands by what you want to do, and says where each one's flags live.
 
-| command | what it does | when to use it |
-|---|---|---|
-| [`add`](add.md) | add a dataset, lock its files and sync the project | start using a dataset in a project |
-| [`sync`](sync.md) | place locked files, updating a stale lock first, for every dataset or only those named | restore data after cloning or changing the manifest |
-| [`lock`](lock.md) | update or check pins without placing files | review an input change before syncing |
-| [`list`](list.md) | show dataset references, locked sizes and folders | inspect the project manifest and lock |
-| [`export`](export.md) | write the SHA-256 of placed files, or the links of downloaded ones | check files with `sha256sum`, or download them with another tool |
-| [`push`](push.md) | copy the pinned files from the cache into a folder mirror | share a project's data through a lab disk or a usb drive |
-| [`search`](search.md) | find datasets on hugging face, kaggle, zenodo, GEO and other sites | choose a reference from plain words |
-| [`status`](status.md) | list missing, edited and extra files; `--check` fails while the data is not ready | check local inputs without downloads |
-| [`audit`](audit.md) | ask the sources whether they still serve each pinned file, list a newer version or changed a license | check in CI that a project's data can still be had |
-| [`path`](path.md) | return an absolute dataset or file path | locate an input from a script or notebook |
-| [`remove`](remove.md) | remove an entry and unchanged managed files | stop using a dataset |
-| [`drop`](drop.md) | free a pinned dataset's space on this machine, keeping it pinned | make room while you do not need a dataset |
-| [`exclude`](exclude.md) | leave files out of their dataset for good, as patterns in data.toml, and delete them from data/ | take bad samples, or a part you do not use, out of a dataset |
-| [`get`](get.md) | fetch once without project files: one link, a list, or one file at a path you name | inspect a source before adding it, download a list of links, or put one file where a script reads it |
-| [`cache`](cache.md) | report cache location, sizes and projects | find where shared bytes live |
-| [`cache gc`](cache.md#gc) | remove unneeded cached bytes after a day, or with `--now` | clean up the cache |
-| [`cache verify`](cache.md#verify) | check cached files, so a changed one is downloaded again | investigate suspected cache damage |
-| [`settings`](settings.md) | show each setting, its value and where it came from | check what a run will use, and why |
-| [`auth`](auth.md) | sign in once, for fetchloom and for each source's own tools where it has them | download private, restricted or gated data |
-| [`completions`](completions.md) | print a shell completion script | let your shell complete commands, options and dataset names |
-| bare `fetchloom` | show project status or the welcome | find your next command |
+Flags aren't copied here. `fetchloom <command> --help` lists every flag of a command with an example, and `fetchloom --help` lists the options all commands share, such as `--json`, `--offline` and `-C`. `fetchloom help <command>` shows the same text, and also works for `cache gc`.
 
-from the first release, the archives and debian packages also carry a manual page with the global options and a line for each command: `man fetchloom` once the debian package is installed, or `man -l fetchloom.1` in an unpacked archive.
+## Put data in a project
+
+| You want to | Command |
+|---|---|
+| Add a dataset and download it | [add](add.md) |
+| Fill the data folder from `data.lock` | [sync](sync.md) |
+| Print where a dataset is, for a script | [path](path.md) |
+| Drop one file for good, such as a bad sample | [exclude](exclude.md) |
+| Take a dataset out | [remove](remove.md) |
+| Free a dataset's space here, and keep it in `data.lock` | [drop](drop.md) |
+
+## Keep it current
+
+| You want to | Command |
+|---|---|
+| Write `data.lock` from `data.toml` without touching `data/` | [lock](lock.md) |
+| See what is missing, edited or extra | [status](status.md) |
+| Ask the data sites whether files changed or vanished | [audit](audit.md) |
+| See what `data.lock` changed between commits | [diff](diff.md) |
+| List the datasets and their files | [list](list.md) |
+
+## Share and cite
+
+| You want to | Command |
+|---|---|
+| Write SHA-256 sums, links or citations | [export](export.md) |
+| Copy the pinned files to a folder or S3 mirror | [push](push.md) |
+
+## Without a project
+
+| You want to | Command |
+|---|---|
+| Download once, no `data.toml` | [get](get.md) |
+| Find datasets by name | [search](search.md) |
+
+## The machine
+
+| You want to | Command |
+|---|---|
+| See the cache, free it, check it | [cache](cache.md) |
+| See or change settings | [settings](settings.md) |
+| Sign in for private data | [auth](auth.md) |
+| Tab completion | [completions](completions.md) |
+| Read about an idea or one command | [help](help.md) |
+
+## Where next
+
+[First project](../start/first-project.md) uses `add`, `sync`, `path` and `remove` in order. [Reference](../reference/README.md) has the settings, exit codes and JSON these commands share.

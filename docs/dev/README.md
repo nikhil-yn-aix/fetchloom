@@ -1,45 +1,122 @@
-# developer guide
+# Developer guide
 
-fetchloom is one rust crate that resolves research data, keeps checked bytes in a shared cache and places each project's pinned files.
+This page gets you from a fresh clone to a passing test and the full gate, then maps the repository so you can find the folder that owns what you want to change.
 
-## start here
+## Build
 
-install [rust](https://rustup.rs) and your system's native build tools, as [build requirements](engineering/building-and-testing.md#build-requirements) lists; `rust-toolchain.toml` pins the rust version.
-
-from the repository root, build and run one exact test:
+fetchloom is one Rust crate. `rust-toolchain.toml` pins the compiler (1.99.1) with rustfmt and clippy, and `rustup` installs it for you. You also need a C compiler and linker, because the compression and TLS crates build some C.
 
 ```sh
+git clone https://github.com/nikhil-yn-aix/fetchloom.git
+cd fetchloom
 cargo build --locked
-cargo test --locked --lib threads::tests::archives_share_the_cap_between_readers_and_writers -- --exact
+cargo run --locked -- --version
 ```
 
-then work in the [engineering loop](engineering/README.md#the-fast-loop): a failing test at the lowest layer first, the full gate before review.
+`--locked` keeps `Cargo.lock` as committed, so you build what CI builds. The first build is slow, because it compiles the dependencies. Later builds reuse them.
 
-| to | go to |
+## Run one test
+
+Start with the smallest test that shows your change. A name that matches nothing runs zero tests and still passes, so check the count in the summary line.
+
+```sh
+cargo test --locked --lib threads::tests::archives_share_the_cap_between_readers_and_writers -- --exact
+cargo test --locked --lib threads::
+cargo test --locked --test cli caps::
+```
+
+The first runs one unit test. The second runs its whole module. The third runs one scenario file of the CLI suite, which drives the real binary against local servers. [Testing and releasing](testing-and-releasing.md#test-layout) explains the layers and how to choose.
+
+For a bug, write a test that fails on the current code first, at the lowest layer that shows it. Then fix, rerun that test, then its module.
+
+## The full gate
+
+Before a pull request, or after a change that crosses modules, run the full gate:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --release --locked -- -D warnings
+cargo test --locked
+RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps
+RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc --locked --no-deps --document-private-items
+python3 -m unittest discover -s python
+python3 -m unittest discover -s bench
+typos
+```
+
+CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesystems and the installed packages. [Testing and releasing](testing-and-releasing.md#ci-lanes) lists the lanes. On Windows, the [WSL gate](testing-and-releasing.md#wsl-gate) runs the Linux half.
+
+## Commands
+
+| To | Run |
 |---|---|
-| find the file that owns something | [code map](architecture/codemap.md) |
-| see how the parts fit | [architecture](architecture/README.md) |
-| choose the narrowest test | [select narrowly](engineering/building-and-testing.md#select-narrowly), then [common changes](engineering/common-changes.md) |
-| review or update snapshots | [update snapshots](engineering/building-and-testing.md#update-snapshots), with `cargo insta review` or `INSTA_UPDATE` |
-| run the python, ignored or live tests | [python and live tests](engineering/building-and-testing.md#python-and-live-tests) |
-| run the linux gate from windows | [WSL gate](engineering/other-platforms.md#wsl-gate) |
-| reproduce a reported problem | [debugging evidence](engineering/profiling.md#reproduce-a-reported-problem): verbose version, timed debug logs, JSON counters and per-file traces |
-| measure a performance change | [running benchmarks](performance/README.md#running-benchmarks), and past results in [performance](performance/README.md) |
-| know why a boundary exists | [decisions](decisions/README.md) |
-| see pending work | [roadmap](roadmap.md) |
-| write prose, comments and commits | [style](style.md) |
-| learn what fetchloom does for a user | the user guide's [concepts](../user/concepts/README.md), [commands](../user/commands/README.md) and [sources](../user/sources/README.md) |
+| Test one adapter | `cargo test --locked --lib source::zenodo::` |
+| Test placing through the binary | `cargo test --locked --test cli placing::` |
+| Run live service tests (they need the internet) | `cargo test --locked -- --ignored` |
+| Build the docs site | `uv run --locked --project docs-site python python/build_site.py` |
 
-## repository map
+## Repo map
 
-| folder | holds |
+### Top level
+
+| Path | What it holds |
 |---|---|
-| [.github](https://github.com/nikhil-yn-aix/fetchloom/tree/main/.github) | CI and release workflows, for linux, windows and macos on x86_64 and arm64 |
-| [bench](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md) | the linux benchmark runner, native client adapters, public-service comparisons and result rendering |
-| [docs](../README.md) | the [user guide](../user/README.md) and this guide |
-| [docs-site](https://github.com/nikhil-yn-aix/fetchloom/tree/main/docs-site) | the documentation site's pinned toolchain and its theme; `zensical.toml` configures the site |
-| [python](https://github.com/nikhil-yn-aix/fetchloom/tree/main/python) | a typed subprocess wrapper around `fetchloom --json` and its unittest cases; no rust bindings |
-| [src](https://github.com/nikhil-yn-aix/fetchloom/tree/main/src) | the crate, its executable entry point and module tests, file by file in the [code map](architecture/codemap.md) |
-| [tests](https://github.com/nikhil-yn-aix/fetchloom/tree/main/tests) | real-binary CLI tests, captured source responses, archive fixtures and output snapshots |
+| `src/` | The crate. One module per job; the list is below. |
+| `tests/` | `cli/` runs the binary against scripted servers, `fixtures/` holds recorded answers and sample archives, `support/` holds helpers shared with the unit tests. |
+| `docs/` | These pages, the user guide and the manual page `man/fetchloom.1`. |
+| `docs-site/` | The site's pinned toolchain, its theme and the home page's recorded run. `zensical.toml` configures the site. |
+| `bench/` | The benchmark lab, `native.py` for comparing two builds on any filesystem, and the code that renders the results. |
+| `python/` | The Python helper package `fetchloom/`, plus the scripts CI and releases use to build the site, check packages and drive installed journeys, each with its tests. |
+| `r/` | The R helper package. |
+| `skills/` | `fetchloom/SKILL.md`, the guide for coding agents. |
+| `.github/` | Workflows, issue and pull request templates, the security policy and the scripts the workflows call. |
+| `.config/` | Settings for cargo-deny, cargo-about and nextest. |
+| `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The crate, its pinned dependencies, the release profile and the pinned compiler. |
+| `build.rs` | Stamps the commit a build came from into `--version -v`. |
+| `pyproject.toml` | Builds the Python wheels with maturin, which ships the executable inside them. |
+| `action.yml`, `install.sh`, `install.ps1` | The GitHub Action, and the installers for Linux and macOS and for Windows. |
+| `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `llms.txt`, `CITATION.cff`, `LICENSE` | The front door, the change loop, release notes, the index for language models, citation data and the Apache-2.0 license. |
+| `.clippy.toml`, `.typos.toml`, `.gitattributes`, `.gitignore` | Tool settings. |
 
-`Cargo.toml` sets dependencies, lints and build profiles; `rust-toolchain.toml` pins the toolchain; `pyproject.toml` packages the same executable with the python helper. [releasing](engineering/releasing.md) covers the planned release artifacts and installers.
+### Modules in `src/`
+
+Each module's `//!` comment is the detail; this is the one-line version. [Architecture](architecture.md) shows how they lean on each other.
+
+| Module | Job |
+|---|---|
+| `lib`, `main` | `main` calls `lib::main`, which sets the crash message and runs `cli::run`. |
+| `cli` | Reads arguments, runs a command, prints, returns the exit code. One folder per command family; `sync/` holds the loop most commands share. |
+| `project` | `data.toml`, `data.lock` and the `.fetchloom` folder of what was placed. |
+| `plan` | Where every locked file lands, checked for clashes before anything is written. |
+| `source` | Turns a name into a listing of files: one adapter per data site, plus links, lists and local folders. |
+| `net` | Bounded HTTP, retries, resume, splitting, and rules about where a request may go and which credentials go with it. |
+| `cache` | The content-addressed store: one read-only file per SHA-256, partial downloads, claims, publishing and gc. |
+| `place` | Puts cached files into a project by reflink, else hardlink, else copy. |
+| `volume` | Every open, rename and flush on a disk, never through a link and never over an existing name. |
+| `archive` | Unpacks zip, tar and 7z member by member into the cache and refuses the whole archive if anything is unsafe. |
+| `mirror` | Folder, web and S3 mirrors that hold pinned files by SHA-256. Never trusted: the cache keeps only what matches. |
+| `reuse` | Read-only look at files other tools keep, such as Hugging Face's cache and kagglehub's. |
+| `auth` | Accounts at the data sites: which key each takes, where it lives and how to check it. |
+| `account` | The plain data a refusal names and a key belongs to: an account or a login for one host. |
+| `settings` | Every setting, read once at the start, with where each value came from. |
+| `machine` | What the machine gives a run: processors, memory, open files, programs on `PATH` and the environment. |
+| `threads` | The optional ceiling on local worker groups. |
+| `space` | Free space on the download disk, and the largest file the disk can hold. |
+| `output` | What gets printed: stdout carries the answer and stderr the story. |
+| `error` | Failures as stable kinds with exit codes, for people and scripts. |
+| `shown` | Links as messages show them, with secrets masked. |
+| `suggested` | The commands that hints and `next:` lines name, and `shell_word` quoting. |
+| `units` | One way to write sizes, rates, durations, counts, lists, paths and times. |
+| `work` | Counts of the work a run did, for tests, `-v` and `--json`. |
+| `stop` | Clean stopping: the first Ctrl-C asks every task to wind down and keep what it has. |
+| `digest` | SHA-256, MD5 and git blob ids. |
+| `glob` | The patterns behind `select` and `exclude`. |
+| `name` | File and folder names that Windows and Linux can both store. |
+| `xml` | A small XML reader for S3, Azure and arXiv answers, built to refuse entity tricks. |
+| `manual` | Test-only: renders the manual page from the command line's definition. |
+| `test_support` | Test-only: helpers that unit tests of many modules share. |
+
+## Where next
+
+[Architecture](architecture.md) follows one sync through these modules. [Testing and releasing](testing-and-releasing.md) covers the test layers, CI and the release flow. [Style](style.md) covers code, comments, output and commits. [Decisions](decisions.md) records why things are the way they are.

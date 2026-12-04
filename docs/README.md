@@ -46,10 +46,10 @@ $ fetchloom sync
 
 <nav class="fl-routes" aria-label="Guides" markdown>
 
-- [Getting started](user/start/README.md) Install it, try a first project and uninstall it
-- [Concepts](user/concepts/README.md) What data.toml, data.lock and the cache each hold
-- [Commands](user/commands/README.md) Every command, with its options and examples
-- [Sources](user/sources/README.md) Zenodo, Hugging Face, Kaggle, S3 and the rest
+- [Install](user/start/install.md) Get it on your machine and check that it runs
+- [Your first project](user/start/first-project.md) Add a dataset, use its path in code, undo it
+- [Commands](user/commands/README.md) What each command is for, with real examples
+- [Reference](user/reference/README.md) Files, settings, exit codes and JSON, exactly
 - [Developer guide](dev/README.md) How fetchloom is built, tested and measured
 
 </nav>

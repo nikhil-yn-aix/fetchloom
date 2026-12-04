@@ -3,7 +3,7 @@
 each helper runs ``fetchloom --json --progress`` and returns a :class:`pathlib.Path`, or raises
 :class:`Error` with the kind and message of the JSON error. each warning goes on as a python
 warning, and the progress lines a long download prints go to ``sys.stderr`` as they come.
-https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-helper/ describes the helpers, and
+https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-and-r/ describes the helpers, and
 https://nikhil-yn-aix.github.io/fetchloom/user/reference/exit-codes/ lists the kinds with their exit
 codes.
 """

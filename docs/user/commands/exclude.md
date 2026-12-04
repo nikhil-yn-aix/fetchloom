@@ -1,135 +1,33 @@
 # exclude
 
-`exclude` leaves files out of their dataset for good, such as bad samples, by writing patterns that leave them out into `data.toml`. it asks no server.
+`exclude` leaves files out of their dataset for good, such as a corrupt image or a bad sample, by writing a pattern for each into `data.toml`.
 
-```sh
-fetchloom exclude data/pets/images/dog_010_corrupt.png
-fetchloom exclude data/pets/images/blurry --dry-run
-```
-
-## usage
-
-```sh
-fetchloom exclude [options] <path>...
-```
-
-| option | effect |
-|---|---|
-| `-n`, `--dry-run` | show what would change on disk without changing it |
-
-[global options](global-options.md) also apply. each path is a file or a folder in the data folder, from the current folder or the folder `-C` names, and may name a file you deleted already. a folder stands for every file data.lock places under it. a path is taken as written: `*`, `?` and `[` are part of a name, never a pattern, as [refusals](#refusals) shows. on windows `\` separates folders too, and names are compared ignoring case.
-
-## what happens
-
-1. find the files data.lock places at each path, from what this machine recorded about each archive.
-2. write a pattern for each file into `data.toml`, escaped so it matches that file alone:
-    - a file inside an archive gets its path inside the archive, in the archive's [members table](../reference/data-toml.md#files-inside-archives). in a dataset that is one archive, that path starts with the folder all its files share, which placing leaves out.
-    - an archive that a table under a [glob key](../reference/data-toml.md#one-table-for-many-shards) covers gets a table of its own, copied from the glob's, before the new pattern goes in, so the pattern leaves out a file of that archive alone and the archive keeps what the glob chose.
-    - a file the source lists gets its path in the dataset's `exclude`, and leaves `data.lock` too, rewritten as relocking the same listing would, so `sync --locked` takes it and nothing is resolved again.
-    - a folder gets one pattern, such as `pets-v1/images/blurry/**` in a members table or `sub/**` in the dataset's `exclude`, when that pattern leaves out exactly the files under it, and one pattern for each file otherwise. files named one by one, as a shell expands `images/*.png`, get one pattern each, so a file that lands in that folder later stays.
-    - leaving out every file an archive keeps leaves out the archive itself, in the dataset's `exclude`, and its members table goes, as does a glob key's table that then matches no archive.
-    - a pattern in the dataset's `select` that chooses only files the new patterns leave out goes, so data.toml never asks for a file and leaves it out at once: `sub-02/func/*run-01*` goes once `sub-02/**` is excluded, and so does a pattern the same as an excluded one. a line under `Excluded` names each, as `select no longer asks for "sub-02/func/*run-01*", whose files are all left out`. the last pattern of `select` stays, since a `select` of none chooses every file.
-3. delete the unchanged files it leaves out, as [`remove`](remove.md) does. a file someone changed stays, with a warning.
-
-stderr when the curator excludes a broken image from a dataset that is one zip, `pets.zip`:
+Use it after you find a file you never want. You name the file in the data folder, and fetchloom finds its dataset. To leave files out while adding, use `add --exclude`. To bring one back, delete its pattern from `data.toml` and run [sync](sync.md).
 
 ```text
-   Excluded 1 file of pets.zip in data.toml
-    Removed 1 file from data/ that no dataset needs
-```
-
-`data.toml` then reads:
-
-```toml
-[datasets.pets]
-ref = "https://example.org/pets.zip"
-
-[datasets.pets.members."pets.zip"]
-exclude = ["pets-v1/images/dog_010_corrupt.png"]
-```
-
-a file of `train.zip` stays left out of `train.zip` alone: in a dataset where `test.zip` holds a file at the same path, that one stays.
-
-with ten-sample shards whose files have the same names in each, and `select = ["*.wav", "*.txt"]` under `[datasets.shards.members."shard-*.tar"]`, `fetchloom exclude data/shards/shard-000001/00000005.wav` says on stderr:
-
-```text
-   Excluded 1 file of shard-000001.tar in data.toml
-  hint: shard-000001.tar now has its own members table, copied from members."shard-*.tar", so later changes to that table do not reach it
-    Removed 1 file from data/ that no dataset needs
-```
-
-and adds to `data.toml`:
-
-```toml
-[datasets.shards.members."shard-000001.tar"]
-select = ["*.wav", "*.txt"]
-exclude = ["00000005.wav"]
-```
-
-the `00000005.wav` of `shard-000000.tar` and `shard-000002.tar` stays, and so does the choice of the other shards. edit both tables to change what every shard keeps.
-
-commit `data.toml`, and `data.lock` when exclude changed it; the closing `next:` line names them. a teammate's next `fetchloom sync` deletes the file from their data folder too, and downloads nothing. the archive stays in the cache whole until [`cache gc`](cache.md#gc) frees it.
-
-an `exclude` written by hand does not reach a file inside an archive. the next sync that lists the source warns about one that names such a file, and gives the exclude that leaves it out:
-
-```text
-warning: exclude "data/train.csv" in datasets.dataset names a file inside dataset.zip, which exclude does not reach
-  help: run `fetchloom exclude data/dataset/data/train.csv`
-```
-
-exclude never renames or moves a file. to bring one back, delete its pattern from `data.toml` and run `fetchloom sync`.
-
-## refusals
-
-each refusal changes nothing.
-
-| refusal | exit | what to do |
-|---|---|---|
-| a path outside the data folder, or one that names no file of a dataset, which the error says | 2, `usage` | check the path: for a path one name off a file or folder exclude knows, the help gives the command it likely meant, as `` did you mean `fetchloom exclude data/iris/iris.csv`? ``. delete a file of your own yourself |
-| a pattern, such as `'data/dot/*.wav'` in quotes | 2, `usage` | add the pattern the help gives to `exclude` in data.toml and run `fetchloom sync`, as below |
-| a file left out already | 2, `usage` | nothing: the error names the pattern in data.toml that leaves it out. delete that pattern and run `fetchloom sync` to bring the file back |
-| a file inside an archive this machine never unpacked | 2, `usage` | run `fetchloom sync` first, so fetchloom knows what the archive holds |
-| every file of a dataset | 2, `usage` | run [`fetchloom remove <name>`](remove.md) to take the dataset out |
-| an exclude that leaves one archive the only file of its dataset | 2, `usage` | a dataset that is one archive places its files straight in its folder, so the archive's files would move. keep the files, or write the exclude by hand and run `fetchloom sync` |
-| a file the source lists, while data.toml changed the dataset since data.lock was written | 1, `lock.outdated` | run `fetchloom sync`, then exclude again |
-| a dataset or a members table written inline | 50, `project.invalid` | write it as a table, as `[datasets.pets]` |
-
-stderr for a pattern in quotes, where the dataset `dot` is the tar `dot-000000.tar`:
-
-```text
-$ fetchloom exclude 'data/dot/*.wav'
-error: data/dot/*.wav names no file of dot
-  exclude takes paths, not patterns, so * is part of the name it looks for
-  help: to leave out every file a pattern matches, add "*.wav" to exclude in members."dot-000000.tar" of datasets.dot in data.toml by hand, then run `fetchloom sync`
-```
-
-the pattern reads paths inside the archive, so in a dataset that is one archive whose files share a top folder, it starts with that folder. without the quotes, the shell names each `.wav` file in `data/dot`, and exclude leaves out each with a pattern of its own.
-
-## dry run
-
-`exclude --dry-run`, or `-n`, makes the same plan and stops before writing: `data.toml`, `data.lock` and `data/` stay as they are. `-v` names each file. stderr for the image above:
-
-```text
-      Would exclude 1 file of pets.zip in data.toml
+$ fetchloom exclude data/iris/README.md --dry-run
+      Would exclude 1 file of iris in data.toml and data.lock
       Would remove 1 file from data/ that no dataset needs
          Ok dry run, nothing was changed
+$ fetchloom exclude data/iris/README.md
+   Excluded 1 file of iris in data.toml and data.lock
+    Removed 1 file from data/ that no dataset needs
+$ cat data.toml
+[datasets.iris]
+ref = "hf:datasets/scikit-learn/iris"
+exclude = ["README.md"]
 ```
 
-## stopping
+A folder works too: `exclude data/pets/images/blurry` leaves out everything in it. The file may be deleted already.
 
-exclude plans everything before it writes, which in a dataset of many files takes a while, so a line says `Planning to exclude data/tiny/d050`, or `to exclude 50 paths` for several. ctrl-c while it plans stops it before it writes anything, exit 130. stderr:
+## Gotchas
 
-```text
-   Stopping (press ctrl-c again to quit at once)
-    Stopped at your request, so nothing changed
-```
+- The paths are relative to where you run it, and must be inside the data folder.
+- It writes a pattern per file. A file the data site lists also leaves `data.lock`, so a teammate's `sync` never downloads it.
+- A file inside an archive can't be matched by the dataset's `exclude`, which sees the archive as one file. fetchloom writes a `members` table for that archive instead, and the archive is still downloaded whole.
+- It deletes the unchanged files it names from `data/`. An edited file is left for you to remove.
+- The cache keeps its copy until [gc](cache.md#gc).
 
-once exclude starts writing `data.toml`, a ctrl-c lets it finish, as [interruptions](../concepts/questions-and-interruptions.md#interruptions) explains. a hard kill between its writes of `data.toml` and `data.lock` leaves the data.lock it meant in `.fetchloom/pending-lock`, and the next command that changes the project, such as `sync`, writes it, saying `Finished data.lock, which a stopped command left behind data.toml`.
+## Where next
 
-## JSON
-
-`--json` returns `result.project`, `result.excluded`, one `{path, dataset, archive, pattern}` for each file left out, with `archive` null for a file the source lists, `result.copied`, one `{dataset, archive, from}` for each archive given its own members table, `result.lock_changed` and `result.placement`, as [JSON output](../reference/json-output.md#command-results) describes; a dry run adds `dry_run` and `changes`.
-
-## exit codes
-
-0 means every file is left out, even when a changed file stays. [exit codes](../reference/exit-codes.md) lists every kind.
+[Add data](../guides/add-data.md) covers choosing and excluding files. [files](../reference/files.md) shows the `exclude` and `members` keys. [remove](remove.md) takes out a whole dataset.

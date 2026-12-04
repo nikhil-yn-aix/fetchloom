@@ -1,110 +1,104 @@
-# Your first project
+# First project
 
-install fetchloom, add a small dataset to a project, find its files, restore them on another machine and undo it all.
+This page makes a small project, adds one dataset to it, reads the data from Python, and then takes it all back out. You need fetchloom installed; the [install page](install.md) shows how.
 
-## first project
+## Add a dataset
 
-a project is a folder with your work in it. make one and add the iris dataset, a small table of flower measurements:
-
-```sh
-mkdir iris-study
-cd iris-study
-fetchloom add iris
-```
-
-fetchloom searches hugging face, kaggle, zenodo, GEO and openneuro for iris and shows a list. move to `hf:datasets/scikit-learn/iris` with the arrow keys and press enter. the dataset takes its name from the one you pick, so another pick gets another name, such as `iris-species` for kaggle's `uciml/iris`; the `Added` line says which. to skip the list, give the dataset's link instead:
-
-```sh
-fetchloom add https://huggingface.co/datasets/scikit-learn/iris
-```
-
-either way, it ends with:
+A project is a folder. Make one and add the iris measurements, a small classic on Hugging Face:
 
 ```text
+$ mkdir iris-study && cd iris-study
+$ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
    Resolved hf:datasets/scikit-learn/iris@0bda0ce · 3 of 4 files · 16.6 KiB · license cc0-1.0
- Downloaded 3 files · 16.6 KiB in 83 ms
+ Downloaded 3 files · 16.6 KiB in 82 ms
     Started a project in ~/iris-study
       Added iris, its files are in data/iris
   hint: scripts can find it with `fetchloom path iris`
-  next: commit data.toml and data.lock; anyone who clones runs `fetchloom sync`
 ```
 
-the folder now holds:
+On a terminal, progress bars come and go while it works. They're left out here.
 
-| path | what it is |
-|---|---|
-| `data.toml` | the datasets this project wants, one entry named `iris` |
-| `data.lock` | the exact files, with their sizes and SHA-256 |
-| `data/iris/Iris.csv` | the table, next to the other files the dataset ships, all read-only so you cannot change them by accident |
-| `data/iris/.gitignore` | the line `*`, which keeps the dataset's folder out of git, now or after a later `git init`, and a comment naming this project |
-| `.fetchloom/` | fetchloom's notes about this machine; leave it alone |
+Read it top to bottom. fetchloom found the dataset at one exact commit, `0bda0ce`. It kept 3 of the 4 files; the fourth is `.gitattributes`, git's own bookkeeping, not data. It downloaded the three and put them in `data/iris`.
 
-the downloaded bytes also live once in a shared cache, so another project that needs iris gets them without a second download. [concepts](../concepts/README.md) explains the cache and how files are placed.
+## See what it wrote
 
-## find your files
-
-open the folder in your file manager:
-
-- windows: `explorer data\iris`
-- macos: `open data/iris`
-- linux: `xdg-open data/iris`
-
-or print the full path of one file, for code that reads it:
-
-```sh
-fetchloom path iris/Iris.csv
+```text
+$ ls -A
+.fetchloom
+data
+data.lock
+data.toml
+$ cat data.toml
+[datasets.iris]
+ref = "hf:datasets/scikit-learn/iris"
 ```
 
-`fetchloom list` shows every dataset in the project with its size and folder.
+`data.toml` is your wish list, and it's short on purpose: a name and where the data lives. `data.lock` is what fetchloom saw when it looked: the commit, and for every file its size and SHA-256. A SHA-256 is a fingerprint of a file's bytes. Same bytes, same fingerprint; change one bit and it's a different one. If you know a lockfile from `uv` or `npm`, this is that, for data.
 
-the files are read-only, which protects the cache's copy, so an editor says permission denied and `rm -r data` asks before each file. to edit a dataset's files, set `copy = true` for it in data.toml, as [edit input files](../guides/edit-input-files.md) shows; to delete them, run `fetchloom remove iris`, as [undo](#undo) shows.
+You don't have to trust the lock. Ask for its fingerprints and check them with a tool that has never heard of fetchloom:
 
-## restore it somewhere else
-
-commit `data.toml` and `data.lock` to git, or copy them to another machine; leave `data/` and `.fetchloom/` out. each dataset's folder already holds its own `.gitignore`, in a git repository or not, so a `git init` later leaves the data out. then:
-
-```sh
-git add data.toml data.lock
-git commit -m "pin iris"
+```text
+$ fetchloom export | sha256sum -c
+data/iris/Iris.csv: OK
+data/iris/README.md: OK
+data/iris/database.sqlite: OK
 ```
 
-on the other machine, in the project folder, run:
+## Use it from code
 
-```sh
-fetchloom sync
+Ask fetchloom where the dataset is, rather than writing a path into your script. Save this as `look.py`; the helper comes from `pip install fetchloom`:
+
+```python
+import csv
+
+import fetchloom
+
+folder = fetchloom.path("iris")
+with open(folder / "Iris.csv", newline="") as f:
+    rows = list(csv.DictReader(f))
+print(len(rows), "rows, the first is", rows[0]["Species"])
 ```
 
-`sync` downloads what is missing and checks every download against `data.lock`, so you get the same bytes. files it already checked are not hashed again; `fetchloom cache verify` rehashes the cache when you want to be sure.
-
-## undo
-
-remove the dataset from the project:
-
-```sh
-fetchloom remove iris
+```text
+$ python look.py
+150 rows, the first is Iris-setosa
 ```
 
-this deletes its entry in `data.toml` and `data.lock` and its files in `data/iris`, except a file you edited. with `--dry-run`, it only shows what it would delete.
+`fetchloom.path` returns a `pathlib.Path`, and it runs a sync first if the files aren't there. In any other language, `fetchloom path iris` prints the same folder.
 
-the shared cache still holds the bytes. `fetchloom cache gc` frees bytes no project needs once they are a day old, in case you want them back. to free them now:
+## Lose the data, get it back
 
-```sh
-fetchloom cache gc --now
+Delete the data folder. fetchloom notices, and `sync` puts back exactly what the lock names:
+
+```text
+$ rm -rf data && fetchloom status
+    Missing data/iris/Iris.csv
+    Missing data/iris/README.md
+    Missing data/iris/database.sqlite
+      Found 3 differences from data.lock
+  hint: `fetchloom sync` places missing or updated files and reports any conflicts it keeps
+$ fetchloom sync
+    Placing 3 files
+     Placed data/iris · 3 files linked to the cache · the folder was missing
+     Synced 1 dataset into data
 ```
 
-to remove the whole project, delete its folder. to remove every copy of a dataset from a machine, as a data-use agreement can require, follow [deleting a dataset from a machine](../guides/free-space.md#deleting-a-dataset-from-a-machine).
+Nothing was downloaded. The cache, one shared folder of every file fetchloom has fetched, still held the bytes, so sync linked them into place.
 
-## next
+A teammate who clones your project gets the same result. Commit `data.toml` and `data.lock`, leave `data/` out (fetchloom writes a `.gitignore` for it), and they run `fetchloom sync` and get the same bytes, checked against the lock. Their cache is empty, so that sync downloads first.
 
-| to | read |
-|---|---|
-| find a dataset by name | [`search`](../commands/search.md) |
-| try data without a project | [`get`](../commands/get.md) |
-| see missing or edited files | [`status`](../commands/status.md) |
-| use another site, such as kaggle or hugging face | [sources](../sources/README.md) |
-| get at private or gated data | [signing in](../guides/sign-in.md) |
-| move a download step from curl, gdown, kaggle or pooch | [other tools](../guides/other-tools.md) |
-| work without internet | [offline](../concepts/offline-and-recovery.md#offline) |
-| keep data between sessions of a hosted notebook or a container | [notebooks and containers](../guides/notebooks-and-containers.md) |
-| change files in `data/` | [writable copies](../concepts/cache-and-placement.md#placement) |
-| fix an error | [troubleshooting](../troubleshooting/README.md) |
+On most disks the three files aren't copies. They share their bytes with the cache's copy, so a second project that uses iris costs no more space. Where they're hard links, a second name for the same bytes, editing one in place would edit the cache's copy too, so fetchloom makes them read-only. If that happens anyway, the next sync notices and puts the right bytes back. [Cache and placement](../concepts/cache-and-placement.md) has the details.
+
+## Undo it
+
+```text
+$ fetchloom remove iris
+    Removed iris from data.toml and data.lock
+    Removed 3 files from data/ that no remaining dataset needs
+```
+
+The project is empty again. The cache keeps its copy in case another project wants it; [cache](../commands/cache.md) shows how to free it.
+
+## Where next
+
+[How it works](../concepts/how-it-works.md) explains why `data.toml`, `data.lock` and sync are separate. [Add data](../guides/add-data.md) covers other kinds of links. [Commands](../commands/README.md) lists everything fetchloom does.

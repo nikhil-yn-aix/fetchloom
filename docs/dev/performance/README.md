@@ -1,71 +1,92 @@
-# performance
+# Performance
 
-fetchloom avoids repeated requests and byte copies while preserving checked identities and recoverable disk state.
+This page lists each optimisation: what it does, why it's there, and what it costs. It ends with how to measure a change, so a speed claim comes with evidence.
 
-## implementation and evidence
+Spots marked `<!-- number from the benchmark -->` wait for the 0.1.0 benchmark run. The generated results are in [Benchmarks](benchmarks.md), and [Method](method.md) explains how the benchmark is built and why its numbers can be believed. A few facts below come from comments in the code, and each names the file.
 
-| cost | implementation | evidence |
-|---|---|---|
-| downloading and hashing | [network pipeline](../architecture/downloads.md#download-pipeline) | [storage observations](measurements/historical.md#storage-and-memory) |
-| constrained transfers | [adaptive splitting](../architecture/downloads.md#the-1-mbs-handover) | [network observations](measurements/historical.md#network) |
-| small-file durability | [copy flushing](../architecture/placing.md#copy-durability) and [archive publication](../architecture/archives.md#validate-before-publication) | [storage observations](measurements/historical.md#storage-and-memory) |
-| repeated placement and no-op work | [placement](../architecture/placing.md) and [settled sync](../architecture/sync-loop.md#settled-sync-shortcut) | [placement observations](measurements/historical.md#placement-and-settled-sync) |
-| windows scanning | [archive staging](../architecture/archives.md) | [defender observations](measurements/historical.md#windows-defender) |
-| the cache report's look at every placed file | [cache usage](../architecture/cache-retention.md#retention-and-cleanup) | [cache report](measurements/placement.md#the-cache-report-on-100000-placed-files-2026-11-11) |
-| whole commands against other tools | [benchmark design](benchmark-design.md) | [final benchmark](measurements/README.md#final-benchmark-on-the-linux-lab-2026-11-09) |
+## The ground rules
 
-historical timings have [evidence limits](measurements/historical.md#evidence-limits). the [benchmark suite](benchmark-design.md) records new comparisons with their commands and checker results.
+- **Work first, time second.** The cheapest request, copy or hash is the one not made. Most wins below are about *not doing* something.
+- **Never trade the check for speed.** Every optimisation keeps the rule that a file is the pinned one only if it hashes to the pin. [Architecture](../architecture.md#rules-that-hold-everywhere) lists the rules.
+- **A change stays only if it wins.** A/B it against the plain build (below). Keep it if the gain clears its threshold, with no regression elsewhere.
+- **No timing assertions in tests.** Tests count work (requests, downloads, copies) so a slow runner can't fail one.
 
-## measurement rules
+## Do nothing, quickly
 
-use release builds and keep cache state, filesystem, machine load, run counts and network conditions with each result. interleave the builds you compare when load or a live service can vary. keep a performance change only when it gains at least 10% on one workload or network profile without a regression elsewhere.
+**Settled sync.** When `data.toml`, `data.lock` and every placed file are as the last complete sync left them, `sync` stats each file and prints "nothing to do". `settled_plain` even skips parsing `data.toml` when its text hashes the same. *Why:* most `sync` calls change nothing, and a project of 100,000 files shouldn't pay to find out. *Cost:* a `.fetchloom/state` to keep right, and rules for when it may vouch (a file must look exactly as recorded, from before the state was written). <!-- number from the benchmark -->
 
-elapsed time is not a CI assertion. work counters catch extra requests, downloads and copies on controlled workloads. [benchmark design](benchmark-design.md) describes the implemented linux suite. reproduce the named workload and record the conditions before treating an earlier timing as a baseline.
+**Resolve only what drifted.** A lock entry's `spec` hash lets an unchanged dataset skip the network entirely. *Why:* a fresh clone's sync needs no request to know what to fetch. *Cost:* the spec's inputs are a contract. <!-- number from the benchmark -->
 
-`Cargo.toml` sets fat LTO, one codegen unit, `panic = "abort"` and stripped symbols for release builds. a probe thread started before the runtime lets the CLI report a system that refuses threads as `local.io`; [the a/b passes](measurements/network.md#ab-passes-on-the-linux-lab-2026-11) kept abort, since unwinding was no faster and made the binary 14.5% larger.
+**Commands that name datasets read only those.** `path iris` reads iris's pins, records and folder, and plans the datasets whose folders meet it, so a clash is still found. *Why:* `path` is called in loops by scripts. *Cost:* one more way a command can read less than the whole project. <!-- number from the benchmark -->
 
-[historical observations](measurements/historical.md#observations-and-rejected-experiments) record the LTO and allocator experiments.
+**A per-run metadata memo.** `Api` keeps successful answers for the run, capped at a sixteenth of the memory setting and 4,096 entries. *Why:* many files in one dataset ask the same listing. *Cost:* memory, bounded; nothing is persisted. <!-- number from the benchmark -->
 
-## running benchmarks
+## Bytes in
 
-`bench/` compares fetchloom with native download clients in a controlled linux lab and against public services.
+**Hash as the bytes arrive.** `PartialWriter` feeds a `HashPipe` that hashes on its own thread (inline for a known size of 1 MiB or less). The prefix hash is saved at each checkpoint. *Why:* no second pass over a large file, and nothing is believed because of where it came from. *Cost:* a thread and a bounded queue (1 to 16 batches of 1 MiB, shared across downloads). When a source also needs MD5, a second lane takes it if a CPU slot is free. <!-- number from the benchmark -->
 
-### prepare a dedicated machine
+**SHA-256 through `ring`.** *Why:* `sha2` finds SHA instructions through `cpufeatures`, which can't see them on arm64 Windows, so it hashed in software there. *Cost:* a second hashing crate in the tree (`sha2` stays for S3 signing and tests). The comment on `Hasher` in `src/digest.rs` says why. <!-- number from the benchmark -->
 
-the lab needs linux x86_64 with root; WSL works, a native windows runner does not. setup changes network namespaces and mounts, but not the hosts file or the system's certificate trust, dropping page caches affects the whole machine, and teardown deletes all lab state under `FL_BENCH_ROOT` (default `/srv/fl-bench`), results included, so copy wanted records out first. use a dedicated machine with at least 30 GiB free, and follow [bench requirements and setup](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md#requirements) for the package pins, the python environment and the lab's lifecycle.
+**Hash buffers sized to the file, starting at a page.** A buffer up to 1 MiB, never more than the file needs. *Why:* zeroing 1 MiB for every small file cost more than hashing it, and a buffer that begins a page-plus-16 bytes in made kernel copies slow on some CPUs. *Cost:* a small buffer helper (`digest.rs`). <!-- number from the benchmark -->
 
-[build the measured executable](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md#build-the-measured-executable), then set up in the same checkout. setup defines `benchmark_binary` as its absolute linux path; keep it and the `FL_BENCH_ROOT` and `FL_BENCH_VENV` variables in the root shell the commands below run in. measured files, caches and logs stay under `FL_BENCH_ROOT`, never on a windows mount, though the repository may be on one.
+**Several connections per host, and splitting a slow file.** Four to a host and eight in all by default; a slow large file splits across streams. *Why:* one connection queues every body behind the slowest on a lossy link; extra connections only add overhead on a fast one, so splitting waits for proof of slowness. The comment on `SLOW` in `src/net/download/split.rs` records one case each way: a live server at 5.6 MB/s finished a third later when split, while a lossy 0.25 MB/s link finished in half the time. *Cost:* connections the host sees, a few seconds on one stream first, and a retry rule when parts disagree. [Network](../network.md#splitting) has the mechanism. <!-- number from the benchmark -->
 
-### choose a run
+**No closing resume record for a small download.** A download of 1 MiB or less from its first byte skips it. *Why:* it finishes before the record would help. *Cost:* it still checkpoints if it turns out slow. <!-- number from the benchmark -->
 
-| goal | command or route |
+**Spread files over 16 folders.** Partial downloads, URL records and archive staging each use 16 sub-folders by hash digit. *Why:* files made at once in one folder wait on its lock. *Cost:* a longer path to walk. <!-- number from the benchmark -->
+
+## Bytes to disk
+
+**Batched flushing.** More than 64 downloads on Linux publish in groups with one `syncfs`. *Why:* a flush per file costs more than downloading ten thousand small ones. *Cost:* complexity, and unnamed partials lost on a power cut. [Cache and placement](../cache-and-placement.md#flushing-a-thousand-small-files) explains it. <!-- number from the benchmark -->
+
+**Start write-back early.** On Linux the disk is asked to begin writing each 8 MiB a download has written (`WRITEBACK_STEP` in `src/cache/partial.rs`), unless those bytes took more than 10 s to arrive. *Why:* a big download that waited for the closing flush to start writing made the end of every run slow. *Cost:* advice only; the closing flush still decides durability. <!-- number from the benchmark -->
+
+**Place by reflink, hardlink, then copy.** The cheapest way that works. *Why:* ten projects share one cached file at no bytes. *Cost:* hardlinks need sealing and damage marks to catch edits through them. A `Placer` remembers what a disk refused. <!-- number from the benchmark -->
+
+**Byte-aware verification workers.** Verification threads are sized by bytes as well as file count, so a few huge files don't leave CPUs idle. *Cost:* more scheduling code. <!-- number from the benchmark -->
+
+## Archives
+
+Each archive gets its own writer threads that hash and write members while the reader decodes the next. Members above 4 MiB hand their first MiB to a writer and reuse a few buffers, so a large member is never held whole. An xz file in several blocks decodes on several threads within the memory budget. One `syncfs` covers a batch of members on Linux; macOS and Windows flush per member. *Why:* decoding, hashing and writing are three costs that can overlap. *Cost:* threads, bounded buffers, and per-filesystem tuning. [Archives](../archives.md) has the safety side. <!-- number from the benchmark -->
+
+## Process and build
+
+**Release profile.** `Cargo.toml` sets fat LTO, one codegen unit, `panic = "abort"` and stripped symbols. *Cost:* slow release builds, and a panic ends the process instead of unwinding.
+
+**mimalloc on static Linux builds.** `src/main.rs` replaces musl's allocator, which is slow under many threads. *Cost:* another dependency, and libc's own allocations move too. <!-- number from the benchmark -->
+
+**inflate with runtime CPU detection.** The `flate2` entry in `Cargo.toml` notes that without `runtime_detection`, every gzip and zip member took a third longer to inflate. *Cost:* a build feature.
+
+**Memory levels.** The `resources` setting picks `lean` (two downloads, a smaller buffer budget), `default`, or `max` (more connections). *Why:* a laptop, a cluster node and a workstation don't spend alike. *Cost:* more combinations to test.
+
+## How to measure
+
+Start with *work*, not time. `fetchloom -v sync` or `--json` shows counters: requests, bytes, files written, reflinks, hardlinks, copies. An extra request or copy explains most regressions without a profiler. `FETCHLOOM_TRACE=run.json` writes a timeline you can open in Perfetto.
+
+| To answer | Use |
 |---|---|
-| check runner changes without downloads | `python3 -m unittest discover -s bench -p 'test_*.py'` |
-| small lab smoke | `python3 bench/run.py --fetchloom "$benchmark_binary" --quick --profiles lan --fs ext4 --out "$FL_BENCH_ROOT/results/quick/lab"` |
-| small service smoke | `python3 bench/live.py --fetchloom "$benchmark_binary" --quick --out "$FL_BENCH_ROOT/results/quick/live"` |
-| offline checks, untimed | `python3 bench/offline.py --fetchloom "$benchmark_binary" --out "$FL_BENCH_ROOT/results/full/offline"` |
-| full comparison | [full run commands](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md#run): ext4 for all scenarios, then xfs for s5 on lan, then live services |
-| publish tables and figures | [render and keep results](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md#render-and-keep-results) |
+| Did my change win, on this machine? | `bench/native.py`: two builds, paired rounds, loopback, any filesystem |
+| Did my change win under a slow or lossy link? | The lab: `bench/run.py` with `--variant`, then `bench/ab.py` |
+| How does fetchloom compare with other tools? | The lab's full run, and `bench/live.py` for real services |
+| Is the machine quiet enough? | `bench/island.py check` |
 
-use a new output directory for each invocation. `--only-tools fetchloom,curl` narrows lab clients; `--services zenodo,huggingface` narrows public services. quick s7 and s10 runs still use 256 MiB, and a quick s14 run its 4 MiB, so the file remains in flight when the run breaks it. the lan-only smoke above avoids those downloads.
+Rules that make a result believable:
 
-### inspect the evidence
+- Use release builds, and write down the cache state, the filesystem, the load and the run count with each result.
+- Interleave the builds you compare. Don't run one, then the other.
+- Pair rounds and use the median ratio with an exact interval. `ab.py` does this and its default threshold is a 3% gain with at least 10 pairs.
+- Keep a change only if it wins on one workload or link without a regression elsewhere.
+- Never publish smoke data. `--quick` output is marked.
 
-`meta.json` records versions, exact commands, machine details, seed and randomized orders. `runs.jsonl` records timing, resource use, exit codes and checker findings; logs preserve command failures. wrong bytes, a timeout or a failed command cannot count as a fast result. inaccessible live services retain skip reasons.
+`bench/native.py` is the smallest route:
 
-[benchmark design](../performance/benchmark-design.md) owns the comparison rules and timing boundaries. `bench/render.py` generates the results page, once published, and charts only after real runs. never publish smoke data as a comparison.
+```sh
+python3 bench/native.py --baseline /path/to/baseline --candidate /path/to/candidate \
+  --root /path/to/new-run --scenarios small,zip --rounds 10 --out /path/to/new-results
+```
 
-## pages
+Use a fresh `--root` for each run, never a shared cache, and close other heavy work. It measures loopback wall time only, not a real link. Setup, the lab's full commands and the checks are in [bench/README.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md).
 
-| page | use it for |
-|---|---|
-| [budgets](budgets.md) | whole-command targets and the recorded baseline |
-| [measurements](measurements/README.md) | the final lab benchmark, the a/b passes, and historical observations with their commits, conditions, counts and ranges |
-| [windows defender](measurements/historical.md#windows-defender) | why random small-file writes can be expensive on windows |
-| [benchmark design](benchmark-design.md) | implemented scenarios, fairness rules and checking boundaries |
-| [native comparison](native.md) | two builds on windows, macos or any filesystem, without the lab |
-| [native checks](native-checks.md) | independent bytes, durability, credentials and resource use on windows and macos |
-| [running benchmarks](#running-benchmarks) | setup, smoke runs, full comparisons and retained results |
-| [profiling](../engineering/profiling.md) | timelines, CPU samples and allocation investigations |
-| [network](../architecture/network.md) | queues, hashing and adaptive splitting |
-| [placing](../architecture/placing.md) | copy flushing and per-file path construction |
+## Where next
+
+[Method](method.md) explains how the lab is built and why its numbers can be trusted. [Benchmarks](benchmarks.md) has the results. [Network](../network.md) and [Cache and placement](../cache-and-placement.md) have the mechanisms.

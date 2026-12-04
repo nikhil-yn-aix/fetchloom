@@ -162,6 +162,41 @@ fn every_option_is_on_its_command_page() -> Result {
     Ok(())
 }
 
+/// each command of `help --json` has its page, and the cache page has the headings `cache gc` and
+/// `cache verify` print as `#gc` and `#verify`, so no `--help` footer points at nothing.
+#[test]
+fn every_command_has_its_page_and_the_cache_page_its_anchors() -> Result {
+    let cli = cli()?;
+    let commands = repository().join("docs/user/commands");
+    let mut missing = Vec::new();
+    for family in cli.families.keys() {
+        if !commands.join(format!("{family}.md")).is_file() {
+            missing.push(format!("docs/user/commands/{family}.md does not exist"));
+        }
+    }
+    let cache = fs::read_to_string(commands.join("cache.md")).unwrap_or_default();
+    let anchors: BTreeSet<String> = cache
+        .lines()
+        .filter_map(|line| line.strip_prefix('#'))
+        .map(|heading| {
+            heading
+                .trim_start_matches('#')
+                .trim()
+                .to_lowercase()
+                .replace(' ', "-")
+        })
+        .collect();
+    for anchor in ["gc", "verify"] {
+        if !anchors.contains(anchor) {
+            missing.push(format!(
+                "docs/user/commands/cache.md has no heading for #{anchor}"
+            ));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+    Ok(())
+}
+
 /// the global options table lists each global option and no other, besides the `--dry-run` that
 /// most commands take themselves.
 #[test]
