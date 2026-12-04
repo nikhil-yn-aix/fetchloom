@@ -74,10 +74,12 @@ Run the same installer again; it replaces the program and leaves your projects a
 
 | installed with | remove with |
 |---|---|
-| `install.sh` | delete `~/.local/bin/fetchloom`, and `~/.local/bin/fl` only if it links to it. In each shell profile the installer edited, delete the `# added by the fetchloom installer` line and the `export PATH` line under it |
+| `install.sh` | delete `~/.local/bin/fetchloom`, and `~/.local/bin/fl` only if it links to it; then edit your shell profiles |
 | `install.ps1` | delete `%LOCALAPPDATA%\Programs\fetchloom` and take its `bin` folder out of your user `PATH` |
 | apt | `sudo apt remove fetchloom` |
 | `pip` or `cargo` | `pip uninstall fetchloom` or `cargo uninstall fetchloom` |
+
+In each shell profile the installer edited, delete the `# added by the fetchloom installer` line and the `export PATH` line under it.
 
 4. Delete the two small folders it leaves: one for `settings.toml` and the account files (no key stays after `auth logout`), one for `speeds.json`, which names the hosts you used. On Windows the second sits in the default cache folder, so step 2 took it unless you moved the cache.
 

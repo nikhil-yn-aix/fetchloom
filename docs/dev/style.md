@@ -36,7 +36,7 @@ A comment gives a reason, an outside constraint or a trap the code can't show. I
 // a second ctrl-c means now
 ```
 
-Tests never call `env::set_var`: read a setting once into a field the test sets. Don't assert wall-clock time. Test the decision on fixed inputs, or count the work.
+Tests never call `env::set_var` and never assert wall-clock time. [Testing and releasing](testing-and-releasing.md#test-layout) says why and what to do instead.
 
 ## Commits and pull requests
 

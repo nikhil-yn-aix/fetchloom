@@ -22,34 +22,110 @@ An error object has `kind`, `message`, `details` (an array of lines), `help` (ad
 
 `fix` is the first `fetchloom` command named in `help` that a script may run unasked, or `null`. A command that downloads, writes outside the project, deletes, overwrites, repins, signs in or answers a question for you is never a fix, except in its `--dry-run` form; `lock --check` is one. Under `--locked`, nothing that may write `data.lock` is. An example, a guess, a choice among several, the failed command, or anything with a secret gives `null`. Parse `kind` and the fields, never the message.
 
+A stop is an error too. Ctrl-C, SIGTERM, and on Windows Ctrl-Break or closing the console window each give `status` `error`, kind `interrupted` and exit 130.
+
 ## Command results
 
-`project` is the project's absolute path.
+`project` is the project's absolute path. The table names each command's fields; the sections below it say what the longer ones hold.
 
 | Command | `result` fields |
 |---|---|
-| `add`, `remove`, `sync`, `lock` | `project`; `datasets`, the names whose pins changed; `lock_changed`; `placement`, or `null` for `lock`. `sync` adds `selected`, the names given or `null`. With `--dry-run`, also `dry_run` and `changes` (`place`, `replace`, `remove`, `download`, `unpack`, `to_download`). A `lock` that merged a git merge adds `merge` |
-| `exclude` | `project`; `excluded`, a `{path, dataset, archive, pattern}` record per file; `copied`; `lock_changed`; `placement` |
-| `drop` | `project`; `dropped`, `already`, and `absent` when a name has nothing here; `files`, `objects` and `bytes` freed; `placement`; `not_removed`, cache files that couldn't be removed. With `--dry-run`, `dry_run`. A run where some datasets were refused still frees the rest and keeps this result on the error |
-| `status` | `project`, the arrays [below](#status-arrays), and `to_download`: `files`, `bytes`, `sizes_unknown` and `time` of what a sync would fetch |
-| `list` | `datasets`: `name`, `ref`, `resolved`, `files`, `bytes`, `folder`, `title`, `license`, `doi`, `access` (`public`, `login`, `terms` or `unknown`), `locked_files` (`path`, `size`, `sha256`, `url`) and `downloaded`. A dropped dataset has `dropped`, and one waiting for its list has `waiting` |
-| `audit` | `project`, `files`, `served`, `unchecked`, and per dataset `name`, `files`, `served`, `on_mirrors`, `no_size`, `not_served`, `unchecked`, `lost_at_source`, `newer`, `changed`, `unlisted`, `latest` |
-| `diff` | `project`; `from` and `to`, each with `revision`, `commit` and `has_lock`; `datasets`: `name`, `change` (`added`, `removed` or `changed`), `renamed_from` when only the name changed, `unlisted` (the sides, `from` or `to`, whose commit lacks the file list, so their files weren't compared), `fields`, `selection_changed`, the counts `added`, `removed`, `changed` and `relinked`, and `files` |
-| `export` | `file`; `placed` and `sources`, a record per file; `unlocked`, `not_unpacked`, `no_link`, `left_out`; `citations`, for `bibtex`, `csl` and `ris` |
-| `push` | `target`, `started`, `selected`, `datasets`; `objects`, `bytes`; `planned`, `copied`, `present` and their `_bytes`; `replaced`, `trees`, `asks` |
+| `add`, `remove`, `sync`, `lock` | `project`, `datasets`, `lock_changed`, `placement`; [more](#add-remove-sync-and-lock) |
+| `exclude` | `project`, `excluded`, `copied`, `lock_changed`, `placement`; [more](#exclude) |
+| `drop` | `project`, `dropped`, `already`, `absent`, `files`, `objects`, `bytes`, `placement`, `not_removed`; [more](#drop) |
+| `status` | `project`, the [status arrays](#status-arrays), `to_download` (`files`, `bytes`, `sizes_unknown`, `time` of what a sync would fetch) |
+| `list` | `datasets`, one record per dataset; [more](#list) |
+| `audit` | `project`, `files`, `served`, `unchecked`, `datasets`; [more](#audit) |
+| `diff` | `project`, `from`, `to`, `datasets`; [more](#diff) |
+| `export` | `file`, `placed`, `sources`, `unlocked`, `not_unpacked`, `no_link`, `left_out`, `citations` |
+| `push` | `target`, `started`, `selected`, `datasets`, `objects`, `bytes`; [more](#push) |
 | `search` | `candidates`: `reference`, `title`, `source`, `size`, `downloads`, `note`, `time` |
 | `path` | `path` |
-| `get` | `file`, `folder`, `files` (`path`, `size`, `sha256`, `url`, `origin`, `method`, `unpacked_from`) and `items`, one per link with `reference`, `status`, `folder`, `files` and `error` |
-| `cache` | `path`, `objects`, `bytes`, `on_disk`, `needed`, `linked`, `unneeded`, `freeable`, `copies`, `unlinked_copies`, `cloned`, `budget`, `projects`, `waiting`, `unfinished_downloads`, `unfinished_bytes` |
-| `cache gc` | `removed_objects`, `removed_bytes`, `removed_leftovers`, `removed_leftover_bytes`, `not_removed`, `kept_objects`, `kept_bytes`, `forgotten`, `imported_objects`, `imported_bytes`; with `--dry-run`, `dry_run` and `changes` |
+| `get` | `file`, `folder`, `files`, `items`; [more](#get) |
+| `cache` | `path`, `objects`, `bytes`, `on_disk`, `projects`; [all fields](#cache) |
+| `cache gc` | `removed_objects`, `removed_bytes`, `not_removed`, `kept_objects`; [all fields](#cache-gc) |
 | `cache verify` | `objects`, `bytes`, `changed`, `stuck`, `unreadable`. Kept on an `integrity.mismatch` or `local.io` error |
-| `settings` | `settings`: `name`, `value`, `origins`, `variable`; `machine`: `processors`, `memory`, `open_files`; `file`: `path`, `found`, `bypassed`, `passed_over` |
+| `settings` | `settings`, `machine`, `file`; [more](#settings) |
 | `settings set`, `settings unset` | `key`, `file`, `before`, `after`, `changed`, `created`, `overridden_by` |
 | `auth` | `accounts`: `account`, `signed_in`, `from`, `user`, `valid`, `kind` |
 | `auth login`, `auth logout` | `account`, with `user` and `saved_to`, or `removed_from` |
-| `help` | `options` and `commands`, each with `name`, `about`, `usage`, `arguments` and `examples`. A text topic gives `topic` and `text` |
+| `help` | `options` and `commands`; [more](#help). A text topic gives `topic` and `text` |
 
 With no command, `--version` returns `version` and `commit` (40 hex digits, or `null`).
+
+### add, remove, sync and lock
+
+- `datasets`: the names whose pins changed.
+- `placement`: what the run did to the project's files, [below](#placement). `null` for `lock`.
+- `sync` adds `selected`, the names given or `null`.
+- A `lock` that merged a git merge adds `merge`.
+- With `--dry-run`, `dry_run` and `changes` as [described below](#dry-runs).
+
+### Dry runs
+
+With `--dry-run`, a result has `dry_run: true` and, for most commands, a `changes` object. `place`, `replace`, `remove`, `download` and `unpack` are lists of what the run would do.
+
+- `to_download` is there only when the preview works out a download: `files`, `bytes`, `sizes_unknown` and `time`. `add`, `lock` and `get` have it, and `sync` has it when there is something to fetch. `remove` and `exclude` don't.
+- `cache gc` has `changes.remove`, and nothing else.
+- `push` has its own plan: `changes` holds `copy`, `trees`, `download` and `unpack`.
+- `drop` has `dry_run` and its usual fields, and no `changes`.
+
+### exclude
+
+`excluded` has a `{path, dataset, archive, pattern}` record per file.
+
+### drop
+
+- `dropped`, `already`, and `absent` when a name has nothing here.
+- `files`, `objects` and `bytes` freed.
+- `not_removed`: cache files that couldn't be removed.
+- A run where some datasets were refused still frees the rest and keeps this result on the error.
+
+### list
+
+Each dataset has `name`, `ref`, `resolved`, `files`, `bytes`, `folder`, `title`, `license`, `doi`, `access` (`public`, `login`, `terms` or `unknown`), `locked_files` (`path`, `size`, `sha256`, `url`) and `downloaded`. A dropped dataset has `dropped`, and one waiting for its list has `waiting`.
+
+### audit
+
+- Per dataset: `name`, `files`, `served`, `on_mirrors`, `no_size`, `not_served`, `unchecked`, `lost_at_source`, `newer`, `changed`, `unlisted` and `latest`.
+
+### diff
+
+- `from` and `to` each have `revision`, `commit` and `has_lock`.
+- Each of `datasets` has `name`, `change` (`added`, `removed` or `changed`), `fields`, `selection_changed`, the counts `added`, `removed`, `changed` and `relinked`, and `files`.
+- `renamed_from` is there when only the name changed.
+- `unlisted` names the sides, `from` or `to`, whose commit lacks the file list, so their files weren't compared.
+
+### push
+
+- `planned`, `copied`, `present`, each with a `_bytes` twin.
+- `replaced`, `trees` and `asks`: the datasets that need a decision before they are copied.
+
+### get
+
+- `files` records `path`, `size`, `sha256`, `url`, `origin`, `method` and `unpacked_from`.
+- `items` has one entry per link, with `reference`, `status`, `folder`, `files` and `error`.
+
+### cache
+
+`path`, `objects`, `bytes`, `on_disk`, `needed`, `linked`, `unneeded`, `freeable`, `copies`, `unlinked_copies`, `cloned`, `budget`, `projects`, `waiting`, `unfinished_downloads` and `unfinished_bytes`.
+
+### cache gc
+
+- `removed_objects` and `removed_bytes`, `removed_leftovers` and `removed_leftover_bytes`, `not_removed`.
+- `kept_objects` and `kept_bytes`, `forgotten`, `imported_objects` and `imported_bytes`.
+- With `--dry-run`, `dry_run` and `changes`, [as above](#dry-runs).
+
+### settings
+
+- `settings`: `name`, `value`, `origins`, `variable`.
+- `machine`: `processors`, `memory`, `open_files`.
+- `file`: `path`, `found`, `bypassed`, `passed_over`.
+
+### help
+
+- Each of `options` has `name`, `short`, `value`, `required`, `repeats` and `help`.
+- Each of `commands` has `name`, `about`, `usage`, `arguments` and `examples`.
 
 ### Placement
 
@@ -89,7 +165,7 @@ A warning's `kind` is stable; its words may change.
 - `auth.readable`: other users may read a file that holds keys
 - `auth.unusable`: keys are set up in a way fetchloom can't use
 - `cache.changed`: a cached file changed; it downloads again when needed
-- `cache.foreign`: the cache belongs to another user, or everyone may write to it
+- `cache.foreign`: the cache belongs to another user, or everyone may write to it; on Windows, a cache outside your profile whose permissions let others write, or can't be read
 - `cache.over_budget`: a run with `--yes` passes `cache_budget`
 - `cache.unreadable`: a cache path or a project's `data.lock` couldn't be read or removed
 - `cache.unregistered`: the project couldn't join the cache's list, so `gc` may delete what it needs
@@ -110,6 +186,7 @@ A warning's `kind` is stable; its words may change.
 - `import.skipped`: an import left out links or special files
 - `license.restricted`: a license doesn't allow some use
 - `lock.list_missing`: a dataset waits for a list `data.lock.d` lacks
+- `lock.repinned`: `data.lock` was missing, and a dataset now pins other bytes than the files placed before
 - `lock.stale_part`: `data.lock.d` holds lists `data.lock` no longer names
 - `merge.formatting`: a merge kept an entry differing only in comments or spacing
 - `merge.left_out`: a chosen side left out the other's change

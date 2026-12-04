@@ -27,6 +27,24 @@ error: data.lock is out of date with data.toml
 
 Exit 1, from `--locked` or `lock --check`. Someone edited `data.toml` without locking. Run `fetchloom lock`, read `fetchloom diff`, commit.
 
+## data.lock was missing, and sync warned
+
+```text
+warning: data.lock was missing, and iris now pins other bytes than data/iris holds
+  help: `git checkout data.lock` brings the old pins back, and `fetchloom sync` then puts those bytes in data/
+```
+
+Without a `data.lock`, sync resolves every dataset again, and a site may serve newer bytes than the files you placed. The warning, kind `lock.repinned`, comes before sync replaces them, and with `--json` its `details` name the files. If you deleted the lock to start over, that is what you asked for. If not, run the `git checkout` it names, then `fetchloom sync`: while the cache still holds the old bytes, they come back with no download. The warning shows once, since the next sync finds a lock.
+
+## data.toml is UTF-16 text
+
+```text
+error: data.toml is UTF-16 text, as powershell 5.1's `>` and `Out-File` write it
+  help: save it as UTF-8, for example with `Set-Content -Encoding utf8`, then run `fetchloom status` again
+```
+
+Exit 50. Windows PowerShell 5.1 wrote the file in UTF-16, which fetchloom doesn't read. `data.lock` gets the same error, and so does a link list, which `get -i` refuses with exit 2. [Platforms](guides/platforms.md#powershell) shows how to write them as UTF-8.
+
 ## This is not the file data.lock records
 
 ```text
@@ -63,7 +81,9 @@ error: fetchloom will not follow http://127.0.0.1:8765/labels.csv: it points at 
   help: if you trust that server, save it with `fetchloom settings set allowed_origins http://127.0.0.1:8765`, or put `FETCHLOOM_ALLOWED_ORIGINS=http://127.0.0.1:8765` before the command for that run alone
 ```
 
-Exit 10. A project can't make fetchloom reach into your network, so a server on a private address works only when you list it in `allowed_origins`. List servers you trust.
+Exit 10. This is a link read from a project's files, such as `data.toml`, `data.lock` or a redirect. A project can't make fetchloom reach into your network, so a server on a private address works only when you list it in `allowed_origins`. List servers you trust.
+
+A link you type yourself is different. `fetchloom add http://127.0.0.1:8765/labels.csv` works, with a warning, because you named the address. The project then keeps that link, so a teammate's clone, or your own on another day, is refused until `allowed_origins` lists the origin there.
 
 ## A dataset needs permission
 
@@ -105,7 +125,7 @@ error: data.lock is in format 2, which a newer fetchloom wrote, and this one rea
   help: update fetchloom, as https://nikhil-yn-aix.github.io/fetchloom/user/start/install/ shows, then run `fetchloom sync` again
 ```
 
-A teammate's newer release wrote the file. Update; don't delete `data.lock`, because locking again resolves everything anew and may pin newer data. A `required_version` in `data.toml` gives a similar error.
+A teammate's newer release wrote the file. Update; don't delete `data.lock`, because locking again resolves everything anew and may pin newer data, and sync then warns with `lock.repinned`. A `required_version` in `data.toml` gives a similar error.
 
 ## A merge conflict in data.toml or data.lock
 

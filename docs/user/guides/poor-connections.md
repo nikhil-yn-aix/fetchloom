@@ -54,7 +54,7 @@ Downloading survey.bin · 24.0 MiB · under 10 s left
             the 12.0 MiB downloaded so far is kept, and the next run continues from there
 ```
 
-The exit code is 130. The unfinished download sits in the cache. The same command later picks it up:
+The exit code is 130. On Windows, Ctrl-Break and closing the console window stop it the same way, though Windows ends a run about five seconds after its window closes. The unfinished download sits in the cache. The same command later picks it up:
 
 ```text
 $ fetchloom add http://127.0.0.1:8766/survey.bin

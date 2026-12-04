@@ -19,9 +19,11 @@ The release programs aren't signed with a developer certificate.
 
 **ReFS and Dev Drives.** Windows' ReFS driver can lock up while it gives a file its name, and no program can end that, Task Manager included. fetchloom waits 90 seconds for each name, then stops with `local.io` (exit 50) and says to restart Windows. Finished files stay in the cache, so the next run doesn't download them again. On Windows Server 2022's ReFS, which refuses to delete a read-only file in one step, fetchloom places reflinks or copies and never hardlinks. Keep the cache and project on NTFS there, or use ReFS on Windows 11 or Server 2025.
 
+**Stopping.** Ctrl-C, Ctrl-Break and closing the console window all stop a run the same way: the `Stopped` line, exit 130 and, with `--json`, an `interrupted` document. Windows ends a run about five seconds after its window closes. [Poor connections](poor-connections.md#you-stop-it) shows what a stop keeps.
+
 **Paths.** Use `/` in `data.toml`, on Windows too. Windows limits path length, so keep the project and cache folders short when a dataset nests deeply.
 
-**A cache outside your profile.** A cache on a Dev Drive or any folder outside your user profile, such as `D:\fetchloom-cache`, warns `cache.foreign` on every command. A new folder there takes its permissions from the folders above it, so other users may be able to change the files your projects get. The check looks only at where the folder is, so it warns even after you lock the folder down. To keep others out, drop its inherited permissions and give only yourself access. In `cmd`:
+**A cache outside your profile.** A cache on a Dev Drive or any folder outside your user profile, such as `D:\fetchloom-cache`, takes its permissions from the folders above it, and on a new drive those often let other users write. fetchloom reads the folder's permissions and changes none. Each command warns with `cache.foreign` when someone other than the folder's owner, SYSTEM, Administrators or TrustedInstaller may write in it, delete from it or change its permissions, or when fetchloom can't read them. A drive that keeps no permissions, FAT or exFAT, never warns. To make the folder private, drop its inherited permissions and give only yourself access. In `cmd`:
 
 ```text
 mkdir D:\fetchloom-cache
@@ -29,6 +31,8 @@ icacls D:\fetchloom-cache /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
 ```
 
 PowerShell doesn't expand `%USERNAME%`; write `"${env:USERNAME}:(OI)(CI)F"`. Backup tools that run as another account can't read the folder then.
+
+The warning ends once you own the folder. One made in an elevated prompt belongs to Administrators, so your own account counts as someone else and it still warns. Make the folder from a normal prompt. A team that shares a cache on purpose can leave the warning.
 
 ## PowerShell
 
@@ -41,14 +45,14 @@ fetchloom -q sync
 if ($LASTEXITCODE -ne 0) { "sync failed with exit $LASTEXITCODE" }
 ```
 
-**Write files as UTF-8.** In 5.1, `>` and `Out-File` write UTF-16 and `Set-Content` writes your ANSI code page. fetchloom reads `data.toml`, `data.lock` and link lists as UTF-8, with or without a BOM, and refuses the rest:
+**Write files as UTF-8.** In 5.1, `>` and `Out-File` write UTF-16 and `Set-Content` writes your ANSI code page. fetchloom reads `data.toml`, `data.lock` and link lists as UTF-8, with or without a BOM. It refuses UTF-16 and any other bytes that aren't UTF-8, such as an accented letter in the ANSI code page:
 
 ```text
-error: data.toml is not UTF-8 text
-  help: save it as UTF-8, then run `fetchloom status` again
+error: data.toml is UTF-16 text, as powershell 5.1's `>` and `Out-File` write it
+  help: save it as UTF-8, for example with `Set-Content -Encoding utf8`, then run `fetchloom status` again
 ```
 
-Use `Set-Content -Encoding utf8`:
+A UTF-16 `data.lock` or link list gets the same error, naming the file. The other refusal says `is not UTF-8 text`. Write them with `Set-Content -Encoding utf8`:
 
 ```powershell
 '[datasets.iris]', 'ref = "hf:datasets/scikit-learn/iris"' | Set-Content -Encoding utf8 data.toml
@@ -79,12 +83,13 @@ Names are case-insensitive by default on a Mac. fetchloom treats two paths that 
 OneDrive, Dropbox, iCloud Drive and Google Drive's folder on Colab break hardlinks or upload each as a whole file. fetchloom skips hardlinks inside the ones it recognizes: OneDrive's folders as Windows names them in its variables, Dropbox's from its `info.json`, iCloud Drive on Windows and macOS, and OneDrive and Dropbox under macOS's `~/Library/CloudStorage`. It may still reflink or copy, and says so. This run set the `OneDrive` variable to the project's folder, as Windows does:
 
 ```text
-    Placing 3 files
-     Placed data/iris · 3 files copied, 16.6 KiB
+    Placing 1 file
+     Placed data/iris · 1 file copied, 25 B
 warning: data is inside onedrive, which breaks links, so files were copied
+  help: a folder outside onedrive lets fetchloom try links
 ```
 
-A project outside synced storage lets it try every link. A synced folder it doesn't recognize is treated like any other folder.
+A project outside synced storage lets it try every link, as the help line says. A synced folder it doesn't recognize is treated like any other folder.
 
 ## FAT, exFAT and other drives that can't link
 

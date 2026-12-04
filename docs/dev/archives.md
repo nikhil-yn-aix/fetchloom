@@ -29,13 +29,15 @@ The tree is every member's path, size and digest, sorted and hashed. The cache k
 
 The guard counts what is *written*, never what a header claims, because the header is the attacker's. The expansion ratio also counts bytes decoded and discarded. The defaults stop bombs and allow real datasets, and only a person's environment or settings file can change them, never a `data.toml`, since a cloned project is someone else's input.
 
-| Limit | Default | Setting |
-|---|---|---|
-| Entries, folders included | 10,000,000 | `FETCHLOOM_ARCHIVE_FILES` |
-| Unpacked bytes | 16 TiB | `FETCHLOOM_ARCHIVE_SIZE` |
-| Expansion ratio | 1000 to 1 | `FETCHLOOM_ARCHIVE_RATIO` |
-| A path | 4,096 bytes | none |
-| Free space | what the cache disk had at the start, shared by archives unpacking at once | none |
+| Limit | Setting |
+|---|---|
+| Entries, folders included | `FETCHLOOM_ARCHIVE_FILES` |
+| Unpacked bytes | `FETCHLOOM_ARCHIVE_SIZE` |
+| Expansion ratio | `FETCHLOOM_ARCHIVE_RATIO` |
+| A path (4,096 bytes) | none |
+| Free space | none: what the cache disk had at the start, shared by archives unpacking at once |
+
+[Environment](../user/reference/environment.md) has the defaults.
 
 The ratio is checked after 4 MiB, so a small file of zeros doesn't trip it. Deflate can't exceed about 1032 to 1, so 1000 admits nearly all zip data while still stopping bzip2, xz and zstd bombs. The room check refuses an archive that won't fit before the disk fills, and `-y` doesn't lift it. Decoder memory is checked from the header before decoding starts.
 
@@ -49,7 +51,7 @@ Names a system writes by itself, like `.DS_Store` and `__MACOSX/`, are dropped a
 
 ## Formats that stay packed
 
-fetchloom leaves rar packed and warns, naming the right tool for each system (`unrar` on Linux, `unar` on macOS, 7-Zip on Windows) in `unpack_elsewhere`. [Decisions](decisions.md#rar-stays-packed) says why. Spanned zips and rar volumes also stay packed, with a hint. A 7z that uses PPMd is refused, because its crate's license isn't one the dependency policy allows.
+fetchloom leaves rar packed and warns, naming the right tool for each system (`unrar` on Linux, `unar` on macOS, 7-Zip on Windows) in `unpack_elsewhere`. [Decisions](decisions.md#rar-stays-packed) says why. Spanned zips and rar volumes also stay packed, with a hint. A 7z that uses PPMd is refused, because its crate's license isn't on cargo-deny's allow list (`.config/deny.toml`).
 
 ## Split archives
 
@@ -65,4 +67,4 @@ Each archive has its own writer threads, so hashing and writing members overlap 
 
 ## Where next
 
-[Cache and placement](cache-and-placement.md) explains publishing and the tree record. [Security](security.md) puts the limits in the trust model. [Add data](../user/guides/add-data.md) covers archives from a user's side.
+[Cache internals](cache-and-placement.md) explains publishing and the tree record. [Security](security.md) puts the limits in the trust model. [Add data](../user/guides/add-data.md) covers archives from a user's side.

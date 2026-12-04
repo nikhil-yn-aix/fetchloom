@@ -53,9 +53,9 @@ $result.errors[0].kind   # data.not_ready
 
 ## Exit codes
 
-Each failure kind has one exit code, in groups: 1 for "not ready" kinds, 2 for a usage mistake, 10 for a wrong reference, 20 for network trouble, 30 for a hash mismatch, 40 for a login, 50 for a local problem and 130 for Ctrl-C. Of these, only 20 is worth retrying later. [Exit codes](../reference/exit-codes.md) says what to do about each kind.
+Each failure kind has one exit code, in groups: 1 for "not ready" kinds, 2 for a usage mistake, 10 for a wrong reference, 20 for network trouble, 30 for a hash mismatch, 40 for a login, 50 for a local problem and 130 for a stop: Ctrl-C, SIGTERM, or on Windows Ctrl-Break or a closing console window. A stopped `--json` run still prints its document, with kind `interrupted`. Of these, only 20 is worth retrying later. [Exit codes](../reference/exit-codes.md) says what to do about each kind.
 
-## Questions, and `--yes`
+## Questions and yes
 
 A script can't answer, so a step that needs a yes fails instead. Without a terminal, with `--json`, or where `CI` is set, a download over 10 GiB (the `ask_above` setting) stops like this:
 
@@ -69,7 +69,7 @@ That run had `ask_above` set to 1 KiB to show the message. Add `--yes` only when
 
 ## GitHub Actions
 
-The fetchloom action installs fetchloom, runs `fetchloom sync --locked --yes` and keeps the cache between runs, keyed on `data.lock`:
+The fetchloom action installs fetchloom, runs `fetchloom sync --locked --yes` and keeps the cache between runs, keyed on `data.lock` and the file lists of large datasets beside it (`data.lock.d`):
 
 ```yaml
 steps:
@@ -79,7 +79,7 @@ steps:
       version: 0.1.0
 ```
 
-Its other inputs are `project` (the folder, `.` by default), `mirrors` and `cache`; its `cache-hit` output is `true` only when a cache saved under the same `data.lock` came back. After a lock change, the latest earlier cache is restored as a fallback, if one exists, so only changed files download; `cache-hit` stays `false`. In a public repository, anyone who opens a pull request can read GitHub's cache, so the default `auto` keeps it only where that gives nothing away: a private repository, or datasets that anyone may read, fetched with no key, into a cache no other project on the runner uses. Otherwise it restores but doesn't save, and says why. `always` skips these checks, so use it only when the cache holds nothing private; `never` keeps none. A private dataset's key goes in the job's secrets, in the data site's own variable, such as `HF_TOKEN`. On another CI system, cache the folder `FETCHLOOM_CACHE` names, keyed on `data.lock`, and run `fetchloom sync --locked --yes`.
+Its other inputs are `binary` (a fetchloom already on the runner, used instead of a release, so `version` can stay empty), `project` (the folder, `.` by default), `mirrors` and `cache`; its `cache-hit` output is `true` only when a cache saved under the same `data.lock` came back. After a lock change, the latest earlier cache is restored as a fallback, if one exists, so only changed files download; `cache-hit` stays `false`. In a public repository, anyone who opens a pull request can read GitHub's cache, so the default `auto` keeps it only where that gives nothing away: a private repository, or datasets that anyone may read, fetched with no key, into a cache no other project on the runner uses. Otherwise it neither restores nor saves, and says why. A project that passes that check can still skip the save alone: after the sync, it saves nothing if another project on the runner uses the same cache, or if a key came with the files. `always` skips these checks, so use it only when the cache holds nothing private; `never` keeps none. A private dataset's key goes in the job's secrets, in the data site's own variable, such as `HF_TOKEN`. On another CI system, cache the folder `FETCHLOOM_CACHE` names, keyed on `data.lock`, and run `fetchloom sync --locked --yes`.
 
 For exactly the pinned bytes, add `--verify`: it hashes every placed file and every cached file it places, which takes longer.
 

@@ -4,7 +4,7 @@ This page shows the ways to put data into a project: links, data sites, files on
 
 ## A link, a DOI or an id
 
-Give `add` whatever you have:
+Give `add` whatever you have. These four are alternatives, not steps, and the id and the DOI name the same Zenodo record:
 
 ```sh
 fetchloom add https://huggingface.co/datasets/scikit-learn/iris   # a dataset's page
@@ -69,13 +69,7 @@ select = ["matrix/*"]
 
 `*` and `?` stop at `/`, so `*train*` matches only files at the top of the dataset and `**/*train*` matches them in every folder. Quote patterns so your shell leaves them alone. A `--select` that matches nothing is an error, so a typo can't give you an empty dataset.
 
-Changed your mind later? Deleting a file from `data/` doesn't last, since `data.lock` still pins it and the next sync puts it back. `fetchloom exclude` leaves it out for good, with a line in `data.toml` that every clone follows:
-
-```text
-$ fetchloom exclude data/uci/bezdekIris.data
-   Excluded 1 file of iris.zip in data.toml
-    Removed 1 file from data/ that no dataset needs
-```
+Changed your mind later? Deleting a file from `data/` doesn't last, since `data.lock` still pins it and the next sync puts it back. [`fetchloom exclude`](../commands/exclude.md) leaves it out for good, with a line in `data.toml` that every clone follows. The example is in the next section, where there's a dataset to try it on.
 
 ## Archives
 
@@ -89,7 +83,15 @@ Downloading uci/iris.zip · 3.7 KiB
       Added uci, its files are in data/uci
 ```
 
-When an archive is the whole dataset and its files share one top folder, that folder is dropped, so `data/uci/iris.data` is where you'd hope. A `.rar` stays packed, and a warning says which program unpacks it. `--no-extract` keeps any archive packed, as `extract = false` in `data.toml` does; that's right for WebDataset shards, which loaders read as tar files. `--select` and `--exclude` match the files a site lists, so they see the archive, not what's in it. The `exclude` command above wrote a `members` table, which is how to choose files inside one.
+When an archive is the whole dataset and its files share one top folder, that folder is dropped, so `data/uci/iris.data` is where you'd hope. A `.rar` stays packed, and a warning says which program unpacks it. `--no-extract` keeps any archive packed, as `extract = false` in `data.toml` does; that's right for WebDataset shards, which loaders read as tar files. `--select` and `--exclude` match the files a site lists, so they see the archive, not what's in it. `exclude` can name a file inside one. With the `uci` dataset just added:
+
+```text
+$ fetchloom exclude data/uci/bezdekIris.data
+   Excluded 1 file of iris.zip in data.toml
+    Removed 1 file from data/ that no dataset needs
+```
+
+It wrote a `members` table under the dataset in `data.toml`, which is how to choose files inside an archive.
 
 fetchloom refuses an archive that would write outside its folder, holds a link or a device, or unpacks past the limits in [environment](../reference/environment.md). A refused archive can still be kept packed.
 

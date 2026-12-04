@@ -119,14 +119,16 @@ def run(argv, cwd, env):
     return seconds
 
 
-def environment(cache):
+def environment(cache, origin):
     env = dict(os.environ)
     env["FETCHLOOM_CACHE"] = str(cache)
+    # fetchloom refuses a private address unless its exact origin, port included, is listed
+    env["FETCHLOOM_ALLOWED_ORIGINS"] = origin
     env.pop("NO_COLOR", None)
     return env
 
 
-def prepare(binary, label, scenario, text, work):
+def prepare(binary, label, scenario, text, work, origin):
     """locks the scenario once per build, so each build reads a lock it wrote."""
     template = work / "templates" / label / scenario
     if (template / "data.lock").exists():
@@ -135,7 +137,7 @@ def prepare(binary, label, scenario, text, work):
     template.mkdir(parents=True)
     (template / "data.toml").write_text(text)
     cache = work / "lock-cache" / label
-    run([binary, "-q", "--yes", "lock"], template, environment(cache))
+    run([binary, "-q", "--yes", "lock"], template, environment(cache, origin))
     remove(cache)
     return template
 
@@ -149,11 +151,11 @@ def fresh_project(template, path):
     return path
 
 
-def measure_round(binary, template, work):
+def measure_round(binary, template, work, origin):
     """one build's four steps from an empty cache; returns seconds per step."""
     cache = work / "cache"
     remove(cache)
-    env = environment(cache)
+    env = environment(cache, origin)
     times = {}
     first = fresh_project(template, work / "cold")
     times["cold"] = run([binary, "-q", "--yes", "sync"], first, env)
@@ -306,13 +308,13 @@ def main(argv=None):
         for scenario in args.scenarios:
             names = build_fixture(root / "www", scenario, specs[scenario], args.seed)
             text = manifest(base_url, scenario, names)
-            templates = {label: prepare(binary, label, scenario, text, root / "work")
+            templates = {label: prepare(binary, label, scenario, text, root / "work", base_url)
                          for label, binary in binaries.items()}
             for number in range(1, args.rounds + 1):
                 labels = list(binaries)
                 order.shuffle(labels)
                 for label in labels:
-                    times = measure_round(binaries[label], templates[label], root / "work" / "run")
+                    times = measure_round(binaries[label], templates[label], root / "work" / "run", base_url)
                     for step, seconds in times.items():
                         raw.setdefault(f"{scenario}/{step}", {}).setdefault(label, []).append(seconds)
                 print(f"{scenario}: round {number} of {args.rounds} done", file=sys.stderr)

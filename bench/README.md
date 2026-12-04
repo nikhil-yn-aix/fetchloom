@@ -166,8 +166,7 @@ When the run is done, render the results and keep a copy:
 
 ```sh
 python3 bench/render.py "$FL_BENCH_ROOT/results/full"
-mkdir -p bench/results
-cp -a "$FL_BENCH_ROOT/results/full" bench/results/
+cp -a "$FL_BENCH_ROOT/results/full" ~/fetchloom-bench-results
 ```
 
 `render.py` writes the page `docs/dev/performance/benchmarks.md` and the charts in `docs/assets/bench/`. Don't edit them by hand.

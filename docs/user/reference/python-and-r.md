@@ -29,7 +29,7 @@ frame = pandas.read_csv(fetchloom.get("https://example.org/iris.csv", "data.csv"
 
 | Keyword | Meaning |
 |---|---|
-| `project` | The project folder, or any folder inside it. A script run from elsewhere needs it, as `project=Path(__file__).parent`. No `data.toml` there or above raises `project.not_found` |
+| `project` | The project folder, or any folder inside it |
 | `names` | A dataset name, or a list of names, to sync alone. A string is one name |
 | `name` | A dataset, or a path inside one, as `iris/Iris.csv` |
 | `link` | A link, a DOI or an id, as in [sources](sources.md) |
@@ -42,6 +42,8 @@ frame = pandas.read_csv(fetchloom.get("https://example.org/iris.csv", "data.csv"
 | `strict` | Raise `data.not_ready` when the data isn't ready, as `sync --strict` does |
 | `locked` | Raise `lock.outdated` instead of updating `data.lock` |
 | `verify` | Hash every placed file, as `sync --verify` does |
+
+A script run from elsewhere than its project needs `project`, as `project=Path(__file__).parent`. No `data.toml` there or above raises `project.not_found`.
 
 `path()` syncs the dataset first when it isn't in place. A file already at `get`'s `path` with the same bytes is returned as it is, so running a cell again is safe. Without `path`, a supported archive is unpacked into the folder; a RAR stays packed. The files there may be read-only links to the cache; the file at `path` is your own writable copy.
 

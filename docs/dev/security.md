@@ -41,7 +41,7 @@ Keys come from `auth login` (kept in the system's credential store), the source'
 - **Not past a redirect.** A source key stops at the first redirect off its origin. The exceptions are deliberate: a `.netrc` login answers its own host (Earthdata needs it), and an OSF key reaches both OSF hosts.
 - **Cookies stay in their jar.** A site you saved a credential for gets a cookie jar of its own, so a renewed session never reaches plain http, a proxy or a sibling host.
 - **Masked everywhere.** Links in messages and logs go through `Shown`, which masks userinfo and every query or fragment value not on a short harmless list (`mask_query`), since a value under an unknown name may grant access. Keys appear in no project file, the cache or `--json`.
-- **Windows permissions are left alone.** Setting an ACL needs unsafe code, which the crate forbids, so messages say what the profile's permissions mean and warn when a key file sits outside it.
+- **Windows permissions are read, never written.** Setting an ACL needs unsafe code, which the crate forbids, so messages say what the profile's permissions mean and warn when a key file sits outside it. A cache outside the profile warns only when its access list lets someone besides the owner, SYSTEM, Administrators or TrustedInstaller write, delete or change permissions, or when the list can't be read or placed. `src/cache/acl.rs` reads the list as SDDL text through `windows-permissions`' safe calls and parses it itself, counting any entry it can't place as a writer.
 
 ## Bytes
 
@@ -56,8 +56,8 @@ Keys come from `auth login` (kept in the system's credential store), the source'
 
 ## Limits
 
-Each exists because someone controls the input: a metadata body of 64 MiB, 10 redirects, one listing of 100,000 files (and 100 pages with nothing new), and XML (S3, Azure, arXiv) with no DTDs, so no entity can expand, nested at most 32 deep. [Archives](archives.md#limits) has the archive limits.
+Each exists because someone controls the input: a metadata body of 64 MiB, 10 redirects, one listing capped by the `most_files` setting (and 100 pages with nothing new), and XML (S3, Azure, arXiv) with no DTDs, so no entity can expand, nested at most 32 deep. [Archives](archives.md#limits) has the archive limits.
 
 ## Where next
 
-[Network](network.md) shows these rules in the request path. [Cache and placement](cache-and-placement.md) covers shared caches. [Sources](sources.md) covers how adapters keep keys inside their own hosts. Users read what leaves their machine in [Private cloud storage](../user/guides/private-cloud-storage.md).
+[Network](network.md) shows these rules in the request path. [Cache internals](cache-and-placement.md) covers shared caches. [Source adapters](sources.md) covers how adapters keep keys inside their own hosts. Users read what leaves their machine in [Private cloud storage](../user/guides/private-cloud-storage.md).

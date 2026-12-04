@@ -18,7 +18,7 @@ $ fetchloom audit
 
 On its own `audit` exits 0 whatever it finds. `--check` makes it exit 1 for a file served nowhere, or for a newer version or a changed title, license or access. A weekly CI job running `fetchloom audit --check` is a cheap early warning. Offline, it can't ask anyone.
 
-## Upgrade: lock --upgrade
+## Upgrade with lock
 
 `fetchloom lock --upgrade <name>` asks the data site again and records what it serves today. Without `--upgrade`, a dataset keeps the version `data.lock` has, even if `data.toml` names none. If the `ref` names a version, such as `dandi:000027@0.210831.2033`, that version stays.
 
@@ -66,6 +66,7 @@ Commit `data.lock`, and your teammates get the same update with their next `sync
 ## Other changes you make
 
 - **Edit `data.toml`** to add a `select` or change a `ref`: run `fetchloom sync`, or `fetchloom lock` to record the change without placing anything. Only the datasets you touched are looked up again.
+- **Don't delete `data.lock` to start over.** Without it, sync resolves every dataset again and may pin newer data than your files hold. It warns first with `lock.repinned`, and `git checkout data.lock` brings the old pins back ([troubleshooting](../troubleshooting.md#datalock-was-missing-and-sync-warned)). To take newer data on purpose, use `lock --upgrade <name>`.
 - **Check the lock in CI** with `fetchloom lock --check`. It changes nothing and fails with exit 1 when `data.lock` doesn't match `data.toml`.
 - **Keep the old bytes** if you decide not to upgrade. A fresh machine can't get them from a site that changed the file, so someone who still has them runs `fetchloom push --to <folder>`, and the rest sync with `--mirror <folder>`. [Teams](teams.md#mirrors) shows how.
 

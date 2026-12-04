@@ -769,7 +769,7 @@ def method(comparators, rounds=10):
 def page(rows, metas, cases, services):
     """the results page in markdown: the conditions, a section per lab case, the live services and
     the notes each run left."""
-    lines = ["# benchmark results\n", "measurements from the recorded commands and checked outputs.\n", "## conditions\n"]
+    lines = ["# Benchmarks\n", "Measurements from the recorded commands and checked outputs. The conditions say which binary and machines they ran on.\n", "## Conditions\n"]
     if any(meta.get("quick") for meta in metas):
         lines.append("these are smoke-test sizes and rounds, not full benchmark results.\n")
     lines += machines(metas)
@@ -783,7 +783,7 @@ def page(rows, metas, cases, services):
         lines += case_section(case)
     lines += capabilities(rows)
     if any(row.get("kind") == "live" for row in rows):
-        lines += ["## live services, over the internet\n",
+        lines += ["## Live services, over the internet\n",
                   "absolute times depend on the connection, so only the paired ratios are compared.\n",
                   "each service's own tool runs beside fetchloom in every round, in alternating order (ABBA), so a service's "
                   "slow minute meets both alike, and its time over fetchloom's pairs the rounds. the ratios hold for that "
@@ -796,7 +796,8 @@ def page(rows, metas, cases, services):
     for service, measured in services.items():
         lines += live_section(service, measured)
     lines += notes(rows)
-    lines += ["", "sources: `meta.json` and `runs.jsonl` in the supplied results directory. [benchmark design](benchmark-design.md) defines the cases and fairness rules.\n"]
+    lines += ["", "Sources: `meta.json` and `runs.jsonl` in the supplied results directory.\n", "## Where next\n",
+              "[Performance](README.md) says how to run the benchmark. [Method](method.md) defines the cases and the fairness rules.\n"]
     return "\n".join(lines)
 
 
@@ -825,7 +826,7 @@ def capabilities(rows):
         return []
     names = list(dict.fromkeys(row["check"] for row in checks))
     found = {(row["tool"], row["check"]): row for row in checks}
-    lines = ["## offline checks\n", f"{checks[0]['count']:,} files of {byte_size(checks[0]['file_size'])} each. {OFFLINE_NOTE}",
+    lines = ["## Offline checks\n", f"{checks[0]['count']:,} files of {byte_size(checks[0]['file_size'])} each. {OFFLINE_NOTE}",
              *OFFLINE_CHECKS, f"| tool | {' | '.join(names)} |", "|---|" + "---|" * len(names)]
     for tool in dict.fromkeys(row["tool"] for row in checks):
         cells = [VERDICTS.get((found.get((tool, name)) or {}).get("status"), "n/a") for name in names]
@@ -919,7 +920,7 @@ def case_section(case):
     # a case no tool asked the server anything in has no requests in flight to estimate
     asked = any(item.get("requests") for item in summaries.values())
     floor = max((item.get("in_flight_floor_ms") or 0 for item in summaries.values() if item.get("requests")), default=0)
-    lines = [f"## {case['scenario']}: {title}, {link_in_words(case['profile'])} ({case['filesystem']})\n",
+    lines = [f"## {case['scenario']}: {title[0].upper()}{title[1:]}, {link_in_words(case['profile'])} ({case['filesystem']})\n",
              f"{case['link']}: {story(case['scenario'], case['count'], case['file_size'])}, median of {rounds} runs.\n",
              f"| tool | median | min to max | time over fetchloom's, 95% interval unless marked, or bootstrap spread | verdict | CPU | peak memory | largest process | written | disk | requests | connections | most in flight to a host{', estimated' if asked else ''} | failures |",
              "|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]

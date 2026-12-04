@@ -96,9 +96,14 @@ Keys are read as each data site's own tools read them. A variable wins over a ke
 | Semantic Scholar | `S2_API_KEY` |
 | Dataverse | `DATAVERSE_API_TOKEN`, for the installation `DATAVERSE_URL` names |
 | Other websites | `NETRC`, the netrc file, instead of `~/.netrc` |
-| S3 buckets and mirrors | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`. With an endpoint set, `s3://bucket/prefix` is at that service |
+| S3 buckets and mirrors | The `AWS_*` variables [listed below](#aws-and-azure-variables) |
 | Google Cloud Storage and Drive | `GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_CONFIG`: the key file, else the login `gcloud auth application-default login` saved |
-| Azure | `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_KEY`, `AZURE_STORAGE_ACCOUNT`, `AZURE_TOKEN_CREDENTIALS`, `AZURE_CLIENT_ID`, `AZURE_CONFIG_DIR`: a SAS, else the key, else the `az` login or a managed identity |
+| Azure | The `AZURE_*` variables [listed below](#aws-and-azure-variables) |
+
+### AWS and Azure variables
+
+- **AWS:** `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3` and `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`. With an endpoint set, `s3://bucket/prefix` is at that service.
+- **Azure:** `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_KEY`, `AZURE_STORAGE_ACCOUNT`, `AZURE_TOKEN_CREDENTIALS`, `AZURE_CLIENT_ID` and `AZURE_CONFIG_DIR`. fetchloom uses a SAS first, then the key, then the `az` login or a managed identity.
 
 fetchloom doesn't sign in with `AZURE_CLIENT_SECRET`, `AZURE_CLIENT_CERTIFICATE_PATH` or `AZURE_FEDERATED_TOKEN_FILE`. With `AZURE_TOKEN_CREDENTIALS=prod`, one of them set stops the command, since Azure's libraries would sign in with it first.
 

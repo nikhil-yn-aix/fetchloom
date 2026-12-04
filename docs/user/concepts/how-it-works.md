@@ -1,12 +1,14 @@
 # How it works
 
-This page builds fetchloom up from things you already know, git and a lockfile, and says when it's the wrong tool.
+This page builds fetchloom up from a plain idea, a receipt of the files you used, and says when it's the wrong tool.
 
-## Start with a lockfile
+## Start with a receipt
 
-If you've used `uv`, `npm` or `cargo`, you know the trick. You write down what you want in a short file. The tool works out exact versions, writes them to a lockfile and checks every download against a hash. Commit both, and every machine gets the same thing.
+A shop receipt says exactly what you bought, so nobody argues about it later. A data project can keep one too. Not "the iris data" but these three files, this many bytes each, each with its own fingerprint. Put the receipt in git next to your code. Anyone who has it can fetch the same files, and check each one against it.
 
-Research data has the same problem, with worse odds. A file behind a link can change under you, and two machines asking on different days get different answers. A big download can die at 90%. Nobody tells you which of three copies of `train.csv` is the right one. fetchloom is that lockfile idea for data.
+Research data needs this more than most things. A file behind a link can change under you, and two machines asking on different days get different answers. A big download can die at 90%. Nobody tells you which of three copies of `train.csv` is the right one. fetchloom writes the receipt and fetches by it.
+
+If you have used a lockfile (`uv.lock`, `package-lock.json`, `Cargo.lock`), this is the same trick. You write down what you want in a short file, the tool works out the exact versions, records them with a hash and checks every download against it. Commit both files, and every machine gets the same thing. fetchloom does that for data.
 
 ## Two files you commit
 

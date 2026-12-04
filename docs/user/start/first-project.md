@@ -23,18 +23,27 @@ Read it top to bottom. fetchloom found the dataset at one exact commit, `0bda0ce
 
 ## See what it wrote
 
+```sh
+ls -A
+```
+
 ```text
-$ ls -A
 .fetchloom
 data
 data.lock
 data.toml
-$ cat data.toml
+```
+
+```sh
+cat data.toml
+```
+
+```toml
 [datasets.iris]
 ref = "hf:datasets/scikit-learn/iris"
 ```
 
-`data.toml` is your wish list, and it's short on purpose: a name and where the data lives. `data.lock` is what fetchloom saw when it looked: the commit, and for every file its size and SHA-256. A SHA-256 is a fingerprint of a file's bytes. Same bytes, same fingerprint; change one bit and it's a different one. If you know a lockfile from `uv` or `npm`, this is that, for data.
+`data.toml` is your wish list, and it's short on purpose: a name and where the data lives. `data.lock` is what fetchloom saw when it looked: the commit, and for every file its size and SHA-256. A SHA-256 is a fingerprint of a file's bytes. Same bytes, same fingerprint; change one bit and it's a different one. The lock is the receipt of exactly which files you used. If you know a lockfile from `uv` or `npm`, it's that, for data.
 
 You don't have to trust the lock. Ask for its fingerprints and check them with a tool that has never heard of fetchloom:
 
@@ -61,11 +70,11 @@ print(len(rows), "rows, the first is", rows[0]["Species"])
 ```
 
 ```text
-$ python look.py
+$ python3 look.py
 150 rows, the first is Iris-setosa
 ```
 
-`fetchloom.path` returns a `pathlib.Path`, and it runs a sync first if the files aren't there. In any other language, `fetchloom path iris` prints the same folder.
+`fetchloom.path` returns a `pathlib.Path`, and it runs a sync first if the files aren't there. Run it with the Python that has the helper installed: `python3` on Linux and macOS, `python` on Windows or inside an activated environment. In any other language, `fetchloom path iris` prints the same folder.
 
 ## Lose the data, get it back
 

@@ -309,7 +309,7 @@ class PageTests(Quiet):
                      live_row("figshare", "fetchloom", number, 1),
                      live_row("figshare", "datahugger", number, 2, "failed" if number == 7 else "passed")]
         page = self.render(rows, dict(kind="live", quick=False, datasets=datasets))
-        self.assertIn("## live services, over the internet\n", page)
+        self.assertIn("## Live services, over the internet\n", page)
         self.assertIn("absolute times depend on the connection, so only the paired ratios are compared.\n", page)
         self.assertIn("in alternating order (ABBA)", page)
         self.assertIn("\ndataverse's full dataset is not in the real run: it holds a tabular file that dataverse ingested, which "
@@ -350,14 +350,25 @@ class PageTests(Quiet):
         self.assertIn("1 warmup commands failed; their records remain in runs.jsonl.", page)
         self.assertNotIn("smoke-test", page)
 
+    def test_the_page_is_titled_in_sentence_case_and_ends_by_pointing_at_performance_and_method(self):
+        page = self.render([lab_row(quick=False)], dict(kind="lab", quick=False))
+        lines = page.splitlines()
+        self.assertEqual(lines[0], "# Benchmarks")
+        headings = [line for line in lines if line.startswith("#")]
+        self.assertEqual([heading for heading in headings if not heading.lstrip("# ")[0].isupper() and not heading.startswith("## s1")], [])
+        self.assertEqual(headings[-1], "## Where next")
+        self.assertIn("[Performance](README.md)", lines[-1])
+        self.assertIn("[Method](method.md)", lines[-1])
+        self.assertNotIn("benchmark-design", page)
+
     def test_home_and_poor_links_lead_and_each_link_is_said_in_plain_words(self):
         shaping = dict(lan=shape(0, 0, None), home=shape(20, 0, 100, 500, 4250), poor=shape(300, 3, 10, 1000, 959))
         rows = [lab_row(profile=profile, quick=False) for profile in ("lan", "poor", "home")]
         rows += [lab_row(profile=profile, quick=False, tool="curl", wall_seconds=2) for profile in ("lan", "home")]
         page = self.render(rows, dict(kind="lab", quick=False, network_profiles=shaping))
         self.assertEqual([line for line in page.splitlines() if line.startswith("## s1")],
-                         ["## s1: one large file, home broadband (ext4)", "## s1: one large file, poor connection (ext4)",
-                          "## s1: one large file, local network (ext4)"])
+                         ["## s1: One large file, home broadband (ext4)", "## s1: One large file, poor connection (ext4)",
+                          "## s1: One large file, local network (ext4)"])
         self.assertIn("home broadband, about 100 Mbit and 20 ms: 1 file of 4 B, downloaded and checked", page)
         self.assertIn("\npoor connection, about 10 Mbit, 300 ms and 3% loss: 1 file", page)
         self.assertIn("\nlocal network, no added delay or limit: 1 file", page)
@@ -629,7 +640,7 @@ class PageTests(Quiet):
         page = self.render([lab_row(scenario="s12", profile="home", count=1000, file_size=102400, body_bytes_ratio=.1),
                             lab_row(scenario="s12", profile="home", count=1000, file_size=102400, tool="curl", body_bytes_ratio=.1)],
                            dict(kind="lab", quick=True))
-        self.assertIn("## s12: the next version, home broadband (ext4)", page)
+        self.assertIn("## s12: The next version, home broadband (ext4)", page)
         self.assertIn("1,000 files of 100 KiB each already in place, brought to the dataset's next version, in which one file in ten changed", page)
         self.assertIn("| tool | server body bytes / dataset size |\n|---|---:|\n| fetchloom | 0.100x |\n| curl | 0.100x |", page)
         self.assertIn("curl runs `sha256sum -c` over the files it has against the new list, then fetches only the files that are missing or wrong", page)
@@ -643,7 +654,7 @@ class PageTests(Quiet):
                 check("curl", "warm cache restore", "unsupported", "keeps no cache to restore from"),
                 check("dvc", "warm cache restore", "failed", "exit 1, not 0"), check("fetchloom", "missing pin", "passed")]
         page = self.render(rows, dict(kind="capability", quick=False))
-        self.assertIn("## offline checks\n\n12 files of 100 KiB each. each check ran with the network and name lookups shut", page)
+        self.assertIn("## Offline checks\n\n12 files of 100 KiB each. each check ran with the network and name lookups shut", page)
         self.assertIn("| tool | warm cache restore | missing pin |\n|---|---|---|\n| fetchloom | pass | pass |\n"
                       "| curl | n/a | n/a |\n| dvc | fail | n/a |\n", page)
         self.assertIn("\n- warm cache restore, dvc: exit 1, not 0\n", page)
@@ -652,7 +663,7 @@ class PageTests(Quiet):
 
     def test_a_hard_kill_says_where_it_was_made_and_what_the_bytes_count(self):
         page = self.render([lab_row(scenario="s14", profile="poor", file_size=4 << 20, body_bytes_ratio=1.25)], dict(kind="lab", quick=True))
-        self.assertIn("## s14: resume after a hard kill, poor connection (ext4)", page)
+        self.assertIn("## s14: Resume after a hard kill, poor connection (ext4)", page)
         self.assertIn("a 4 MiB download killed with SIGKILL after about half of it has arrived, then run again to finish", page)
         self.assertIn("| tool | server body bytes / dataset size |\n|---|---:|\n| fetchloom | 1.250x |", page)
         self.assertIn("wall time is the second attempt.", page)
@@ -676,7 +687,7 @@ class PageTests(Quiet):
                                                                                          sys_seconds=0, written_bytes=4 << 20))
                  for n in (1, 2)]
         page = self.render(rows, dict(kind="lab", quick=True))
-        self.assertIn("## s11: the team's shared folder, local network (ext4)", page)
+        self.assertIn("## s11: The team's shared folder, local network (ext4)", page)
         self.assertIn("| tool | push, median | min to max | time over fetchloom's, bootstrap spread | CPU | peak memory | written | disk |\n"
                       "|---|---:|---|---:|---:|---:|---:|---:|\n"
                       "| fetchloom | 2.00 s | 2.00 s to 2.00 s |  | 1.00 s | 1 MiB | 4 MiB | 4 MiB |\n"
@@ -688,7 +699,7 @@ class PageTests(Quiet):
         page = self.render([lab_row(scenario="s13", profile="local", count=1000, file_size=2 << 20),
                             lab_row(scenario="s13", profile="local", count=1000, file_size=2 << 20, tool="sha256sum", wall_seconds=2)],
                            dict(kind="lab", quick=True, network_profiles=shaping))
-        self.assertIn("## s13: a full integrity check, this machine's disk (ext4)", page)
+        self.assertIn("## s13: A full integrity check, this machine's disk (ext4)", page)
         self.assertIn("this machine's disk, no network: 1,000 files of 2 MiB each already in place, every byte checked against its "
                       "SHA-256 from a cold disk cache", page)
         self.assertIn("DVC has no command that hashes every file again", page)

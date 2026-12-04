@@ -8,6 +8,8 @@ Commit `data.toml` and `data.lock`, and `data.lock.d` when it exists. It holds t
 
 A teammate clones, runs `fetchloom sync` and gets the same bytes, each checked against the lock. Nobody's cache has to be warm. Anyone's first sync downloads, and later syncs on the same machine, in any project that uses the same files, fetch nothing.
 
+A `data.lock` deleted on one machine is no private matter. The next sync resolves every dataset again and may pin newer data, so what gets committed changes everyone's bytes. sync warns with `lock.repinned` when that happens; `git checkout data.lock` restores the team's pins.
+
 ## Review a data change
 
 A change to `data.lock` is a change to the data. [Updating](updating.md#review-diff-and-status) shows how `fetchloom diff` reads it, file by file with sizes. Put its output in the pull request description, or run `fetchloom diff main` in review.
@@ -58,7 +60,7 @@ $ fetchloom sync --mirror /mnt/lab/fetchloom
 
 Nothing was asked of the site. Every file a mirror gives is hashed against its pin before the cache keeps it, so a mirror can withhold a file but can't change one. `push` also takes `s3://bucket/prefix`, and a web mirror is the same layout behind any static file server.
 
-To use one every time, put it in the settings file with `fetchloom settings set mirrors /mnt/lab/fetchloom` and `fetchloom settings set push_to /mnt/lab/fetchloom`. A mirror comes from you and never from `data.toml`, since a cloned project could otherwise point your requests at a server nobody chose. Data whose site wanted an account or accepted terms asks before `push`, because everyone who can read the mirror can copy it.
+To use one every time, put it in the settings file with `fetchloom settings set mirrors /mnt/lab/fetchloom` and `fetchloom settings set push_to /mnt/lab/fetchloom`. A mirror comes from you and never from `data.toml`, since a cloned project could otherwise point your requests at a server nobody chose. Data that needed a login or accepted terms, or whose source doesn't say who may read it, needs explicit approval before `push` (`--yes`), because everyone who can read the mirror can copy it. Run `push --dry-run` first, and approve only if everyone who can read the mirror is allowed to have the data.
 
 ## One cache for a team
 

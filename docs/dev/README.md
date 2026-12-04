@@ -4,7 +4,7 @@ This page gets you from a fresh clone to a passing test and the full gate, then 
 
 ## Build
 
-fetchloom is one Rust crate. `rust-toolchain.toml` pins the compiler (1.99.1) with rustfmt and clippy, and `rustup` installs it for you. You also need a C compiler and linker, because the compression and TLS crates build some C.
+fetchloom is one Rust crate. `rust-toolchain.toml` pins the compiler, with rustfmt and clippy, and `rustup` installs it for you. You also need a C compiler and linker, because the compression and TLS crates build some C.
 
 ```sh
 git clone https://github.com/nikhil-yn-aix/fetchloom.git
@@ -45,7 +45,9 @@ python3 -m unittest discover -s bench
 typos
 ```
 
-CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesystems and the installed packages. [Testing and releasing](testing-and-releasing.md#ci-lanes) lists the lanes. On Windows, the [WSL gate](testing-and-releasing.md#wsl-gate) runs the Linux half. To build the docs site, run `uv run --locked --project docs-site python python/build_site.py`.
+`typos` is [typos-cli](https://github.com/crate-ci/typos), a spell checker for source; install it with `cargo install typos-cli --locked`. `.typos.toml` holds its word list. This is the one list of gate commands: [CONTRIBUTING.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CONTRIBUTING.md) and [AGENTS.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/AGENTS.md) link here instead of copying it.
+
+CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesystems and the installed packages. [Testing and releasing](testing-and-releasing.md#ci-lanes) lists the lanes. On Windows, the [WSL gate](testing-and-releasing.md#wsl-gate) runs the Linux half. To build the docs site, run `uv run --locked --project docs-site python python/build_site.py`; [uv](https://docs.astral.sh/uv/) is needed for that and nothing else.
 
 ## Repo map
 
@@ -54,7 +56,7 @@ CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesy
 | Path | What it holds |
 |---|---|
 | `src/` | The crate. One module per job; the list is below. |
-| `tests/` | `cli/` runs the binary against scripted servers, `fixtures/` holds recorded answers and sample archives, `support/` holds helpers shared with the unit tests. |
+| `tests/` | `cli/` runs the binary against scripted servers; `fixtures/` holds recorded answers, archives and inputs for coverage, fuzzing and TLS; `support/` holds shared helpers. |
 | `docs/` | These pages, the user guide and the manual page `man/fetchloom.1`. |
 | `docs-site/` | The site's pinned toolchain, its theme and the home page's recorded run. `zensical.toml` configures the site. |
 | `bench/` | The benchmark lab, `native.py` for comparing two builds on any filesystem, and the renderer of the results. |
@@ -62,7 +64,8 @@ CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesy
 | `r/` | The R helper package. |
 | `skills/` | `fetchloom/SKILL.md`, the guide for coding agents. |
 | `.github/` | Workflows, issue and pull request templates, the security policy and the scripts the workflows call. |
-| `.config/` | Settings for cargo-deny, cargo-about and nextest. |
+| `.config/` | Settings for cargo-deny (`deny.toml` holds the allowed licenses), cargo-about and nextest. |
+| `.typos.toml`, `.clippy.toml`, `.gitattributes`, `.gitignore` | Settings for typos, clippy and git. |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The crate, its pinned dependencies, the release profile and the pinned compiler. |
 | `build.rs` | Stamps the commit a build came from into `--version -v`. |
 | `pyproject.toml` | Builds the Python wheels with maturin, which ships the executable inside them. |
@@ -99,7 +102,7 @@ Each module's `//!` comment is the detail; this is the one-line version. [Archit
 | `suggested` | The commands that hints and `next:` lines name, and `shell_word` quoting. |
 | `units` | One way to write sizes, rates, durations, counts, lists, paths and times. |
 | `work` | Counts of the work a run did, for tests, `-v` and `--json`. |
-| `stop` | Clean stopping: the first Ctrl-C asks every task to wind down and keep what it has. |
+| `stop` | Clean stopping: the first Ctrl-C, SIGTERM, or on Windows Ctrl-Break or a closing console window asks every task to wind down and keep what it has. |
 | `digest` | SHA-256, MD5 and git blob ids. |
 | `glob` | The patterns behind `select` and `exclude`. |
 | `name` | File and folder names that Windows and Linux can both store. |

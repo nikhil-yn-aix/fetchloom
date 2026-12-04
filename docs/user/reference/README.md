@@ -2,8 +2,6 @@
 
 This section holds exact facts: the files, settings, exit codes and JSON fetchloom reads and writes, and the Python and R helpers.
 
-fetchloom prints this page's address from `--help`, to point at the helpers. **The Python and R helpers are on [Python and R](python-and-r.md).** Install them with `pip install fetchloom` and, for R, `remotes::install_github("nikhil-yn-aix/fetchloom", subdir = "r")`.
-
 | Page | What it lists |
 |---|---|
 | [Python and R](python-and-r.md) | The helpers' functions, keywords, return values and errors |

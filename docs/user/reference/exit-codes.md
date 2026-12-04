@@ -22,10 +22,10 @@ Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is 
 
 | Kind | What to do |
 |---|---|
-| `unconfirmed` | A question got no yes. Check the download's size and pass `--yes` if you approve. After a git merge, choose a side with `lock --ours <name>` or `--theirs <name>`; `--yes` never does. |
+| `unconfirmed` | A question got no yes. Check the download's size and pass `--yes` if you approve. |
 | `lock.outdated` | `data.lock` is behind `data.toml`. Run `fetchloom lock` on purpose and commit the result. |
 | `source.changed` | `audit --check` found a newer version or a changed title, license or access. Read what changed, then `fetchloom lock --upgrade <name>` pins it. |
-| `data.not_ready` | `sync --strict` or `status --check` found data that isn't ready, or `audit --check` found a pinned file no site serves. The details summarize what's wrong and name up to 20 of them; with `--json`, the `result` lists every one. |
+| `data.not_ready` | `sync --strict` or `status --check` found data that isn't ready, or `audit --check` found a pinned file no site serves. |
 | `usage` | The command line is wrong, or a setting holds a bad value. The error names which. |
 | `reference.invalid` | The link or id can't be read. Check how it is written in [sources](sources.md). |
 | `reference.unresolved` | The data site has nothing under that name, or none you can see. Check the name and your account. |
@@ -36,20 +36,26 @@ Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is 
 | `network.status` | The server answered with an error status. Check the link in a browser. |
 | `network.rate_limited` | The site asked for a wait longer than fetchloom keeps. Run the same command again later. |
 | `offline.missing` | The run needs something this machine lacks while `--offline` is on. Prepare it online. |
-| `integrity.mismatch` | Bytes differ from the pin, or `cache verify` found a changed file. Don't repin by reflex: get the right bytes from a mirror, and use `lock --upgrade` only if the other bytes are what you want. |
+| `integrity.mismatch` | Bytes differ from the pin, or `cache verify` found a changed file. Don't repin by reflex. |
 | `auth.required` | Sign in with `fetchloom auth login <account>`, or accept the data's terms on the site. |
 | `local.io` | The disk or permissions said no. Check free space, permissions and files held open. |
 | `local.not_empty` | A folder or file is in the way. Choose another `get --dir` or `-o`, or add `--force` to replace a file. For `push`, name an empty folder. |
 | `project.not_found` | No `data.toml` here or above. Go into the project, use `-C <folder>`, or start one with `add`. |
 | `project.invalid` | `data.toml`, `data.lock` or a project folder is wrong. Fix it, or restore it from git. |
 | `project.changed` | `data.toml` or `data.lock` changed while the command ran, so it wrote neither. Run it again. |
-| `interrupted` | You pressed Ctrl-C, or a scheduler sent SIGTERM. Run it again; downloads resume. |
+| `interrupted` | You pressed Ctrl-C, or a scheduler sent SIGTERM. On Windows, Ctrl-Break and closing the console window count too. Run it again; downloads resume. |
+
+Three of these need more than a line:
+
+- `unconfirmed` after a git merge: choose a side with `lock --ours <name>` or `--theirs <name>`. `--yes` never does.
+- `data.not_ready`: the details summarize what's wrong and name up to 20 files. With `--json`, the `result` lists every one.
+- `integrity.mismatch`: get the right bytes from a mirror, and use `lock --upgrade` only if the other bytes are what you want.
 
 ## Good to know
 
 - `status` and `sync` exit 0 even when they find differences or keep an edited file. [Scripts and CI](../guides/scripts-and-ci.md#fail-when-the-data-isnt-ready) shows the flags that turn that into exit 1.
 - `cache verify` exits 30 when it finds changed bytes, even if some paths were also unreadable. It exits 50 only when unreadable paths are all it found, so check both `changed` and `unreadable`. `cache gc` exits 50 if any removal fails.
-- A person who cancels a question, or presses Ctrl-C, sees a `Cancelled` or `Stopped` line, not `error:`.
+- A person who cancels a question, or presses Ctrl-C, sees a `Cancelled` or `Stopped` line, not `error:`. On Windows, Ctrl-Break and closing the console window stop a run the same way: the `Stopped` line, exit 130, and with `--json` an `interrupted` document. Windows ends the run about five seconds after its window closes, so a stop that needs longer than that is cut short.
 
 ## Where next
 

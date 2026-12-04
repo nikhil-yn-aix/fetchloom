@@ -19,6 +19,12 @@ import native
 BUILD = ("import os, sys\nfrom pathlib import Path\nif 'lock' in sys.argv:\n    Path('data.lock').write_text('version = 1\\n')\n"
          "cache = Path(os.environ['FETCHLOOM_CACHE'])\ncache.mkdir(parents=True, exist_ok=True)\n(cache / 'objects').write_text('')\n")
 
+# refuses a data.toml url whose origin FETCHLOOM_ALLOWED_ORIGINS does not list, as fetchloom does for private addresses
+REFUSE_UNLISTED = ("import re\ntext = Path('data.toml').read_text()\n"
+                   "for origin in re.findall(r'https?://[^/\"]+', text):\n"
+                   "    if origin not in os.environ.get('FETCHLOOM_ALLOWED_ORIGINS', '').split(','):\n"
+                   "        print('will not follow ' + origin, file=sys.stderr)\n        sys.exit(10)\n")
+
 
 class FixtureTests(unittest.TestCase):
     def test_files_are_deterministic_and_rebuilt_only_when_the_spec_changes(self):
@@ -158,18 +164,23 @@ class RoundTests(unittest.TestCase):
 
     def test_the_environment_names_the_cache_and_leaves_colour_to_fetchloom(self):
         with mock.patch.dict(os.environ, {"NO_COLOR": "1", "FETCHLOOM_CACHE": "/home/me/.cache", "LANG": "C.UTF-8"}):
-            env = native.environment(self.root / "cache")
+            env = native.environment(self.root / "cache", "http://127.0.0.1:4321")
         self.assertEqual((env["FETCHLOOM_CACHE"], env["LANG"], "NO_COLOR" in env), (str(self.root / "cache"), "C.UTF-8", False))
+
+    def test_the_environment_allows_the_servers_own_origin_and_replaces_one_from_the_shell(self):
+        with mock.patch.dict(os.environ, {"FETCHLOOM_ALLOWED_ORIGINS": "http://10.0.0.5:9000"}):
+            env = native.environment(self.root / "cache", "http://127.0.0.1:4321")
+        self.assertEqual(env["FETCHLOOM_ALLOWED_ORIGINS"], "http://127.0.0.1:4321")
 
     def test_each_build_locks_once_and_each_round_starts_from_an_empty_cache(self):
         runs = self.root / "runs.txt"
         counted = build(self.root / "fetchloom", BUILD + f"with open({str(runs)!r}, 'a') as runs:\n    runs.write(' '.join(sys.argv[1:]) + '\\n')\n")
-        template = native.prepare(counted, "baseline", "small", "[datasets.f00000]\n", self.root / "work")
-        self.assertEqual(native.prepare(counted, "baseline", "small", "[datasets.f00000]\n", self.root / "work"), template)
+        template = native.prepare(counted, "baseline", "small", "[datasets.f00000]\n", self.root / "work", "http://127.0.0.1:1")
+        self.assertEqual(native.prepare(counted, "baseline", "small", "[datasets.f00000]\n", self.root / "work", "http://127.0.0.1:1"), template)
         self.assertEqual(runs.read_text(), "-q --yes lock\n")
         self.assertEqual(sorted(path.name for path in template.iterdir()), ["data.lock", "data.toml"])
         self.assertEqual(list((self.root / "work/lock-cache").iterdir()), [])
-        times = native.measure_round(counted, template, self.root / "work/run")
+        times = native.measure_round(counted, template, self.root / "work/run", "http://127.0.0.1:1")
         self.assertEqual(list(times), ["cold", "warm", "settled", "path"])
         self.assertEqual(runs.read_text().splitlines()[1:], ["-q --yes sync", "-q --yes sync", "-q --yes sync", "-q path f00000"])
         self.assertEqual(list((self.root / "work/run").iterdir()), [])
@@ -193,6 +204,14 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(shown.getvalue(), table)
         self.assertEqual(table.splitlines()[:2], ["scenario | step | baseline s | candidate s | candidate/baseline | 95% interval, or bootstrap spread | verdict",
                                                   "--- | --- | ---: | ---: | ---: | --- | ---"])
+
+    def test_the_command_runs_against_a_build_that_refuses_private_origins_it_was_not_given(self):
+        picky = build(self.root / "picky", BUILD + REFUSE_UNLISTED)
+        shown = io.StringIO()
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(shown):
+            code = native.main(["--baseline", str(picky), "--candidate", str(picky), "--root", str(self.root / "bench"),
+                                "--scenarios", "large", "--large-mib", "1", "--rounds", "1"])
+        self.assertEqual(code, 0)
 
     def test_the_command_refuses_unknown_scenarios_and_sizes_that_are_not_positive(self):
         for given in (["--scenarios", "huge"], ["--rounds", "0"], ["--large-mib", "0"]):

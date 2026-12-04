@@ -32,6 +32,7 @@ $ fetchloom settings unset timeout
 - A value fetchloom would refuse isn't written. The error names the range or form it takes, and nothing is saved.
 - A list, such as `mirrors`, takes several values separated by spaces or commas. They replace the whole list.
 - A relative folder is taken from where you run `set`.
+- On Windows, a `cache` folder outside your profile warns with `cache.foreign` while its permissions let other users change it. [Platforms](../guides/platforms.md#windows) shows how to make one private.
 - `threads`, `split` and `accessible` show `variable only`: they have no settings-file key.
 - `--no-config` leaves the file unread for one run. Comments and other settings in the file stay when you `set` or `unset`.
 - Settings are per user, not per project. A project can't carry them in `data.toml`.

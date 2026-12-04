@@ -91,7 +91,7 @@ def export_agents(root, site):
     shutil.copytree(root / "skills", site / "skills", dirs_exist_ok=True)
     llms = re.sub(r"\[([^\]]*)\]\(([^)\s]+)\)", relink,
                   (root / "llms.txt").read_text(encoding="utf-8"))
-    llms = llms.rstrip("\n") + "\n\n## optional\n\n- [full user guide](llms-full.txt): every user guide page in one file\n"
+    llms = llms.rstrip("\n") + "\n\n## Optional\n\n- [full user guide](llms-full.txt): every user guide page in one file\n"
     (site / "llms.txt").write_text(llms, encoding="utf-8")
     pages = re.findall(r"\]\((user/[^)\s]+\.md)\)", (root / "docs/SUMMARY.md").read_text(encoding="utf-8"))
     if not pages:
@@ -464,11 +464,54 @@ def color_transcripts(site):
             page.write_text(colored, encoding="utf-8")
 
 
+# a text block as the site serves it, after its transcript colors: a session, or fetchloom's output
+TEXT_BLOCK = re.compile(r'<div class="(?P<classes>language-text highlight[^"]*)"><pre><span></span><code>(?P<body>.*?)</code></pre></div>', re.S)
+PROMPT = re.compile(r"(?:\$|PS>) ")
+# in a sentence, a command or flag this short keeps to one line
+SHORT_CODE = re.compile(r"(?<!<span></span>)<code>([^<]{1,30})</code>")
+
+
+def copy_commands(page):
+    """``page``'s text blocks marked for the copy button, which copies what a reader types.
+
+    a block that shows a session copies its commands, without their prompt. a block of output alone
+    has nothing to copy and loses its button.
+    """
+    def block(match):
+        shown = html.unescape(re.sub(r"<[^>]+>", "", match["body"]))
+        typed = [line[len(prompt[0]):] for line in shown.split("\n") if (prompt := PROMPT.match(line))]
+        if typed:
+            copy = html.escape("\n".join(typed), quote=True).replace("\n", "&#10;")
+            return match[0].replace(f'<div class="{match["classes"]}">', f'<div class="{match["classes"]}" data-copy="{copy}">', 1)
+        return match[0].replace(match["classes"], match["classes"] + " fl-output", 1)
+    return TEXT_BLOCK.sub(block, page)
+
+
+def mark_pages(site):
+    """every page with its text blocks marked for copying and its short inline code marked to stay whole."""
+    for page in site.rglob("*.html"):
+        text = page.read_text(encoding="utf-8")
+        marked = SHORT_CODE.sub(r'<code class="fl-whole">\1</code>', copy_commands(text))
+        if marked != text:
+            page.write_text(marked, encoding="utf-8")
+
+
+def trim_search(site):
+    """drop the "Where next" sections from the search index, which match any word the pages before them
+    were about and outrank the page that explains it."""
+    path = site / "search.json"
+    index = json.loads(path.read_text(encoding="utf-8"))
+    index["items"] = [item for item in index["items"] if not item["location"].endswith("#where-next")]
+    path.write_text(json.dumps(index, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+
 def main():
     shutil.rmtree(SITE, ignore_errors=True)
     subprocess.run([sys.executable, "-m", "zensical", "build", "--clean", "--strict"], cwd=ROOT, check=True)
     add_home(ROOT, SITE)
     color_transcripts(SITE)
+    mark_pages(SITE)
+    trim_search(SITE)
     add_pin(ROOT, SITE)
     add_icons(ROOT, SITE)
     add_head(ROOT, SITE)

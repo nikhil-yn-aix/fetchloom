@@ -2,7 +2,7 @@
 
 This page lists each optimization: what it does, why it's there, and what it costs. It ends with how to measure a change, so a speed claim comes with evidence.
 
-Spots marked `<!-- number from the benchmark -->` wait for the 0.1.0 benchmark run. The generated results are in [Benchmarks](benchmarks.md), and [Method](method.md) explains how the benchmark is built and why its numbers can be believed. A few facts below come from comments in the code, and each names the file.
+Each entry gives its reason and its cost. The measured gains come from the 0.1.0 benchmark run, and they go into [Benchmarks](benchmarks.md). [How the benchmark works](method.md) explains how it is built and why its numbers can be believed. A few facts below come from comments in the code, and each names the file.
 
 ## The ground rules
 
@@ -29,7 +29,7 @@ Spots marked `<!-- number from the benchmark -->` wait for the 0.1.0 benchmark r
 
 **Hash buffers sized to the file, starting at a page.** A buffer up to 1 MiB, never more than the file needs. *Why:* zeroing 1 MiB for every small file cost more than hashing it, and a buffer that begins a page-plus-16 bytes in made kernel copies slow on some CPUs. *Cost:* a small buffer helper (`digest.rs`). <!-- number from the benchmark -->
 
-**Several connections per host, and splitting a slow file.** Four to a host and eight in all by default; a slow large file splits across streams. *Why:* one connection queues every body behind the slowest on a lossy link; extra connections only add overhead on a fast one, so splitting waits for proof of slowness. The comment on `SLOW` in `src/net/download/split.rs` records one case each way: a live server at 5.6 MB/s finished a third later when split, while a lossy 0.25 MB/s link finished in half the time. *Cost:* connections the host sees, a few seconds on one stream first, and a retry rule when parts disagree. [Network](../network.md#splitting) has the mechanism. <!-- number from the benchmark -->
+**Several connections per host, and splitting a slow file.** A few to a host and more in all ([environment](../../user/reference/environment.md) has the defaults); a slow large file splits across streams. *Why:* one connection queues every body behind the slowest on a lossy link; extra connections only add overhead on a fast one, so splitting waits for proof of slowness. The comment on `SLOW` in `src/net/download/split.rs` records one case each way: a live server at 5.6 MB/s finished a third later when split, while a lossy 0.25 MB/s link finished in half the time. *Cost:* connections the host sees, a few seconds on one stream first, and a retry rule when parts disagree. [Network](../network.md#splitting) has the mechanism. <!-- number from the benchmark -->
 
 **No closing resume record for a small download.** A download of 1 MiB or less from its first byte skips it. *Why:* it finishes before the record would help. *Cost:* it still checkpoints if it turns out slow. <!-- number from the benchmark -->
 
@@ -37,11 +37,11 @@ Spots marked `<!-- number from the benchmark -->` wait for the 0.1.0 benchmark r
 
 ## Bytes to disk
 
-**Batched flushing.** More than 64 downloads on Linux publish in groups with one `syncfs`. *Why:* a flush per file costs more than downloading ten thousand small ones. *Cost:* complexity, and unnamed partials lost on a power cut. [Cache and placement](../cache-and-placement.md#flushing-a-thousand-small-files) explains it. <!-- number from the benchmark -->
+**Batched flushing.** More than `MOST_FLUSHED_ALONE` downloads on Linux publish in groups with one `syncfs`. *Why:* a flush per file costs more than downloading ten thousand small ones. *Cost:* complexity, and unnamed partials lost on a power cut. [Cache internals](../cache-and-placement.md#flushing-a-thousand-small-files) explains it. <!-- number from the benchmark -->
 
 **Start write-back early.** On Linux the disk is asked to begin writing each 8 MiB a download has written (`WRITEBACK_STEP` in `src/cache/partial.rs`), unless those bytes took more than 10 s to arrive. *Why:* a big download that waited for the closing flush to start writing made the end of every run slow. *Cost:* advice only; the closing flush still decides durability. <!-- number from the benchmark -->
 
-**Place by reflink, hardlink, then copy.** The cheapest way that works. *Why:* ten projects share one cached file at no bytes. *Cost:* hardlinks need sealing and damage marks to catch edits through them. A `Placer` remembers what a disk refused. <!-- number from the benchmark -->
+**Place by reflink, hardlink, then copy.** The cheapest way that works, in the order [cache and placement](../cache-and-placement.md#placing) gives. *Why:* ten projects share one cached file at no bytes. *Cost:* hardlinks need sealing and damage marks to catch edits through them. A `Placer` remembers what a disk refused. <!-- number from the benchmark -->
 
 **Byte-aware verification workers.** Verification threads are sized by bytes as well as file count, so a few huge files don't leave CPUs idle. *Cost:* more scheduling code. <!-- number from the benchmark -->
 
@@ -57,7 +57,7 @@ Each archive gets its own writer threads that hash and write members while the r
 
 **inflate with runtime CPU detection.** The `flate2` entry in `Cargo.toml` notes that without `runtime_detection`, every gzip and zip member took a third longer to inflate. *Cost:* a build feature.
 
-**Memory levels.** The `resources` setting picks `lean` (two downloads, a smaller buffer budget), `default`, or `max` (more connections). *Why:* a laptop, a cluster node and a workstation don't spend alike. *Cost:* more combinations to test.
+**Memory levels.** The `resources` setting picks how much a run spends; [environment](../../user/reference/environment.md) says what each level means. *Why:* a laptop, a cluster node and a workstation don't spend alike. *Cost:* more combinations to test.
 
 ## How to measure
 
@@ -89,4 +89,4 @@ Use a fresh `--root` for each run, never a shared cache, and close other heavy w
 
 ## Where next
 
-[Method](method.md) explains how the lab is built and why its numbers can be trusted. [Benchmarks](benchmarks.md) has the results. [Network](../network.md) and [Cache and placement](../cache-and-placement.md) have the mechanisms.
+[How the benchmark works](method.md) explains how the lab is built and why its numbers can be trusted. [Benchmarks](benchmarks.md) has the results. [Network](../network.md) and [Cache internals](../cache-and-placement.md) have the mechanisms.

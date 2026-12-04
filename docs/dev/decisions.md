@@ -1,6 +1,6 @@
 # Decisions
 
-These are the choices a newcomer asks about first, each with a concrete case, the reason, what it costs, and what would make us look again. The headings are stable: other pages link to them, and a decision that is replaced stays here with a link to its successor.
+These are the choices a newcomer asks about first, each with a concrete case, the reason, what it costs, and what would make us look again. The headings are stable: other pages link to them, and a decision that is replaced stays here, with a line under its heading that reads `Replaced by` and links its successor.
 
 - Data: [identity by SHA-256](#files-are-identified-by-sha-256-and-size), [three files](#the-wish-the-finding-and-the-local-facts-are-three-files), [resolve only what drifted](#resolve-only-what-drifted), [archive trees](#an-archive-is-pinned-by-one-tree-hash), [exclude in data.toml](#exclude-is-a-pattern-in-datatoml-not-a-deletion)
 - Disk: [placing order](#place-by-reflink-then-hardlink-then-copy), [no-clobber publishing](#publish-by-a-name-that-refuses-a-taken-name), [birth-time dating](#date-each-object-by-its-birth), [batched flushing](#flush-a-group-of-small-files-once), [keep your edit](#keep-an-edited-file-and-move-it-aside-before-replacing)
@@ -27,7 +27,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Cost.** Three files to explain, and `.fetchloom/state` can be lost. It's treated as observations: missing state is recovered by hashing, while a broken pin can't be guessed.
 
-**Revisit if.** The state file's cost shows up as a real support burden.
+**Revisit if.** Lost or broken state shows up in more than a few bug reports.
 
 ## Resolve only what drifted
 
@@ -37,7 +37,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Cost.** The spec's inputs are a contract. Add an input that decides what is downloaded and old locks resolve again.
 
-**Revisit if.** A `data.toml` key that changes what is fetched appears. It must join the spec in the same change.
+**Revisit if.** A new `data.toml` key changes what is fetched. That key joins the spec in the same change.
 
 ## An archive is pinned by one tree hash
 
@@ -63,7 +63,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** Ten projects use the same 20 GB dataset. Ten copies cost 200 GB.
 
-**Choice.** Try a reflink (shares blocks until one side changes: safe), then a hardlink (a second name: free, but an in-place edit reaches the cache), then a copy. `Placer` remembers what a disk refused. Symlinks are never used: they dangle after gc and Windows needs privilege for them. Hardlinks are skipped for writable placements, in folders a sync client owns, and on volumes that can't remove a read-only file.
+**Choice.** Try a reflink (shares blocks until one side changes: safe), then a hardlink (a second name: free, but an in-place edit reaches the cache), then a copy. [Cache internals](cache-and-placement.md#placing) gives the one exception, for Windows. `Placer` remembers what a disk refused. Symlinks are never used: they dangle after gc and Windows needs privilege for them. Hardlinks are skipped for writable placements, in folders a sync client owns, and on volumes that can't remove a read-only file.
 
 **Cost.** On FAT and across drives, a copy. Hardlinks need sealing and `changed/` marks to catch edits through them.
 
@@ -93,7 +93,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** Ten thousand 4 KiB files. An `fsync` each costs more than the download.
 
-**Choice.** For a run of more than 64 downloads on Linux, finished files wait under their partial names and one `syncfs` flushes each group, then they take their names. Up to 64, each flushes alone. [Cache and placement](cache-and-placement.md#flushing-a-thousand-small-files) has the numbers.
+**Choice.** For a run of more than `MOST_FLUSHED_ALONE` downloads on Linux, finished files wait under their partial names and one `syncfs` flushes each group, then they take their names. Up to that many, each flushes alone. [Cache internals](cache-and-placement.md#flushing-a-thousand-small-files) has the numbers.
 
 **Cost.** Complexity in `src/cache/deferred.rs`, and a power cut loses unnamed partials.
 
@@ -107,7 +107,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Cost.** Hidden `.old` names can linger if a run is killed twice. The next sync moves them back.
 
-**Revisit if.** Users want an automatic backup instead.
+**Revisit if.** People report losing an edit that `--force` moved aside, or ask for a backup folder.
 
 ## Split a download only after it proves slow
 
@@ -123,7 +123,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** Your wifi drops for 40 seconds mid-download. Five retries burn in seconds and the download fails.
 
-**Choice.** A try that failed for a reason *this machine* gave, while no host has answered, doesn't spend a try. The request waits, up to 5 minutes for a person and 30 s for a script. [Network](network.md#when-the-network-goes-away) has the rest.
+**Choice.** A try that failed for a reason *this machine* gave, while no host has answered, doesn't spend a try. The request waits, longer for a person at a terminal than for a script. [Network](network.md#when-the-network-goes-away) has the rest.
 
 **Cost.** A real long outage delays failure by minutes at a terminal.
 
@@ -197,7 +197,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Cost.** Everything printable has to pick a stream.
 
-**Revisit if.** Never lightly; scripts depend on it.
+**Revisit if.** A command has to print a second thing on stdout. That is a `schema` bump, and [Stability](../user/stability.md) says what one promises.
 
 ## Stable error kinds and a fix that can't hurt
 
@@ -233,11 +233,11 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** Private S3 buckets need request signing, and the AWS SDK brings its own HTTP stack and many crates.
 
-**Choice.** About a hundred lines of AWS signature v4 on `hmac` and `sha2`, tested against AWS's published examples. When no variable or profile gives keys, it asks the AWS CLI (`aws configure export-credentials`), so the CLI's own sign-in rules apply.
+**Choice.** A small signer of AWS signature v4 (`src/net/sign.rs`) on `hmac` and `sha2`, tested against AWS's published examples. When no variable or profile gives keys, it asks the AWS CLI (`aws configure export-credentials`), so the CLI's own sign-in rules apply.
 
 **Cost.** We own the signing code and its edge cases.
 
-**Revisit if.** An SDK appears that's light and fits the dependency policy.
+**Revisit if.** An SDK appears that's light and passes cargo-deny's allow list (`.config/deny.toml`).
 
 ## Releases start as drafts
 
@@ -251,4 +251,4 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 ## Where next
 
-[Architecture](architecture.md) shows the rules in the code's flow. [Security](security.md) and [Cache and placement](cache-and-placement.md) carry the reasoning at length. [Testing and releasing](testing-and-releasing.md) has the release steps.
+[Architecture](architecture.md) shows the rules in the code's flow. [Security](security.md) and [Cache internals](cache-and-placement.md) carry the reasoning at length. [Testing and releasing](testing-and-releasing.md) has the release steps.

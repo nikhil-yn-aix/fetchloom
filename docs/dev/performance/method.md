@@ -1,4 +1,4 @@
-# How the benchmark is designed
+# How the benchmark works
 
 This page explains what the benchmark in `bench/` measures, the rules that keep it fair, and why each rule is there. To run it, use [bench/README.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md). The results are in [Benchmarks](benchmarks.md).
 
@@ -76,7 +76,7 @@ Each measured run, and every process it starts, lives in its own cgroup v2 under
 
 ## Variants and ab.py
 
-Two *builds* mean two compiles and a machine that changed between them. Instead, one experiment build carries runtime switches (`FETCHLOOM_EXP_*`), and the lab runs its variants side by side:
+Two *builds* mean two compiles and a machine that changed between them. Instead, one *experiment build* carries runtime switches, and the lab runs its variants side by side. An experiment build is your branch plus a temporary patch that reads a variable named `FETCHLOOM_EXP_<NAME>` to turn your change on. Never commit the reads. Build it with `cargo build --release`, and give the binary to `--fetchloom`:
 
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --only-tools fetchloom --rounds 10 \

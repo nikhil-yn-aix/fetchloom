@@ -14,7 +14,7 @@ This page covers the test layout, how to run the narrowest test, what each CI la
 | `python/test_*.py`, `bench/test_*.py` | The Python helper, release and site scripts, the benchmark harness | `python3 -m unittest discover -s python` (and `-s bench`) |
 | Fuzz properties (bolero) | Parsers never panic | `cargo test --locked --lib fuzz_` |
 
-Put a test at the lowest layer that shows the behavior. Use a CLI scenario when the exit status, files left on disk or recovery across commands is part of the contract. Tests never call `env::set_var`: they read settings once into a field the test sets, or set a variable on the child `Command`. They assert decisions on fixed inputs and *work counters* (requests, downloads, copies), never wall-clock time, so a slow runner can't fail one.
+Put a test at the lowest layer that shows the behavior. Use a CLI scenario when the exit status, files left on disk or recovery across commands is part of the contract. Tests never call `env::set_var`: they read settings once into a field the test sets, or set a variable on the child `Command`, because a variable set in one test leaks into the tests that run beside it. They assert decisions on fixed inputs and *work counters* (requests, downloads, copies), never wall-clock time, so a slow runner can't fail one.
 
 ### The narrowest test
 
@@ -26,7 +26,7 @@ Debug builds read `FETCHLOOM_TEST_*` variables so a CLI test can stand a local s
 
 ### Snapshots and the manual page
 
-Run the owning test first and read the diff, then `cargo insta review`. Never accept a changed snapshot just to make a test pass. The manual page `docs/man/fetchloom.1` is rendered from the command line's definition and compared by a test. After changing options or a one-line summary, write it again with `FETCHLOOM_TEST_WRITE_MANUAL=1 cargo test --locked --lib manual`.
+Run the owning test first and read the diff, then `cargo insta review` ([cargo-insta](https://insta.rs/docs/cli/), installed with `cargo install cargo-insta --locked`). Never accept a changed snapshot just to make a test pass. The manual page `docs/man/fetchloom.1` is rendered from the command line's definition and compared by a test. After changing options or a one-line summary, write it again with `FETCHLOOM_TEST_WRITE_MANUAL=1 cargo test --locked --lib manual`.
 
 ## The full gate
 
@@ -40,7 +40,7 @@ Run the owning test first and read the diff, then `cargo insta review`. Never ac
 |---|---|
 | `quality` | rustfmt, cargo-deny, zizmor, cargo-machete, typos, ruff, ShellCheck, PSScriptAnalyzer, `python3 -m unittest discover -s bench` |
 | `clippy` | The two clippy commands of the [gate](README.md#the-full-gate), on Linux and Windows (release only on Linux) |
-| `test` | The suite through nextest on Ubuntu x86_64 and arm64, Windows arm64 and macOS arm64, with rustdoc and the Python tests |
+| `test` | The suite through [cargo-nextest](https://nexte.st) on four systems, with rustdoc and the Python tests |
 | `windows` | The same on Windows x86_64 (NTFS) |
 | `macos-fs`, `windows-fs` | The disk-touching tests again on HFS+ and exFAT (macOS), ReFS, exFAT and FAT32 (Windows) |
 | `snapshots` | Every committed snapshot is used and none is pending |
@@ -48,7 +48,7 @@ Run the owning test first and read the diff, then `cargo insta review`. Never ac
 | `artifacts` | Builds the six packaged targets and runs the installed-artifact journeys |
 | `action`, `r` | `action.yml` on three systems; `R CMD check` for `r/` |
 
-nextest runs a failing test once more and still reports a pass-on-retry as failed (`flaky-result = "fail"`). A test is killed after 180 s: a hang guard, not a speed assertion. `python/ci_tests.py` proves nextest ran exactly the tests Cargo lists. The weekly lanes (`deep.yml` on Tuesdays: coverage, fuzzing, links, workflow audits, mutation tests; `live.yml` on Mondays) are outside the required result.
+[cargo-nextest](https://nexte.st) is a test runner; `cargo test` runs the same tests. The `test` lane covers Ubuntu x86_64 and arm64, Windows arm64 and macOS arm64. It runs a failing test once more and still reports a pass-on-retry as failed (`flaky-result = "fail"`). A test that runs for six 30-second periods is killed (`slow-timeout` in `.config/nextest.toml`): a hang guard, not a speed assertion. `python/ci_tests.py` proves nextest ran exactly the tests Cargo lists. The weekly lanes (`deep.yml` on Tuesdays: coverage, fuzzing, links, workflow audits, mutation tests; `live.yml` on Mondays) are outside the required result.
 
 ## Filesystems
 
@@ -106,16 +106,17 @@ Most use no credentials; the few that do skip and say so without them. `live.yml
 `Cargo.toml` owns the version. A tag `vX.Y.Z` starts `.github/workflows/release.yml`, which rejects a tag that disagrees with Cargo.
 
 1. **Prepare.** Set the Cargo version and refresh `Cargo.lock`. Update the install text and CHANGELOG in the same commit, since PyPI and crates.io freeze README.md as each version's description. Wait for `ci` on that commit.
-2. **Tag.** `git tag v0.1.0 && git push origin v0.1.0`.
+2. **Tag.** `git tag vX.Y.Z && git push origin vX.Y.Z`, with the version `Cargo.toml` holds.
 3. **Build.** The reusable `artifacts.yml` builds six targets (Linux, Windows and macOS, on x86_64 and arm64), runs the installed-artifact journeys, and checks linkage. Then `attest` writes `SHA256SUMS` and a build-provenance attestation. `release` creates a **draft** GitHub release with every file.
 4. **Check the draft.** Download every file, check the sums, and check that `release.yml` built each from the tag on a GitHub-hosted runner:
 
     ```sh
-    gh release download v0.1.0 --repo nikhil-yn-aix/fetchloom --dir check
+    version=0.1.0
+    gh release download "v$version" --repo nikhil-yn-aix/fetchloom --dir check
     (cd check && sha256sum --check SHA256SUMS)
     for file in check/*; do
         [ "$file" = check/SHA256SUMS ] && continue
-        gh attestation verify "$file" --repo nikhil-yn-aix/fetchloom --source-ref refs/tags/v0.1.0 \
+        gh attestation verify "$file" --repo nikhil-yn-aix/fetchloom --source-ref refs/tags/v$version \
             --signer-workflow nikhil-yn-aix/fetchloom/.github/workflows/release.yml --deny-self-hosted-runners ||
             echo "not verified: $file"
     done
@@ -123,7 +124,7 @@ Most use no credentials; the few that do skip and say so without them. `live.yml
 
     Every file but `SHA256SUMS` must verify. It has no attestation of its own, since the attestation names each file it lists.
 5. **Publish the draft.** Installers' `latest` URLs begin serving it. `publish.yml` and `pages.yml` start.
-6. **Verify.** In a clean environment, install with `pip install fetchloom==0.1.0`, `cargo install fetchloom`, and both installers, and run `--version`.
+6. **Verify.** In a clean environment, install with `pip install fetchloom==X.Y.Z`, `cargo install fetchloom`, and both installers, and run `--version`.
 7. **Winget.** Submit the Windows zips with `wingetcreate`.
 
 To rehearse without a tag, dispatch `release.yml` against a branch. Only the read-only artifact workflow runs.

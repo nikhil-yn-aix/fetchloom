@@ -2,9 +2,9 @@
 
 [![ci](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml?query=branch%3Amain) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE)
 
-fetchloom is uv for research data. It records the exact files a project needs, and puts the same bytes in place on every machine that clones it.
+fetchloom is uv for research data. Put plainly, it keeps a receipt of exactly which data files your project used, and puts those same files in place on every machine that clones it.
 
-Say you have a lockfile for your Python packages. This is that, for datasets. `data.toml` lists the datasets you want. `data.lock` records what fetchloom found when it looked: for every file, its size and a checksum. Once downloaded, that is its SHA-256, a fingerprint of the file's bytes. One shared cache keeps each file once, however many projects use it. It was built for home connections too: a download that dies at 90% picks up where it stopped.
+`data.toml` lists the datasets you want. `data.lock` is the receipt: what fetchloom found when it looked, and for every file its size and a checksum. Once downloaded, that is its SHA-256, a fingerprint of the file's bytes. (If you know a lockfile for Python packages, this is that, for datasets.) One shared cache keeps each file once, however many projects use it. It was built for home connections too: a download that dies at 90% picks up where it stopped.
 
 ## An example
 

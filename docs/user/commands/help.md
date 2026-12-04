@@ -29,6 +29,7 @@ it works like a kitchen:
 ## Gotchas
 
 - `-h` after a command prints the common part, and `--help` prints all of it, global options included. `fetchloom help <command>` gives the long form.
+- `/?`, `/h` and `/help` work as `--help`, in any letter case, the way Windows programs take them. After a `--` they are plain words, so `fetchloom add -- /?` names a path.
 - `fetchloom help --json` describes every command and option as data, for tools that build on fetchloom. A text topic with `--json` returns its text in the result.
 - Each command's `--help` ends with a link to its page in these docs, and with what the command writes on disk.
 - Typing `fetchloom` alone in a folder with a project shows its status. Elsewhere it prints a short welcome that says how to start one.

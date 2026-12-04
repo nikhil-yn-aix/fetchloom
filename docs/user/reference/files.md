@@ -22,18 +22,22 @@ copy = true
 
 | Key | Meaning | Default |
 |---|---|---|
-| `required_version` | The fetchloom versions the project works with, as `">=0.1.0"` or `">=0.2, <0.4"`. A fetchloom outside it stops with `project.invalid` and says how to update. It is read before every other key | Any |
+| `required_version` | The fetchloom versions the project works with, as `">=0.1.0"`. Read before every other key | Any |
 | `project.data_dir` | The data folder, inside the project, with `/` between folders | `"data"` |
 | `ref` | The reference: a link, a DOI, an id, `list:` and a list, or `"local"`. See [sources](sources.md) | Required |
 | `select` | A pattern, or an array of them. Keep only files that match | All files |
 | `exclude` | A pattern, or an array of them. Leave out files that match | None |
 | `extract` | Unpack archives: zip, tar and 7z. A rar stays packed | `true` |
 | `decompress` | Place a single `.gz`, `.bz2`, `.xz` or `.zst` file decompressed | `false` |
-| `members` | Tables that keep or leave out files inside one archive, as `[datasets.pets.members."pets.zip"]` with `select` and `exclude`. A key with `*`, `?` or `[` covers every archive it matches | None |
+| `members` | Tables that keep or leave out files inside one archive | None |
 | `web_page` | Keep the web page a link answers with as the data. Otherwise a page where a file was expected is refused | `false` |
 | `copy` | Place writable copies, not read-only links. Turning it off makes unchanged copies read-only links again; files you edited stay | `false` |
 | `path` | The dataset's folder inside the data folder. `"."` is the data folder itself | The dataset's name |
 | `at` | For an output, the folder of your own files, from the project's top. Only with `ref = "local"` | None |
+
+**`required_version`.** A fetchloom outside the range stops with `project.invalid` and says how to update. A range can have two ends, as `">=0.2, <0.4"`.
+
+**`members`.** A table such as `[datasets.pets.members."pets.zip"]` takes `select` and `exclude` for the files inside that archive. A key with `*`, `?` or `[` covers every archive it matches.
 
 `ref = "local"` marks files imported from your machine, or an output. An import's entry never says where the files were, since that path means nothing on a teammate's machine. An output records its folder as `at`. An output takes no `path`, `extract`, `decompress`, `copy`, `web_page` or `members`.
 
@@ -68,7 +72,7 @@ Datasets are sorted by name and files by path. Hashes are lowercase hex. You sho
 |---|---|
 | `version` | The format: the integer `1` |
 | `name`, `ref` | The entry in `data.toml` |
-| `spec` | `sha256:` plus a hash of `ref`, `select`, `exclude` and `web_page`. While it matches, the entry is kept without asking a data site. `copy`, `path`, `extract` and `decompress` don't change what is downloaded, so they're left out |
+| `spec` | A hash of what decides the download, below |
 | `at` | An output's folder |
 | `extract`, `decompress`, `web_page` | Written only when they differ from the default: `extract = false`, `decompress = true`, `web_page = true` |
 | `resolved` | What the reference named when it was pinned, with the exact version where the site has one |
@@ -78,11 +82,15 @@ Datasets are sorted by name and files by path. Hashes are lowercase hex. You sho
 | `downloaded` | `false` for a dataset `add --no-sync` pinned by what its site states, before any download |
 | `files` | The pinned files |
 
+**`spec`.** `sha256:` plus a hash of `ref`, `select`, `exclude` and `web_page`. While it matches, the entry is kept without asking a data site. `copy`, `path`, `extract` and `decompress` don't change what is downloaded, so they're left out.
+
 A file is `{ path, size, sha256, md5, url, unpacks_to }`. `path` is inside the dataset. `sha256` is always there once a file is downloaded. A dataset pinned by its site's stated checksums, before any download (`downloaded = false`), carries whichever the site gives: `sha256`, `md5` or both, so a file can have `md5` alone. `url` is where it was downloaded, before redirects, and is empty for an import. `unpacks_to` is on an archive and fingerprints the files it unpacks to.
 
 A link in `data.lock` never holds a login or a secret. If one does, the file was edited, and every command stops with `project.invalid`.
 
 **Big datasets.** Above 50,000 files, a dataset keeps its file list in compressed parts under `data.lock.d/`, and `data.lock` names them with `files_in`, `file_count`, `file_bytes` and `files_sha256`. The rule is part of the format, so every machine writes the same lock. Commit `data.lock.d` too. `git commit -a` leaves out files git hasn't seen, so run `git add data.lock.d`.
+
+**A missing lock.** Delete `data.lock` and the next sync writes a new one from `data.toml`, which resolves every dataset again. When a dataset now pins other bytes than the files placed for it, sync warns with `lock.repinned` and says `git checkout data.lock` restores the old pins.
 
 ## The version promise
 

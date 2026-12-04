@@ -78,7 +78,7 @@ class Exports(Folder):
                          "[one](user/one/#heading) [two](user/two/) [guide](user/) [skill](skills/fetchloom/SKILL.md) "
                          f"[code]({blob}src/lib.rs) [chart]({blob}docs/assets/bench/chart.svg) "
                          "[site](https://example.org/a) [mail](mailto:a@b.c)\n\n"
-                         "## optional\n\n- [full user guide](llms-full.txt): every user guide page in one file\n")
+                         "## Optional\n\n- [full user guide](llms-full.txt): every user guide page in one file\n")
         self.assertEqual((site / "llms-full.txt").read_text(encoding="utf-8"),
                          "# fetchloom user guide\n\n"
                          f"every page of the fetchloom user guide in reading order, from {PAGES}user/\n\n"
@@ -92,6 +92,45 @@ class Exports(Folder):
         with self.assertRaisesRegex(ValueError, "docs/SUMMARY.md lists no user guide pages"):
             export_agents(root, site)
         self.assertFalse((site / "llms-full.txt").exists())
+
+
+class Marks(Folder):
+    BLOCK = '<div class="language-text highlight{extra}"><pre><span></span><code>{body}</code></pre></div>'
+
+    def test_a_session_copies_what_is_typed_and_output_alone_copies_nothing(self):
+        session = ('<span class="fl-dim">$</span> <span class="fl-typed">cd a &amp;&amp; echo &quot;x&quot;</span>\n'
+                   '<span class="fl-dim">$</span> <span class="fl-typed">fetchloom sync</span>\n'
+                   '   <span class="fl-done">Synced</span> 1 dataset\n')
+        shown = build_site.copy_commands(self.BLOCK.format(extra=" fl-transcript", body=session))
+        self.assertIn('class="language-text highlight fl-transcript" data-copy="cd a &amp;&amp; echo &quot;x&quot;&#10;fetchloom sync">', shown)
+        self.assertNotIn("fl-output", shown)
+        windows = build_site.copy_commands(self.BLOCK.format(extra="", body="PS&gt; fetchloom completions powershell\nnot a prompt: $ x\n"))
+        self.assertIn('data-copy="fetchloom completions powershell">', windows)
+        output = build_site.copy_commands(self.BLOCK.format(extra=" fl-transcript", body='<span class="fl-fail">error:</span> no data.toml\n'))
+        self.assertEqual(output, self.BLOCK.format(extra=" fl-transcript fl-output", body='<span class="fl-fail">error:</span> no data.toml\n'))
+
+    def test_only_text_blocks_are_marked(self):
+        shell = '<div class="language-sh highlight"><pre><span></span><code>$ not a session\n</code></pre></div>'
+        self.assertEqual(build_site.copy_commands(shell), shell)
+
+    def test_short_code_in_a_sentence_stays_whole_and_long_code_and_blocks_do_not(self):
+        site = self.folder()
+        long = "x" * 31
+        self.write(site / "a/index.html", f"<p>use <code>--strict</code> or <code>{long}</code></p>"
+                                         + self.BLOCK.format(extra="", body="no prompt"))
+        build_site.mark_pages(site)
+        self.assertEqual((site / "a/index.html").read_text(encoding="utf-8"),
+                         f'<p>use <code class="fl-whole">--strict</code> or <code>{long}</code></p>'
+                         + self.BLOCK.format(extra=" fl-output", body="no prompt"))
+
+    def test_where_next_sections_leave_the_search_index(self):
+        site = self.folder()
+        items = [dict(location="user/sync/", title="Sync"), dict(location="user/sync/#where-next", title="Where next"),
+                 dict(location="dev/#next", title="Next")]
+        self.write(site / "search.json", json.dumps(dict(config={}, items=items)))
+        build_site.trim_search(site)
+        kept = json.loads((site / "search.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["location"] for item in kept["items"]], ["user/sync/", "dev/#next"])
 
 
 class Mermaid(Folder):
@@ -330,7 +369,7 @@ class Fonts(unittest.TestCase):
 class Build(unittest.TestCase):
     def test_zensical_builds_the_site_before_the_steps_that_finish_it(self):
         steps = []
-        names = ("add_home", "color_transcripts", "add_pin", "add_icons", "add_head", "add_mermaid", "export_agents")
+        names = ("add_home", "color_transcripts", "mark_pages", "trim_search", "add_pin", "add_icons", "add_head", "add_mermaid", "export_agents")
         with patch.object(build_site.subprocess, "run", side_effect=lambda *a, **k: steps.append("zensical")) as run, \
              patch.object(build_site.shutil, "rmtree", side_effect=lambda *a, **k: steps.append("clean")), \
              contextlib.ExitStack() as stack:

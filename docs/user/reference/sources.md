@@ -58,9 +58,11 @@ Any `https://` or `http://` link works, for one file or for a page fetchloom rec
 | A folder a web server lists, ending in `/` | One dataset of every file in the folder and below. Apache, nginx, lighttpd, Caddy, rclone and Python's `http.server` listings are read |
 | A page where a file was expected | Refused. `web_page = true` (or `--web-page`) keeps the page as the data |
 | A link with a token or a signed query | `add` refuses it, since `data.toml` and `data.lock` would keep and share the secret. Sign in once instead. A one-off `get` can use it |
-| A link to a private network address | Refused unless the server is in `allowed_origins`, or you typed its address in this `add` or `get` command. A project's links and redirects need `allowed_origins` |
+| A link to a private network address | Refused unless the server is in `allowed_origins`, or you typed its address in this `add` or `get`. |
 | `ftp://host/path` | Asked once over https, as `https://host/path`, and taken as that link when it serves |
 | `sftp:` | Refused. Copy the files with sftp or rclone, then `add` the copy |
+
+A project's own links and redirects to a private address need `allowed_origins`; only an address you typed yourself skips it.
 
 NASA Earthdata and PhysioNet links ask for a username and password, which `fetchloom auth login earthdata` and `fetchloom auth login physionet` save in `.netrc`.
 

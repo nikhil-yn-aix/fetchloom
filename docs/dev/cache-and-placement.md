@@ -1,10 +1,10 @@
-# Cache and placement
+# Cache internals
 
 This page follows a verified file from `partial/` to its place in a project: how the cache keeps it, how several runs and machines share one cache, how gc decides what to free, and how `place` puts it where your code reads it.
 
 ## Layout
 
-The cache is one folder (`FETCHLOOM_CACHE`, or the platform's default). `src/cache.rs` starts with the map:
+The cache is one folder (`FETCHLOOM_CACHE`, or the platform's default). The table is the map. The `//!` comment at the top of `src/cache.rs` has a shorter one.
 
 | Folder | Holds |
 |---|---|
@@ -30,7 +30,7 @@ From here the cache is trusted *by name*. `cache verify` rehashes everything and
 
 ### Flushing a thousand small files
 
-A file must be on disk before it takes its name, because later runs trust names. Flushing each of ten thousand small files costs more than downloading them. So for a run of more than 64 downloads on Linux, `Cache::defer_downloads` holds finished files under their partial names, and every 256 files (fewer if the process may hold fewer open) one `syncfs` flushes the group and `publish_downloads` names them. A slow group is published after a second anyway (`publish_due`), so another run isn't kept waiting. A power cut loses unnamed partials, never a named object with missing bytes. Up to 64 downloads flush each file alone, since `syncfs` also waits for every other program's writes on the disk.
+A file must be on disk before it takes its name, because later runs trust names. Flushing each of ten thousand small files costs more than downloading them. So for a run of more than `MOST_FLUSHED_ALONE` downloads on Linux, `Cache::defer_downloads` holds finished files under their partial names, and every `GROUP` files (fewer if the process may hold fewer open) one `syncfs` flushes the group and `publish_downloads` names them. A slow group is published after a second anyway (`publish_due`), so another run isn't kept waiting. A power cut loses unnamed partials, never a named object with missing bytes. Up to `MOST_FLUSHED_ALONE` downloads flush each file alone, since `syncfs` also waits for every other program's writes on the disk.
 
 ## Sharing a cache
 
@@ -48,17 +48,17 @@ Before any download, `fetch::mirrors::fill` looks for each missing pin in the pr
 
 `cache gc` frees what no registered project needs. A project registers after its first sync. gc reads each registered `data.toml` and `data.lock` to find the needed objects, including the archive members a project's `members` tables keep. A project whose manifest is gone is stale and needs nothing. One on a disk that's missing stops gc, since it can't know.
 
-- **A day's grace.** Unneeded objects and partials wait 24 hours (`GRACE`) unless `--now`. A run that finished a download a moment ago isn't racing gc.
+- **A day's grace.** Unneeded objects and partials wait out a grace period of a day (`GRACE`) unless `--now`. A run that finished a download a moment ago isn't racing gc.
 - **One lock.** A command that opens the cache holds `gc.lock` shared, except dry runs and caches on a read-only root or a disk without locks, which go unlocked. gc takes it exclusive, so it never frees an object a run found and is about to place. If gc can't, it refuses.
 - **Imports ask first.** An import's bytes exist nowhere else, so `--now` frees them only after a yes.
 
 ## Placing
 
-`Placer` (`src/place.rs`) tries a reflink, then a hardlink, then a copy. [Decisions](decisions.md#place-by-reflink-then-hardlink-then-copy) says why in that order, and why never a symlink: it dangles when gc frees an object.
+`Placer` (`src/place.rs`) tries a reflink, then a hardlink, then a copy. On Windows, for a read-only file, `Placer::put` tries the hardlink first, since a ReFS clone costs a copy there. [Decisions](decisions.md#place-by-reflink-then-hardlink-then-copy) says why in that order, and why never a symlink: it dangles when gc frees an object.
 
 A `Placer` remembers what a disk refused, and skips hardlinks where they'd do harm: for a writable file, in a folder a sync client owns (OneDrive, Dropbox, iCloud Drive, Google Drive), and on a volume that can't remove a read-only file, as ReFS 3.7 can't. Both links need the cache and the project on one drive; the user guide's [Links need one drive](../user/concepts/cache-and-placement.md#links-need-one-drive) says what people see when they aren't.
 
-How `sync` decides per file is `decide` (`src/cli/sync/arrange.rs`), returning an `Action`: `Keep`, `Place`, `Replace`, `Adopt` a file that already holds the pinned bytes, `Leave` one you edited. Three habits keep a cut-short run recoverable:
+How `sync` decides per file is `decide` (`src/cli/sync/arrange.rs`), returning an `Action`. The main ones are `Keep`, `Place`, `Replace`, `Adopt` a file that already holds the pinned bytes and `Leave` one you edited; the enum lists the rest. Three habits keep a cut-short run recoverable:
 
 - A copy is made as a hidden `.fetchloom-<hex>.copy` and named with a no-clobber rename, so nobody sees a half-written file.
 - `--force` first moves what it replaces aside (`move_aside_to`), and moves it back (`move_back`) if placing fails.

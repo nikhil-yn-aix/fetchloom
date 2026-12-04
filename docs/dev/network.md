@@ -10,7 +10,7 @@ Metadata (a listing, a search, a key check) goes through `Api` in `src/net/api.r
 
 ## How many at once
 
-Two limits apply to every request: `FETCHLOOM_JOBS` in all (8 by default) and `FETCHLOOM_HOST_JOBS` per host (4). The download queue takes one job from each host in turn, so a slow host with a thousand files can't fill the queue and starve a fast one.
+Two limits apply to every request: `FETCHLOOM_JOBS` in all and `FETCHLOOM_HOST_JOBS` per host; [environment](../user/reference/environment.md) has their defaults. The download queue takes one job from each host in turn, so a slow host with a thousand files can't fill the queue and starve a fast one.
 
 A request that sleeps (a retry, a rate-limit wait) gives its slots back and retakes them when it wakes, so a sleeper blocks nobody. It keeps its *claim* on the partial file, so no second run starts the same download meanwhile. File bodies use their own HTTP/1.1 connections; metadata uses HTTP/2.
 
@@ -27,7 +27,7 @@ Failing fast matters as much as retrying. A host name DNS says doesn't exist fai
 
 ### Rate limits
 
-`Paces` in `src/net/pace.rs` remembers each host's quota. A 429, or a 503 with `Retry-After`, marks the whole host as limited until then, so every request to it waits and not only the refused one. After four refusals in a row (`MOST_REFUSED`) the host is called busy and later requests fail at once with `network.rate_limited`. Some data sites ask for spacing (arXiv: 3 s between requests); `source::spacing` and `source::paced_as` carry those rules, and hosts one site limits together share one pace.
+`Paces` in `src/net/pace.rs` remembers each host's quota. A 429, or a 503 with `Retry-After`, marks the whole host as limited until then, so every request to it waits and not only the refused one. After four refusals in a row (`MOST_REFUSED`) the host is called busy and later requests fail at once with `network.rate_limited`. Some data sites ask for spacing (arXiv: 3 s between requests); `access::spacing` (`src/source/access.rs`) and `source::paced_as` carry those rules, and hosts one site limits together share one pace.
 
 ## When the network goes away
 
@@ -78,4 +78,4 @@ A split that ends in a wrong hash gets one single-stream restart before it fails
 
 ## Where next
 
-[Cache and placement](cache-and-placement.md) covers what happens to the bytes once they're verified. [Security](security.md) covers credentials and address rules. For the user's view, see [Poor connections](../user/guides/poor-connections.md).
+[Cache internals](cache-and-placement.md) covers what happens to the bytes once they're verified. [Security](security.md) covers credentials and address rules. For the user's view, see [Poor connections](../user/guides/poor-connections.md).

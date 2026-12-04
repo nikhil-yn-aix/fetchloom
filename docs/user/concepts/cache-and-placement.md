@@ -37,8 +37,11 @@ The sync's closing lines say which one happened. Here are the same three files p
 
 On ext4 you can see the second name. The project's file and the cache's object are one file with a link count of three here, the cache plus two projects:
 
+```sh
+ls -li data/iris/Iris.csv ../demo-cache/objects/60/0ac44f*
+```
+
 ```text
-$ ls -li data/iris/Iris.csv ../demo-cache/objects/60/0ac44f*
 52010692 -r--r--r-- 3 you users 5107 Dec  4 06:19 ../demo-cache/objects/60/0ac44f23c2e6e0ae37daac8ceb2baba4df963efa580eb31b3b576b28e34c55
 52010692 -r--r--r-- 3 you users 5107 Dec  4 06:19 data/iris/Iris.csv
 ```
@@ -47,7 +50,7 @@ Same inode number, same bytes. fetchloom never makes symlinks.
 
 ### Why placed files are read-only
 
-A hardlink has one set of bytes and two names. Edit the project's name in place and you've edited the cache's file, and with it every other project that links to it. So placed files are read-only, and if one changes anyway, the next sync notices and puts the right bytes back.
+A hardlink has one set of bytes and two names. Edit the project's name in place and you've edited the cache's file, and with it every other project that links to it. So placed files are read-only. Two things can still happen. If you make one writable and edit it in place, you've changed the cache's file too, so the next sync puts the right bytes back and saves your version beside it as `.changed`. If you replace the file with one of your own, sync keeps your replacement and warns, and `fetchloom sync --force` puts the pinned bytes back. `fetchloom cache verify` checks the cache itself ([cache](../commands/cache.md#verify)).
 
 If your analysis writes into its inputs, say so in `data.toml`:
 
@@ -78,7 +81,7 @@ The files are right, but each project takes the full size of its data again. Fix
 export FETCHLOOM_CACHE=/path/on/the/projects/drive/fetchloom-cache
 ```
 
-In PowerShell that's `$env:FETCHLOOM_CACHE = 'D:\fetchloom-cache'`, for the session; a folder outside your profile warns `cache.foreign`, as [platforms](../guides/platforms.md#windows) explains. Or save it once with `fetchloom settings set cache <folder>`. [Clusters](../guides/clusters.md#keep-the-project-and-the-cache-on-one-drive) compares the choices. Some places never get links, however you arrange them: FAT and exFAT drives and a read-only cache. Folders that OneDrive or Dropbox sync never get hardlinks, but may still get reflinks or copies. [Platforms](../guides/platforms.md) lists them.
+In PowerShell that's `$env:FETCHLOOM_CACHE = 'D:\fetchloom-cache'`, for the session; a folder outside your profile may warn `cache.foreign`, as [platforms](../guides/platforms.md#windows) explains. Or save it once with `fetchloom settings set cache <folder>`. [Clusters](../guides/clusters.md#keep-the-project-and-the-cache-on-one-drive) compares the choices. Some places never get links, however you arrange them: FAT and exFAT drives and a read-only cache. Folders that OneDrive or Dropbox sync never get hardlinks, but may still get reflinks or copies. [Platforms](../guides/platforms.md) lists them.
 
 ## Where next
 

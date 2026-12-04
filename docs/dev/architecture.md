@@ -66,15 +66,27 @@ data.toml   data.lock   .fetchloom/state   (and the data folder)
 
 **2. Find and hold.** `find` walks up from the current folder to a `data.toml` (`Project::find`), staying inside the git repository, since a `data.toml` above it belongs to another history. `hold` then takes `.fetchloom/lock`, so two fetchloom runs can't change one project at once. A second run waits and says so.
 
-**3. Survey.** `sync_all` calls `surveyed`, which reads the data folder and `.fetchloom/state` into a `Survey` (`src/cli/sync/disk.rs`). Then `settle` asks `arrange::untouched` whether anything needs doing. It says there's nothing to do only if `data.toml` and `data.lock` are what the last complete sync left, and every placed file still has the size and time recorded for it. That is the second `fetchloom sync` in a project: a `stat` per file and a line saying "nothing to do". (`sync_held` has an even earlier shortcut, `settled_plain`, which skips parsing `data.toml` when its text matches.)
+**3. Survey.** fetchloom looks at the disk, and stops here if nothing changed.
 
-**4. Relock.** `Loop::relock` brings `data.lock` in line with `data.toml`. `Loop::sorted` splits the entries: those whose `Locked::drift` says nothing changed are kept untouched, the rest are resolved again. Resolving is `source::Reference::resolve_within`, which dispatches on the kind of reference (`src/source/hf.rs`, `figshare.rs` and the rest) and returns a `Listing`: files, sizes, the hashes the source states. A source that states no hash for a file makes relock download it to learn one. In a clone every entry is kept, so this step asks nobody anything.
+- `sync_all` calls `surveyed`, which reads the data folder and `.fetchloom/state` into a `Survey` (`src/cli/sync/disk.rs`).
+- `settle` asks `arrange::untouched` whether anything needs doing. It says there's nothing to do only if `data.toml` and `data.lock` are what the last complete sync left, and every placed file still has the size and time recorded for it.
+- That is the second `fetchloom sync` in a project: a `stat` per file and a line saying "nothing to do". (`sync_held` has an even earlier shortcut, `settled_plain`, which skips parsing `data.toml` when its text matches.)
+
+**4. Relock.** `data.lock` is brought in line with `data.toml`, asking a site only about what changed.
+
+- `Loop::relock` does it. `Loop::sorted` splits the entries: those whose `Locked::drift` says nothing changed are kept untouched, the rest are resolved again.
+- Resolving is `source::Reference::resolve_within`, which dispatches on the kind of reference (`src/source/hf.rs`, `figshare.rs` and the rest) and returns a `Listing`: files, sizes, the hashes the source states.
+- A source that states no hash for a file makes relock download it to learn one.
+- In a clone every entry is kept, so this step asks nobody anything.
 
 **5. Plan.** `plan::from_cache` lists every file the lock places and where. Names are compared the way a case-insensitive disk would, so a lock that places on Linux places on Windows too. A clash among the paths known now stops the run here, before anything is written, so `data.lock` never pins files that no sync could place. An archive's members are checked once it is unpacked.
 
 **6. Write the lock.** `Loop::write_lock` renders `data.lock` and writes it only when it differs from the old one. Any long file lists kept beside the lock go first, so the lock never names a list that isn't there yet. In our clone nothing changed, so nothing is written.
 
-**7. Prepare.** `Loop::prepare` makes the cache hold every byte placing needs. It changes nothing in the project, so a failure here leaves your files as they were. First `missing_after_fill` looks for the bytes without the network: the data folder, other tools' caches that `src/reuse.rs` reads (Hugging Face's and kagglehub's), then mirrors. Whatever is still missing goes to `download_prepared`, and from there `fetch::prepared` in `src/cli/fetch.rs`. It runs the downloads a few at once, grouped by host so one slow host doesn't hold back another.
+**7. Prepare.** `Loop::prepare` makes the cache hold every byte placing needs. It changes nothing in the project, so a failure here leaves your files as they were.
+
+- First `missing_after_fill` looks for the bytes without the network: the data folder, other tools' caches that `src/reuse.rs` reads (Hugging Face's and kagglehub's), then mirrors.
+- Whatever is still missing goes to `download_prepared`, and from there `fetch::prepared` in `src/cli/fetch.rs`. It runs the downloads a few at once, grouped by host so one slow host doesn't hold back another.
 
 **8. One download.** `Net::download` (`src/net/download.rs`) is the cache's front door:
 
@@ -86,7 +98,13 @@ data.toml   data.lock   .fetchloom/state   (and the data folder)
 
 Hashing as the bytes arrive costs no second pass over the file, and it means nothing is believed because of where it came from: a mirror, another tool's cache and the original server answer to the same check.
 
-**9. Apply.** `Loop::apply` hands the `Placing` that prepare readied to `Placing::apply` (`src/cli/sync/arrange.rs`). Each file already has an `Action`, chosen by `decide` from the lock and the survey: keep it, place it, replace it, or leave it where it is because you edited it. Unwanted files go first, so a file that moved never collides with its own old copy. Then `put_all` (`src/cli/sync/arrange/put.rs`) calls `Placer::place_all` (`src/place.rs`), which tries a reflink, then a hardlink, then a copy. A reflink shares the file's blocks until one side changes, a hardlink is a second name for the same file, and a copy holds its own bytes. `Placer` remembers which of these the disk refused, so the second file doesn't ask again. Last, `record` writes the state: each placed file's size and time, which step 3 reads next time.
+**9. Apply.** The files go into the project, and the project changes only now.
+
+- `Loop::apply` hands the `Placing` that prepare readied to `Placing::apply` (`src/cli/sync/arrange.rs`). Each file already has an `Action`, chosen by `decide` from the lock and the survey: keep it, place it, replace it, or leave it where it is because you edited it.
+- Unwanted files go first, so a file that moved never collides with its own old copy.
+- Then `put_all` (`src/cli/sync/arrange/put.rs`) calls `Placer::place_all` (`src/place.rs`), which calls `Placer::put` for each file. `put` tries the methods in [the order cache internals gives](cache-and-placement.md#placing): a reflink, a hardlink, a copy. A reflink shares the file's blocks until one side changes, a hardlink is a second name for the same file, and a copy holds its own bytes.
+- `Placer` remembers which of these the disk refused, so the second file doesn't ask again.
+- Last, `record` writes the state: each placed file's size and time, which step 3 reads next time.
 
 **10. Finish.** `register` lists the project in the cache, so `cache gc` knows which files it still needs. Back in `project::sync`, the closing line, `Synced 1 dataset into data`, is printed, and `finish` (see below) prints the report and counters.
 
@@ -107,4 +125,4 @@ Failures are `Error` values with a `Kind` (`src/error.rs`). A kind has a stable 
 
 ## Where next
 
-[Cache and placement](cache-and-placement.md) goes into steps 8 and 9. [Network](network.md) covers retries, resume and splitting. [Sources](sources.md) shows how to add a site. [Decisions](decisions.md) records why things are the way they are.
+[Cache internals](cache-and-placement.md) goes into steps 8 and 9. [Network](network.md) covers retries, resume and splitting. [Source adapters](sources.md) shows how to add a site. [Decisions](decisions.md) records why things are the way they are.

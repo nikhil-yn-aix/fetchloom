@@ -19,7 +19,7 @@ Every document has `schema`, `command`, `status` (`ok` or `error`), `result`, `w
 |---|---|---|
 | Find a dataset from words | `fetchloom search <words> --json` | `result.candidates[].reference` |
 | Add a dataset to a project | `fetchloom add <ref> --json` | `result.datasets`; its files are in `data/<name>` |
-| Preview a change | `--dry-run` (`-n`) on `add`, `remove`, `exclude`, `sync`, `lock`, `cache gc`, `drop` or `push` | `result.dry_run`; `result.changes` too, except for `drop` and `push`, whose usual fields hold the preview |
+| Preview a change | `--dry-run` (`-n`) on `add`, `remove`, `exclude`, `sync`, `lock`, `get`, `cache gc`, `drop` or `push` | `result.dry_run`; `result.changes` too, except for `drop`. `push` has its own plan there (`copy`, `trees`, `download`, `unpack`), and `changes.to_download` gives the bytes where a preview would fetch some, as for `add`, `lock` and `get` |
 | Fill `data/` in a clone, or one dataset | `fetchloom sync [<name>] --json` | `result.placement`; edited files stay and are listed in `result.placement.kept` |
 | Find a dataset's path for code | `fetchloom path <name>` or `<name>/<file>` | stdout, or `result.path` with `--json` |
 | Compare `data/` with the lock | `fetchloom status --json` | each array in `result` is one kind of difference; `--verify` hashes every file |
@@ -53,11 +53,11 @@ Project commands find `data.toml` from the current folder up to the top of its g
 
 ## In CI and offline
 
-Set `FETCHLOOM_CACHE` to a folder the job keeps, keyed on a hash of `data.lock`. Run `fetchloom sync --locked --yes --json`, which fails with `lock.outdated` instead of changing the lock. `fetchloom --offline sync --json` uses only what is on the machine; a missing file exits 20 with `offline.missing`. [Scripts and CI](https://nikhil-yn-aix.github.io/fetchloom/user/guides/scripts-and-ci/) has the rest.
+Set `FETCHLOOM_CACHE` to a folder the job keeps, keyed on a hash of `data.lock`. Where automated downloads are approved, run `fetchloom sync --locked --yes --json`, which fails with `lock.outdated` instead of changing the lock. `fetchloom --offline sync --json` uses only what is on the machine; a missing file exits 20 with `offline.missing`. [Scripts and CI](https://nikhil-yn-aix.github.io/fetchloom/user/guides/scripts-and-ci/) has the rest.
 
 ## Ask the user first
 
-- `--yes` on a download over 10 GiB, or one the disk lacks room for.
+- `--yes`, unless the user already approved this exact run. It bypasses a confirmation: a download above the `ask_above` setting (10 GiB by default), or one the disk lacks room for. An `unconfirmed` exit is that question.
 - `--force`, `lock --upgrade`, `cache gc --now` and `push`. Never choose a mirror folder yourself.
 - Signing in. The user runs `fetchloom auth login <source>`. Never ask for a key in chat, or put one in `data.toml`, a command or a link.
 - Trust settings: `allowed_origins`, `s3_buckets`, `gcs_buckets`, `azure_containers`, `drive_folders`, `mirrors_only` and `--no-config`. They decide who gets the user's keys.
