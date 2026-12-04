@@ -4,12 +4,13 @@
 
 fetchloom is uv for research data. It records the exact files a project needs, and puts the same bytes in place on every machine that clones it.
 
-Say you have a lockfile for your Python packages. This is that, for datasets. `data.toml` lists the datasets you want. `data.lock` records what fetchloom found when it looked: for every file, its size and SHA-256 (a fingerprint of the file's bytes). One shared cache keeps each file once, however many projects use it. It was built for home connections too: a download that dies at 90% picks up where it stopped.
+Say you have a lockfile for your Python packages. This is that, for datasets. `data.toml` lists the datasets you want. `data.lock` records what fetchloom found when it looked: for every file, its size and a checksum. Once downloaded, that is its SHA-256, a fingerprint of the file's bytes. One shared cache keeps each file once, however many projects use it. It was built for home connections too: a download that dies at 90% picks up where it stopped.
 
 ## An example
 
 ```text
-$ mkdir iris-study && cd iris-study
+$ mkdir iris-study
+$ cd iris-study
 $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
    Resolved hf:datasets/scikit-learn/iris@0bda0ce · 3 of 4 files · 16.6 KiB · license cc0-1.0
  Downloaded 3 files · 16.6 KiB in 82 ms

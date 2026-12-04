@@ -323,6 +323,11 @@ pub(crate) fn read(name: &str, reading: impl Read, most: usize) -> Result<Vec<En
     lines.finish()
 }
 
+/// whether `bytes` start with a UTF-16 byte order mark, in either byte order.
+pub(crate) fn starts_utf16(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff])
+}
+
 /// a list read a piece at a time as its bytes come. it holds only its entries, at most `most`,
 /// and the line whose end has not come yet, at most [`LONGEST_LINE`] bytes. a line in no known
 /// form, a hash fetchloom does not check, or a path that could leave its folder is refused,
@@ -429,7 +434,7 @@ impl<'a> Lines<'a> {
             return Err(self.too_long(number));
         }
         let Ok(mut written) = std::str::from_utf8(raw) else {
-            return Err(self.not_text());
+            return Err(self.not_text(number == 1 && starts_utf16(raw)));
         };
         if number == 1 {
             written = written.trim_start_matches('\u{feff}');
@@ -491,15 +496,20 @@ impl<'a> Lines<'a> {
         .help("a line names one file: data.lock keeps a path of up to 4,096 bytes and a link of up to 64 KiB")
     }
 
-    fn not_text(&self) -> Error {
+    fn not_text(&self, utf16: bool) -> Error {
         if self.link.is_some() {
             return super::invalid(self.name, "the list is not UTF-8 text");
         }
-        Error::new(
-            Kind::Usage,
-            format!("{} is not UTF-8 text", crate::name::escaped(self.name)),
-        )
-        .help("save the list as UTF-8, then run the command again")
+        let name = crate::name::escaped(self.name);
+        if utf16 {
+            return Error::new(
+                Kind::Usage,
+                format!("{name} is UTF-16 text, as powershell 5.1's `>` and `Out-File` write it"),
+            )
+            .help("save the list as UTF-8, for example with `Set-Content -Encoding utf8`, then run the command again");
+        }
+        Error::new(Kind::Usage, format!("{name} is not UTF-8 text"))
+            .help("save the list as UTF-8, then run the command again")
     }
 
     fn blamed(&self, error: Error) -> Error {

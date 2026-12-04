@@ -2,7 +2,7 @@
 
 This page lists the errors people meet most, each with what it means and what to do, and shows how to collect a debug report when something else goes wrong.
 
-Every error has a name, such as `network.unreachable`, and an exit code. Both come with `--json`, and `fetchloom help exit-codes` lists them. The `help:` line under a message is usually the next step. `fetchloom status` shows what a project's folder looks like against its lock.
+Every error has a name, such as `network.unreachable`, and an exit code. With `--json` the name is `errors[0].kind`; the exit code is the process's own status, which a script reads separately. `fetchloom help exit-codes` lists them. The `help:` line under a message is usually the next step. `fetchloom status` shows what a project's folder looks like against its lock.
 
 ## `fetchloom: command not found`
 
@@ -80,7 +80,7 @@ Exit 40. Accept the dataset's terms on the site, then `fetchloom auth login hf`,
 error: downloading 3 files needs 16.6 KiB, and fetchloom cannot ask you here
 ```
 
-Exit 1. A download over `ask_above` (10 GiB by default) needs a yes, and nobody can answer in a script or in CI. Add `--yes` once you approve; [scripts and CI](guides/scripts-and-ci.md#questions-and-yes) has the rest.
+Exit 1. A download over `ask_above` (10 GiB by default) needs a yes, and nobody can answer in a script or in CI. Add `--yes` once you approve; [scripts and CI](guides/scripts-and-ci.md) has the rest.
 
 ## Files were copied, not linked
 
@@ -109,7 +109,7 @@ A teammate's newer release wrote the file. Update; don't delete `data.lock`, bec
 
 ## A merge conflict in data.toml or data.lock
 
-Every command stops. Run `fetchloom lock`. [Teams](guides/teams.md#merge-conflicts) shows how.
+Any command that reads those files stops. Run `fetchloom lock`. [Teams](guides/teams.md#merge-conflicts) shows how.
 
 ## Collect a debug report
 
@@ -120,9 +120,9 @@ fetchloom -vv sync 2> fetchloom-debug.txt
 fetchloom --version -v >> fetchloom-debug.txt
 ```
 
-The version line names the commit fetchloom was built from, the system and the cache folder. On Windows, run these in `cmd` or PowerShell 7, since Windows PowerShell 5.1 rewrites redirected stderr. Attach the file, the exit code and the `data.toml` and `data.lock` entries for the dataset, in a [bug report](https://github.com/nikhil-yn-aix/fetchloom/issues).
+The version line names the commit fetchloom was built from, the system and the cache folder. On Windows, run these in `cmd` or PowerShell 7.4 or later, since Windows PowerShell 5.1 turns redirected stderr into UTF-16 error records ([platforms](guides/platforms.md#powershell)). `cmd` shows the exit code with `echo %ERRORLEVEL%`. Attach the file, the exit code and the `data.toml` and `data.lock` entries for the dataset, in a [bug report](https://github.com/nikhil-yn-aix/fetchloom/issues).
 
-The log says where each file came from, how it was placed, which host a key was sent to, and each retry and redirect. Keys are never logged, and a link's login and query values are masked. The log does name local paths and every link fetchloom asked for, search words included, so read it before you share it. `FETCHLOOM_LOG=fetchloom::net=debug` limits it to one part when the full log is too long.
+The log says where each file came from, how it was placed, which host a key was sent to, and each retry and redirect. Keys are never logged. A link's login is masked, and so is any query value not known to be harmless, but the rest stay, so the log can still name local paths, links, file names and search words. `data.lock` keeps links and file names too. Read the log and the lines you copy from the project, and redact what you wouldn't post. `FETCHLOOM_LOG=fetchloom::net=debug` limits it to one part when the full log is too long.
 
 ## Where next
 

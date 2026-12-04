@@ -19,19 +19,15 @@ volume     every open, rename and flush on a disk         src/volume.rs
 
 Read the list top to bottom: each module leans on the ones under it. The one loop is `source` and `net`, which lean on each other, since a source's rules (which links expire, which host wants which key) are rules `net` follows. Printing (`src/output/`) and failures (`src/error.rs`) sit beside all of them. The rest, such as `mirror`, `archive`, `auth`, `reuse` and `settings`, serve these; the [developer guide](README.md) names each.
 
-`volume` is the floor. Every layer opens, renames and flushes files through it, never through a link and never over a file that already exists, because anyone who can write a folder could plant a link there.
+`volume` is the floor. Every layer opens, renames and flushes files through it, never through a link, and placing and publishing never go over a file that already exists, because anyone who can write a folder could plant a link there. The project files are the one exception: their writer swaps in a whole new file.
 
 The commands share one engine. `add`, `lock`, `sync`, `path`, `push` and `import` each build a `Loop` (`src/cli/sync.rs`) with different switches. A sync is the loop run over the whole project; an add is the same loop, told which entry was added. So understanding one sync buys you most of the rest.
 
 ## Three files, three jobs
 
-- **`data.toml`** is what a person wants: a name and a reference such as `hf:datasets/scikit-learn/iris`. It's the only file you edit by hand.
-- **`data.lock`** is what fetchloom found: the exact version, and for each file its size, SHA-256 and link. It's committed, so every machine gets the same bytes.
-- **`.fetchloom/state`** is what fetchloom did on this machine: every file it placed, and how that file looked right after. It's never committed. It lets `status` and `sync` spot a hand edit by comparing size and time, without hashing a byte.
+`data.toml` is what a person wants, `data.lock` is what fetchloom found, and `.fetchloom/state` is what it did on this machine and how each placed file looked right after. [How it works](../user/concepts/how-it-works.md#two-files-you-commit) says why they're separate. The state is what lets `status` and `sync` spot a hand edit by comparing size and time, without hashing a byte.
 
-They're separate because each answers a different question and changes for a different reason: you change the wish, a source changes the finding, and your disk changes the local facts. Mixing the wish with the finding would make every edit look like a fresh resolution; mixing either with local facts would put your disk's timestamps in git.
-
-Each lock entry also carries a `spec`: a hash of the parts of its `data.toml` entry that decide what is downloaded, chiefly `ref`, `select` and `exclude`. `lock::spec` makes it, and `Locked::drift` compares it. If nothing about an entry drifted, it's kept as it is and no server is asked. That one comparison is why a clone's sync needs no network to know what to fetch.
+Each lock entry also carries a `spec`, a hash of the parts of its `data.toml` entry that decide what is downloaded. `lock::spec` makes it, and `Locked::drift` compares it. If nothing drifted, the entry is kept as it is and no server is asked. That one comparison is why a clone's sync needs no network to know what to fetch.
 
 ## One sync, start to finish
 
@@ -74,7 +70,7 @@ data.toml   data.lock   .fetchloom/state   (and the data folder)
 
 **4. Relock.** `Loop::relock` brings `data.lock` in line with `data.toml`. `Loop::sorted` splits the entries: those whose `Locked::drift` says nothing changed are kept untouched, the rest are resolved again. Resolving is `source::Reference::resolve_within`, which dispatches on the kind of reference (`src/source/hf.rs`, `figshare.rs` and the rest) and returns a `Listing`: files, sizes, the hashes the source states. A source that states no hash for a file makes relock download it to learn one. In a clone every entry is kept, so this step asks nobody anything.
 
-**5. Plan.** `plan::from_cache` lists every file the lock places and where. Names are compared the way a case-insensitive disk would, so a lock that places on Linux places on Windows too. A clash stops the run here, before anything is written, so `data.lock` never pins files that no sync could place.
+**5. Plan.** `plan::from_cache` lists every file the lock places and where. Names are compared the way a case-insensitive disk would, so a lock that places on Linux places on Windows too. A clash among the paths known now stops the run here, before anything is written, so `data.lock` never pins files that no sync could place. An archive's members are checked once it is unpacked.
 
 **6. Write the lock.** `Loop::write_lock` renders `data.lock` and writes it only when it differs from the old one. Any long file lists kept beside the lock go first, so the lock never names a list that isn't there yet. In our clone nothing changed, so nothing is written.
 
@@ -98,7 +94,7 @@ Hashing as the bytes arrive costs no second pass over the file, and it means not
 
 - **Cache objects are named by their SHA-256 and are read-only.** Nothing is published under a hash its bytes don't have.
 - **The project changes last.** Resolving and downloading touch only the cache. `prepare` finishes before `apply` starts, and `plan` runs before `data.lock` is written.
-- **A file is the pinned one only if it hashes to the pin.** Network bytes are hashed as they arrive. Mirror and reuse bytes are hashed before the cache keeps them. After that the cache is trusted by name, and `sync --verify` hashes everything again. `src/reuse.rs` only reads other tools' files, never links to them.
+- **A file is the pinned one only if it hashes to the pin.** [Security](security.md#bytes) says how each route is checked. `src/reuse.rs` only reads other tools' files, never links to them.
 - **Reading is cheap, writing is deliberate.** A settled project costs a `stat` per file. Writes are ordered so a run cut short leaves something the next run can read: lists before the lock, state written ahead of removals.
 - **A stop keeps work.** The first Ctrl-C asks every task to wind down and keep what it has (`src/stop.rs`); partial downloads resume.
 - **`data.toml` is untrusted input.** Anyone can send you a project, so nothing in one is believed until it is checked. [Security](security.md) lists what is checked.

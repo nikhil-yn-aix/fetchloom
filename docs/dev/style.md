@@ -17,7 +17,7 @@ Write for a researcher getting data, or a contributor opening the code for the f
 
 ## Terminal output
 
-stdout carries the answer and nothing else. stderr carries the story. One renderer (`src/output.rs`) owns streams, prompts, aligned verbs and progress, so a command's output goes through it. Keep the meaning readable without colour.
+stdout carries the answer and nothing else. stderr carries the story. One renderer (`src/output.rs`) owns streams, prompts, aligned verbs and progress, so a command's output goes through it. Keep the meaning readable without color.
 
 People read messages while something is going wrong, often not in their first language:
 

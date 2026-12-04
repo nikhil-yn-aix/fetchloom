@@ -24,9 +24,9 @@ The other formats are `aria2`, `bibtex`, `csl`, `ris` and `statement`. `fetchloo
 ## Gotchas
 
 - `-o` never replaces a file that exists, unless you add `--force`.
-- Citations ask doi.org once per DOI. A dataset with no DOI gets an entry built from `data.lock` alone, marked incomplete, and a warning asks you to fill in the authors, year and title by hand.
+- Citations ask doi.org once per DOI. A dataset with no DOI gets an entry built from `data.lock` alone, marked incomplete, and a warning asks you to fill in the authors, year and title by hand. Imported datasets get none, since no source holds them.
 - `sha256` lists files in the data folder, so a dropped dataset is left out. `links` and `aria2` leave out imported files, which have no link.
-- `statement` writes a "Data availability" paragraph naming each dataset, its version and the SHA-256 of every file. It suits a methods section.
+- `statement` writes a "Data availability" paragraph naming each dataset, its version and the SHA-256 of every file. For a dataset not downloaded yet, whose site states only an MD5, it gives that instead. It suits a methods section.
 - Nothing here downloads data. It's a report of the pins.
 
 ## Where next

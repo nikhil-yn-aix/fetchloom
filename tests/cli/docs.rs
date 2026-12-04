@@ -1,6 +1,7 @@
-//! the documentation against the binary: options on their pages, real commands and options in the
-//! agent guides, only real ones in shell examples, every setting, each JSON result, the exit codes
-//! and the files on the code map. each page is held to the binary in one test.
+//! the documentation against the binary: every command has its page, only real commands and
+//! options in the agent guides and shell examples, every setting, each JSON result, the exit codes,
+//! and the transcripts the README, the home page and the first project show. flag lists stay in
+//! `--help`; a page is held to the binary only for the names and output it states.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -135,33 +136,6 @@ fn words(line: &str) -> Vec<String> {
     words
 }
 
-#[test]
-fn every_option_is_on_its_command_page() -> Result {
-    let cli = cli()?;
-    let mut missing = Vec::new();
-    for (name, options) in &cli.commands {
-        if name == "help" {
-            continue;
-        }
-        let family = name.split(' ').next().unwrap_or_default();
-        let page = repository().join(format!("docs/user/commands/{family}.md"));
-        let text = fs::read_to_string(&page).map_err(|err| format!("{}: {err}", page.display()))?;
-        for word in name
-            .split(' ')
-            .skip(1)
-            .chain(options.iter().map(String::as_str))
-        {
-            if !text.contains(word) {
-                missing.push(format!(
-                    "{family}.md does not mention {word} of `fetchloom {name}`"
-                ));
-            }
-        }
-    }
-    assert!(missing.is_empty(), "{}", missing.join("\n"));
-    Ok(())
-}
-
 /// each command of `help --json` has its page, and the cache page has the headings `cache gc` and
 /// `cache verify` print as `#gc` and `#verify`, so no `--help` footer points at nothing.
 #[test]
@@ -194,56 +168,6 @@ fn every_command_has_its_page_and_the_cache_page_its_anchors() -> Result {
         }
     }
     assert!(missing.is_empty(), "{}", missing.join("\n"));
-    Ok(())
-}
-
-/// the global options table lists each global option and no other, besides the `--dry-run` that
-/// most commands take themselves.
-#[test]
-fn the_global_options_table_lists_the_global_options() -> Result {
-    let cli = cli()?;
-    let page = fs::read_to_string(repository().join("docs/user/commands/global-options.md"))?;
-    let mut listed = BTreeSet::new();
-    for row in page
-        .lines()
-        .skip_while(|line| !line.starts_with("| option |"))
-        .skip(2)
-        .take_while(|line| line.starts_with('|'))
-    {
-        let cell = row
-            .trim_start_matches('|')
-            .split('|')
-            .next()
-            .unwrap_or_default();
-        for span in cell.split('`').skip(1).step_by(2) {
-            let word = span.split(' ').next().unwrap_or_default();
-            // `-vv` is `-v` said twice
-            let repeated = word.strip_prefix('-').and_then(|letters| {
-                let first = letters.chars().next()?;
-                (letters.len() > 1 && letters.chars().all(|c| c == first)).then_some(first)
-            });
-            listed.insert(repeated.map_or_else(|| word.to_owned(), |letter| format!("-{letter}")));
-        }
-    }
-    let per_command = ["-n", "--dry-run"];
-    for option in per_command {
-        assert!(
-            cli.commands
-                .iter()
-                .any(|(_, options)| options.iter().any(|known| known == option)),
-            "{option} is no command's option"
-        );
-    }
-    let unknown: Vec<&String> = listed
-        .iter()
-        .filter(|option| !cli.global.contains(*option) && !per_command.contains(&option.as_str()))
-        .collect();
-    assert!(
-        unknown.is_empty(),
-        "the table lists {unknown:?}, which no global option is"
-    );
-    let unlisted: Vec<&String> = cli.global.difference(&listed).collect();
-    assert!(unlisted.is_empty(), "the table lacks {unlisted:?}");
     Ok(())
 }
 
@@ -504,8 +428,9 @@ fn the_json_reference_has_every_command_result_and_warning_kind() -> Result {
     let documented: BTreeSet<&str> = page
         .lines()
         .skip_while(|line| *line != "## Warning kinds")
-        .skip_while(|line| !line.starts_with("| `"))
-        .take_while(|line| line.starts_with('|'))
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| line.starts_with("- `"))
         .filter_map(|row| row.split('`').nth(1))
         .collect();
     assert_eq!(
@@ -612,28 +537,6 @@ fn the_exit_codes_page_matches_the_kinds_and_the_topic() -> Result {
             );
         }
     }
-    Ok(())
-}
-
-/// the code map names only files that exist, so a moved or removed file cannot leave a stale row.
-#[test]
-fn every_file_on_the_code_map_exists() -> Result {
-    let root = repository();
-    let page = "docs/dev/architecture/codemap.md";
-    let text = fs::read_to_string(root.join(page))?;
-    let missing: Vec<String> = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
-        .map(|(path, _)| path)
-        .filter(|path| {
-            Path::new(path)
-                .extension()
-                .is_some_and(|extension| extension == "rs")
-        })
-        .filter(|path| !root.join(path).is_file())
-        .map(|path| format!("{page} names {path}, which does not exist"))
-        .collect();
-    assert!(missing.is_empty(), "{}", missing.join("\n"));
     Ok(())
 }
 
@@ -768,15 +671,17 @@ fn the_home_page_shows_what_fetchloom_prints() -> Result {
     Ok(())
 }
 
-/// the README's quick start, an add in a new folder outside git, still prints every line its
-/// transcript shows but the `next:` line, which goes to a person at a terminal alone.
+/// the quick start an add in a new folder outside git shows on `page`: its transcript still prints
+/// every line shown but the `next:` line, which goes to a person at a terminal alone.
 #[cfg(all(debug_assertions, target_os = "linux"))]
-#[test]
-fn the_readme_shows_what_its_quick_start_prints() -> Result {
-    let readme = fs::read_to_string(repository().join("README.md"))?;
-    let shown = text_block(&readme, "$ mkdir iris-study && cd iris-study\n")
-        .ok_or("README.md shows no quick start")?;
-    let (_, shown) = shown.split_once('\n').ok_or("a quick start with no add")?;
+fn replays_quick_start(page: &str) -> Result {
+    let text = fs::read_to_string(repository().join(page))?;
+    let shown = text_block(&text, "$ mkdir iris-study\n$ cd iris-study\n")
+        .ok_or_else(|| format!("{page} shows no quick start"))?;
+    let shown = shown
+        .splitn(3, '\n')
+        .nth(2)
+        .ok_or("a quick start with no add")?;
     let shown: Vec<&str> = shown
         .lines()
         .filter(|line| !line.trim_start().starts_with("next: "))
@@ -793,26 +698,18 @@ fn the_readme_shows_what_its_quick_start_prints() -> Result {
     )
 }
 
-/// data-toml.md shows the refusal of two files of one archive that are one name on a disk that
-/// ignores case as an add prints it, since keeping that archive packed is the only way on.
+/// the README's quick start still prints what its transcript shows.
+#[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
-fn data_toml_shows_a_clash_inside_an_archive_as_add_prints_it() -> Result {
-    use crate::support::{Server, file, text, zip_of};
+fn the_readme_shows_what_its_quick_start_prints() -> Result {
+    replays_quick_start("README.md")
+}
 
-    let page = fs::read_to_string(repository().join("docs/user/reference/data-toml.md"))?;
-    let shown = text_block(&page, "error: the archive holds \"Data.csv\"")
-        .ok_or("data-toml.md shows no clash inside an archive")?;
-    let sandbox = Sandbox::new()?;
-    let zip = zip_of(&[("Data.csv", b"a\n"), ("data.csv", b"b\n")])?;
-    let server = Server::start("/case.zip", vec![file(&zip, "\"c1\"")])?;
-    let added = sandbox.run(&["add", &server.url, "--as", "case"])?;
-    let stderr = text(&added.stderr)?;
-    assert_eq!(added.status.code(), Some(10), "{stderr}");
-    assert!(
-        stderr.contains(&shown),
-        "data-toml.md shows\n{shown}\nwhere add printed\n{stderr}"
-    );
-    Ok(())
+/// the first-project page's `add`, whose progress lines it leaves out, still prints what it shows.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn the_first_project_page_shows_what_its_add_prints() -> Result {
+    replays_quick_start("docs/user/start/first-project.md")
 }
 
 /// the first block of `page` fenced as text that starts with `first`, without its fences.

@@ -4,7 +4,7 @@
 
 Use it on a crowded disk or a cluster quota, for data you'll want again. If the project is done with the dataset, use [remove](remove.md). For what each command leaves behind, see [drop, remove and gc](cache.md#drop-remove-or-gc).
 
-First, drop asks the mirrors and data sites whether every file can be had again. A folder mirror counts, and so does a data site that states each file's checksum. Then it deletes the unchanged files from `data/` and from the cache:
+First, drop asks the mirrors and data sites, dataset by dataset, whether every file can be had again. A folder mirror counts, and so does a data site that states each file's checksum. Then it deletes the unchanged files from `data/` and from the cache:
 
 ```text
 $ fetchloom drop iris --mirror ../mirror
@@ -24,6 +24,7 @@ $ fetchloom status
     ```
 
     The help names two ways out. [push](push.md) a checked copy to a folder mirror and drop with `--mirror <folder>`, or pass `--yes` to accept the sizes.
+- With several datasets, the ones that pass are dropped even when another is refused, so a nonzero exit can still mean some were freed. `status` shows which.
 - A web or S3 mirror counts only with `--yes`.
 - Imported files have no data site to come back from, so a mirror has to hold them.
 - Files you edited stay in `data/`. In an output, a folder of your own files, only the cache's copy goes.

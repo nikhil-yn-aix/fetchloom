@@ -6,6 +6,8 @@
 //! what each url served (`urls/`), what an archive unpacked to (`unpacked/`), which objects were
 //! found changed (`changed/`) and which projects use the cache (`projects/`).
 
+#[cfg(any(windows, test))]
+mod acl;
 mod blobs;
 mod changed;
 mod deferred;
@@ -327,16 +329,25 @@ fn exposed_on(root: &Path) -> Option<String> {
     #[cfg(windows)]
     {
         use crate::space::Filesystem;
-        let shared = !crate::machine::in_profile(&crate::machine::env, root)
-            && !matches!(Filesystem::of(root), Filesystem::Fat | Filesystem::Exfat);
-        shared.then(|| {
-            format!(
+        if crate::machine::in_profile(&crate::machine::env, root)
+            || matches!(Filesystem::of(root), Filesystem::Fat | Filesystem::Exfat)
+        {
+            return None;
+        }
+        match acl::of_folder(root) {
+            acl::Writers::Trusted => None,
+            acl::Writers::Others => Some(format!(
+                "the cache folder {} is outside your user profile and its permissions let other \
+                 users of this machine change the files projects place from it",
+                root.display()
+            )),
+            acl::Writers::Unknown => Some(format!(
                 "the cache folder {} is outside your user profile and takes its permissions from \
                  the folders above it, so other users of this machine may be able to change the \
                  files projects place from it",
                 root.display()
-            )
-        })
+            )),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {

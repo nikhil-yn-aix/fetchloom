@@ -27,7 +27,7 @@ The tree is every member's path, size and digest, sorted and hashed. The cache k
 
 ## Limits
 
-The guard counts what is *written*, never what a header claims, because the header is the attacker's. The defaults stop bombs and allow real datasets, and only a person's environment or settings file can change them, never a `data.toml`, since a cloned project is someone else's input.
+The guard counts what is *written*, never what a header claims, because the header is the attacker's. The expansion ratio also counts bytes decoded and discarded. The defaults stop bombs and allow real datasets, and only a person's environment or settings file can change them, never a `data.toml`, since a cloned project is someone else's input.
 
 | Limit | Default | Setting |
 |---|---|---|
@@ -41,7 +41,7 @@ The ratio is checked after 4 MiB, so a small file of zeros doesn't trip it. Defl
 
 ## What is refused
 
-- **Unsafe names.** Absolute paths, `..`, control characters, duplicates, and names that clash once case is folded or Unicode is normalised (NFC). The tree of names keeps memory growing with the bytes of the names, not with every folder above each path.
+- **Unsafe names.** Absolute paths, `..`, control characters, duplicates, and names that clash once case is folded or Unicode is normalized (NFC). The tree of names keeps memory growing with the bytes of the names, not with every folder above each path.
 - **Entries that reach out.** Symlinks, devices, FIFOs, sparse tar entries, and hardlinks to anything but an earlier file in the same archive. That last case is legal in tar, so such a link unpacks to its target's bytes again at no extra cost.
 - **Things that can't be checked.** Encrypted zip entries, encrypted 7z, unknown compression methods.
 
@@ -49,7 +49,7 @@ Names a system writes by itself, like `.DS_Store` and `__MACOSX/`, are dropped a
 
 ## Formats that stay packed
 
-fetchloom leaves rar packed and warns, naming the right tool for each system (`unrar` on Linux, `unar` on macOS, 7-Zip on Windows) in `unpack_elsewhere`. The one pure-Rust rar decoder that was tried missed the bar, and the C++ unRAR stays out of the process. Spanned zips and rar volumes also stay packed, with a hint. A 7z that uses PPMd is refused, because its crate's license isn't one the dependency policy allows.
+fetchloom leaves rar packed and warns, naming the right tool for each system (`unrar` on Linux, `unar` on macOS, 7-Zip on Windows) in `unpack_elsewhere`. [Decisions](decisions.md#rar-stays-packed) says why. Spanned zips and rar volumes also stay packed, with a hint. A 7z that uses PPMd is refused, because its crate's license isn't one the dependency policy allows.
 
 ## Split archives
 
@@ -57,11 +57,11 @@ Some sites store one archive as `big.tar.gz.000`, `.001`, and so on. `parts::spl
 
 ## Shards
 
-A dataset of `shard-0000.tar` ... `shard-2999.tar` unpacks to a file per sample, and each takes an inode that a cluster's quota counts. `shards` spots such a set and hints `--no-extract` *before* anything downloads, while the choice is still free. `members` tables in `data.toml` can name a glob such as `"shard-*.tar"` to keep some files from every shard. A filter never changes a pin, because every archive unpacks whole. It only chooses what's placed.
+A dataset of `shard-0000.tar` ... `shard-2999.tar` unpacks to a file per sample, and each takes an inode that a cluster's quota counts. `shards` spots such a set and hints `--no-extract` *before* anything downloads, while the choice is still free. `members` tables in `data.toml` can name a glob such as `"shard-*.tar"` to keep some files from every shard; a filter never changes a pin, since every archive unpacks whole.
 
 ## Where the speed comes from
 
-Each archive has its own writer threads (up to eight) that hash and write members while the reader decodes the next, and a large member is never held whole. An xz file in several blocks decodes on several threads. [Performance](performance/README.md) lists these with their costs.
+Each archive has its own writer threads, so hashing and writing members overlap with decoding the next. [Performance](performance/README.md#archives) lists the details and their costs.
 
 ## Where next
 

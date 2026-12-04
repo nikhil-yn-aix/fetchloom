@@ -18,7 +18,7 @@ select = ["*.csv"]
 copy = true
 ```
 
-`required_version` and `[project]` are optional. A key fetchloom doesn't know is an error that lists the keys it does.
+`required_version` and `[project]` are optional. A key fetchloom doesn't know is an error that lists the keys it does. The file must be UTF-8 text; [platforms](../guides/platforms.md#powershell) shows how to write it in Windows PowerShell.
 
 | Key | Meaning | Default |
 |---|---|---|
@@ -27,15 +27,15 @@ copy = true
 | `ref` | The reference: a link, a DOI, an id, `list:` and a list, or `"local"`. See [sources](sources.md) | Required |
 | `select` | A pattern, or an array of them. Keep only files that match | All files |
 | `exclude` | A pattern, or an array of them. Leave out files that match | None |
-| `extract` | Unpack archives: zip, tar, 7z and rar | `true` |
+| `extract` | Unpack archives: zip, tar and 7z. A rar stays packed | `true` |
 | `decompress` | Place a single `.gz`, `.bz2`, `.xz` or `.zst` file decompressed | `false` |
 | `members` | Tables that keep or leave out files inside one archive, as `[datasets.pets.members."pets.zip"]` with `select` and `exclude`. A key with `*`, `?` or `[` covers every archive it matches | None |
 | `web_page` | Keep the web page a link answers with as the data. Otherwise a page where a file was expected is refused | `false` |
-| `copy` | Place writable copies, not read-only links | `false` |
+| `copy` | Place writable copies, not read-only links. Turning it off makes unchanged copies read-only links again; files you edited stay | `false` |
 | `path` | The dataset's folder inside the data folder. `"."` is the data folder itself | The dataset's name |
 | `at` | For an output, the folder of your own files, from the project's top. Only with `ref = "local"` | None |
 
-`ref = "local"` marks files imported from your machine, or an output. The entry never says where they were, since that path means nothing on a teammate's machine. An output takes no `path`, `extract`, `decompress`, `copy`, `web_page` or `members`.
+`ref = "local"` marks files imported from your machine, or an output. An import's entry never says where the files were, since that path means nothing on a teammate's machine. An output records its folder as `at`. An output takes no `path`, `extract`, `decompress`, `copy`, `web_page` or `members`.
 
 **Names.** A dataset's name is 1 to 64 characters: `a-z`, `0-9`, `-` and `_`, starting with a letter or digit. Names Windows keeps for devices, such as `con` or `nul`, are refused, since the name is a folder on every machine.
 
@@ -78,7 +78,7 @@ Datasets are sorted by name and files by path. Hashes are lowercase hex. You sho
 | `downloaded` | `false` for a dataset `add --no-sync` pinned by what its site states, before any download |
 | `files` | The pinned files |
 
-A file is `{ path, size, sha256, md5, url, unpacks_to }`. `path` is inside the dataset. `md5` is there only when the site states one. `url` is where it was downloaded, before redirects, and is empty for an import. `unpacks_to` is on an archive and fingerprints the files it unpacks to.
+A file is `{ path, size, sha256, md5, url, unpacks_to }`. `path` is inside the dataset. `sha256` is always there once a file is downloaded. A dataset pinned by its site's stated checksums, before any download (`downloaded = false`), carries whichever the site gives: `sha256`, `md5` or both, so a file can have `md5` alone. `url` is where it was downloaded, before redirects, and is empty for an import. `unpacks_to` is on an archive and fingerprints the files it unpacks to.
 
 A link in `data.lock` never holds a login or a secret. If one does, the file was edited, and every command stops with `project.invalid`.
 

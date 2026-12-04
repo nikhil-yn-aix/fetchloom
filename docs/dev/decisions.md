@@ -33,7 +33,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** A clone's `sync` should not ask Hugging Face anything. Adding one dataset to a project of 50 should not re-resolve the other 49 and risk pinning newer data.
 
-**Choice.** Each lock entry carries a `spec`, a hash of `ref`, `select` and `exclude` (`lock::spec`). `Locked::drift` compares it. A match keeps the entry with no request. Only changed entries resolve again, and an upgrade is explicit.
+**Choice.** Each lock entry carries a `spec`, a hash of `ref`, `select`, `exclude` and `web_page` when it is set (`lock::spec`). `Locked::drift` compares it. A match keeps the entry with no request. Only changed entries resolve again, and an upgrade is explicit.
 
 **Cost.** The spec's inputs are a contract. Add an input that decides what is downloaded and old locks resolve again.
 
@@ -83,9 +83,9 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** A script saves into a placed hardlink with `df.to_csv`. The cache's copy changes, and every project sharing it holds the edit.
 
-**Choice.** Sealing sets an object's modification time just past its birth time. A time later than birth means "written since sealing", and one `stat` finds it with no per-object record. NFS 4.2 servers with delegated timestamps may stamp the file later; the "just past" margin lets those servers keep the sealed time.
+**Choice.** Sealing sets an object's modification time just past its birth time. A time more than two seconds past birth (FAT rounds up by that much) is a sign of "written since sealing", and one `stat` finds it with no per-object record. It triggers a rehash and is not proof of an edit. NFS 4.2 servers with delegated timestamps may stamp the file later; the "just past" margin lets those servers keep the sealed time.
 
-**Cost.** On filesystems without birth time, only the other checks remain.
+**Cost.** On filesystems without birth time, only the other checks remain: an object with no birth time never triggers the rehash.
 
 **Revisit if.** Filesystems stop reporting birth time.
 
@@ -93,7 +93,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** Ten thousand 4 KiB files. An `fsync` each costs more than the download.
 
-**Choice.** For a run of more than 64 downloads on Linux, finished files wait under their partial names and one `syncfs` flushes each group of 256 (fewer if few files may be open), then they take their names. A group whose neighbours are slow is flushed after a second. Up to 64, each file flushes alone, because `syncfs` also waits for everything other programs wrote.
+**Choice.** For a run of more than 64 downloads on Linux, finished files wait under their partial names and one `syncfs` flushes each group, then they take their names. Up to 64, each flushes alone. [Cache and placement](cache-and-placement.md#flushing-a-thousand-small-files) has the numbers.
 
 **Cost.** Complexity in `src/cache/deferred.rs`, and a power cut loses unnamed partials.
 
@@ -113,7 +113,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** A 2 GB file on a lossy link crawls on one connection. On a fast link, extra connections only add overhead.
 
-**Choice.** Start with one stream. Split when it stays under 1 MB/s for 2 s on a file of at least 64 MiB, with proof the pieces are one version. Add streams while each raises the rate by 15%, then check again later. A stream with no work takes half the largest remaining range.
+**Choice.** Start with one stream. Split only when it stays slow, and only with proof the pieces are one version. [Network](network.md#splitting) has the thresholds.
 
 **Cost.** The first seconds of a slow file run on one stream.
 
@@ -123,7 +123,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** Your wifi drops for 40 seconds mid-download. Five retries burn in seconds and the download fails.
 
-**Choice.** A try that failed for a reason *this machine* gave, while no host has answered, doesn't spend a try. The request waits up to 5 minutes for a person and 30 s for a script, waking when any host answers. Unwatched runs with no route fail at once and name `--offline`.
+**Choice.** A try that failed for a reason *this machine* gave, while no host has answered, doesn't spend a try. The request waits, up to 5 minutes for a person and 30 s for a script. [Network](network.md#when-the-network-goes-away) has the rest.
 
 **Cost.** A real long outage delays failure by minutes at a terminal.
 
@@ -163,7 +163,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** A download redirects from `github.com` to a storage host.
 
-**Choice.** A key goes over https to its host and port, never after a redirect leaves it (a `.netrc` login and an OSF key are deliberate exceptions). Plain http only to loopback or an `allowed_origins` origin, and not through a proxy. Binding to the port avoids the bug behind curl's CVE-2022-27776.
+**Choice.** A key goes over https to its host and port, never after a redirect leaves it. Plain http goes only to loopback or an `allowed_origins` origin. [Security](security.md#credentials) has the exceptions. Binding to the port avoids the bug behind curl's CVE-2022-27776.
 
 **Cost.** Some sites that sign in across hosts need their exceptions written in.
 
@@ -173,7 +173,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** Someone with write access to a folder plants a symlink where fetchloom is about to write.
 
-**Choice.** Every open goes through `src/volume.rs`: no link followed, no file replaced, handles held from the root down. Placement uses `openat2` with `RESOLVE_BENEATH` where it exists.
+**Choice.** Every open goes through `src/volume.rs`: no link followed, no placed or published file replaced, handles held from the root down. Only the writer of `data.toml` and `data.lock` replaces a file, in one step. [Security](security.md#paths-and-quoting) says how placement does it.
 
 **Cost.** More code than `fs::write`, and different code per platform.
 

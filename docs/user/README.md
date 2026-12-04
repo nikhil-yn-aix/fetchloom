@@ -26,7 +26,7 @@ This is the map of the user docs: where to start, where to find how to do a task
 ## Look something up
 
 - [Commands](commands/README.md) has a page for each command. `fetchloom --help` lists every flag.
-- [Reference](reference/README.md) has settings and variables, exit codes, JSON, the files and every kind of source.
+- [Reference](reference/README.md) has settings and variables, exit codes, JSON, the files and every kind of reference.
 - [Troubleshooting](troubleshooting.md) has the errors people meet most, and how to collect a debug report.
 - [Stability](stability.md) says what 0.x promises.
 - [Speed](speed.md) says what to expect on home and poor links.

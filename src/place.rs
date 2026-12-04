@@ -290,7 +290,9 @@ impl Unlinked {
                 said: format!(
                     "{place} is inside {client}, which breaks links, so {subject} copied"
                 ),
-                help: None,
+                help: Some(format!(
+                    "a folder outside {client} lets fetchloom try links"
+                )),
             },
             Self::NoLinks => Because {
                 said: format!("the drive holding {place} cannot link files, so {subject} copied"),

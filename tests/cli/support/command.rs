@@ -120,6 +120,15 @@ impl Fetchloom {
         self
     }
 
+    /// starts the command in a process group of its own, which a ctrl-break can reach alone.
+    #[cfg(windows)]
+    pub(crate) fn in_new_process_group(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        self.command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        self
+    }
+
     pub(crate) fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
         self.command.env(key, value);
         self

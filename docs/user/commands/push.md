@@ -20,7 +20,7 @@ Files come from the cache, then from your data folder, and are downloaded when n
 - An empty or missing folder, or a bucket prefix with no `fetchloom-mirror` file, becomes a mirror. A folder that holds other files and no `fetchloom-mirror` file is refused, so a mistyped path can't scatter files.
 - For S3, write `s3://bucket/prefix`. Files go up once, S3 checks each against its SHA-256, and they're signed with the AWS keys fetchloom finds. If a key is refused, the error names what the bucket's policy must allow. Another S3 service takes `s3:https://host:port/bucket/prefix`.
 - A web address can be read as a mirror but not pushed to.
-- Without `--verify`, a file of the right size counts as there. `--verify` reads each copy back and replaces a wrong one.
+- Without `--verify`, a file of the right size counts as there. On a folder mirror, `--verify` reads each copy back and replaces a wrong one. An S3 target refuses it, since S3 already checked each file against its SHA-256.
 - `push_to` in settings, or `FETCHLOOM_PUSH_TO`, names a default target, so `push` needs no `--to`.
 - A dataset not downloaded yet is skipped with a warning when you name none.
 

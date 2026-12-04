@@ -131,6 +131,9 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["override
 anstyle-query = "1.1"
 reflink-copy = { version = "0.1.33", default-features = false }
 winapi-util = "0.1"
+# reads a folder's access list as SDDL text. the unsafe calls are inside this crate, which forbids
+# them in its own code. nothing is written: fetchloom still changes no windows permissions
+windows-permissions = "0.2.4"
 # safe volume filesystem names for the optional placement worker policy, and the memory a run may
 # use, which windows tells only through calls this crate keeps out
 sysinfo = { version = "0.40", default-features = false, features = ["disk", "system"] }

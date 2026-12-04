@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::{Result, paths::relocated};
+#[cfg(unix)]
+use super::Result;
+use super::paths::relocated;
 
 /// writes a program at `path` that runs `script` in sh, as a `credential_process` or the AWS CLI.
 #[cfg(unix)]

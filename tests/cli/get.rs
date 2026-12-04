@@ -1610,6 +1610,46 @@ fn a_stopped_get_says_so_in_a_plain_line() -> Result {
     Ok(())
 }
 
+/// ctrl-break stops a get as ctrl-c does: the same lines, exit code 130, and the bytes kept. it is
+/// sent to a command in a process group of its own, and needs python on the path.
+#[cfg(windows)]
+#[test]
+fn ctrl_break_stops_a_get_as_ctrl_c_does() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = Server::held_file("/big.bin")?;
+    let mut child = sandbox
+        .command(&["get", &server.url])
+        .in_new_process_group()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let arrived = download_reaches(&sandbox, &server, &mut child, (1, bytes_on_disk))?;
+    crate::support::send_ctrl_break(child.id())?;
+    let output = child.wait_with_output()?;
+    let stderr = text(&output.stderr)?;
+    assert!(arrived > 0, "{stderr}");
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    let told: Vec<&str> = stderr.lines().collect();
+    assert!(
+        told.contains(&"   Stopping (press ctrl-c again to quit at once)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("error:"), "{stderr}");
+    let [.., stopped, kept] = told.as_slice() else {
+        return Err(format!("stderr ends before the stop's lines: {stderr}").into());
+    };
+    assert_eq!(
+        *stopped, "    Stopped while talking to 127.0.0.1",
+        "{stderr}"
+    );
+    assert!(
+        kept.ends_with(" downloaded so far is kept, and the next run continues from there"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// a server that names no version, by an `ETag` or a `Last-Modified`, leaves nothing to show that
 /// kept bytes are the same file. the rerun starts over and says why once, though a broken
 /// connection restarts it.

@@ -6,7 +6,7 @@ This page explains how a data site's adapter turns a name into a pinned list of 
 
 A person types `hf:datasets/scikit-learn/iris`, `zenodo:3608990`, a DOI, or pastes a link. Three steps turn that into files:
 
-1. **Parse.** `Reference::parse` (`src/source.rs`) reads the text once into a `Reference` variant: `HuggingFace`, `Invenio`, `Figshare`, `Url` and the rest. Pasted links of known sites are recognised by shape, and an unrecognised page on a known site is an error, not a download of its HTML. A DOI is never trusted to name a site: `doi.rs` asks `doi.org` where it points and routes by the *host* of the answer.
+1. **Parse.** `Reference::parse` (`src/source.rs`) reads the text once into a `Reference` variant: `HuggingFace`, `Invenio`, `Figshare`, `Url` and the rest. Pasted links of known sites are recognized by shape, and an unrecognized page on a known site is an error, not a download of its HTML. A DOI is never trusted to name a site: `doi.rs` asks `doi.org` where it points and routes by the *host* of the answer.
 2. **Resolve.** `Reference::resolve_within` calls the adapter, which asks the site's API (through `Api`, so the network layer owns retries and credentials) and returns a `Listing`: the exact version (`resolved` is the reference pinned to it), license, title, and `files`, a list of `Remote` values.
 3. **Pin.** A `Remote` has a path, a link, a size, and whatever hashes the site states (`sha256`, `md5`). Relock turns that into lock entries. A site that states no hash gets its file downloaded once to learn one, so every pin is a SHA-256.
 

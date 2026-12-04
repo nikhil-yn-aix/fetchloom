@@ -435,7 +435,9 @@ fn with_names(shell: Shell, script: &str) -> String {
                     "$global:FetchloomStatic = {",
                     1,
                 ),
-                POWERSHELL_NAMES.replace("COMMANDS", &quoted.join(", "))
+                POWERSHELL_NAMES
+                    .replace("COMMANDS", &quoted.join(", "))
+                    .replace("COLORS", &color_values())
             )
         }
         _ => script.to_owned(),
@@ -540,8 +542,21 @@ set edit:completion:arg-completer[fetchloom] = {|@words|
 }
 ";
 
-/// powershell: the names, else the static completer, which the script keeps in a variable. a
-/// name that is more than letters, digits, `-`, `_` and `.` goes on the line in single quotes.
+/// the values `--color` takes, in single quotes for a powershell array. clap's own powershell
+/// script completes no option's values, and `--color` hides its values from help besides.
+fn color_values() -> String {
+    use clap::ValueEnum;
+    crate::output::ColorChoice::value_variants()
+        .iter()
+        .filter_map(ValueEnum::to_possible_value)
+        .map(|value| format!("'{}'", value.get_name()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// powershell: the values of `--color`, else the names, else the static completer, which the
+/// script keeps in a variable. a name that is more than letters, digits, `-`, `_` and `.` goes on
+/// the line in single quotes.
 const POWERSHELL_NAMES: &str = r#"
 Register-ArgumentCompleter -Native -CommandName 'fetchloom' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
@@ -549,6 +564,24 @@ Register-ArgumentCompleter -Native -CommandName 'fetchloom' -ScriptBlock {
         if ($element.Extent.EndOffset -ge $cursorPosition) { break }
         if ($element -is [StringConstantExpressionAst]) { $element.Value } else { $element.Extent.Text }
     })
+    $colors = @(COLORS)
+    $color = [WildcardPattern]::Escape($wordToComplete) + '*'
+    if ($words.Count -gt 0 -and $words[-1] -eq '--color') {
+        foreach ($value in $colors) {
+            if ($value -like $color) {
+                [CompletionResult]::new($value, $value, [CompletionResultType]::ParameterValue, $value)
+            }
+        }
+        return
+    }
+    if ($wordToComplete -like '--color=*') {
+        foreach ($value in $colors) {
+            if ("--color=$value" -like $color) {
+                [CompletionResult]::new("--color=$value", $value, [CompletionResultType]::ParameterValue, $value)
+            }
+        }
+        return
+    }
     if ($words | Select-Object -Skip 1 | Where-Object { $_ -in @(COMMANDS) }) {
         $names = & fetchloom completions powershell "--names=$wordToComplete" -- @($words | Select-Object -Skip 1) 2>$null
         if ($LASTEXITCODE -eq 0) {
@@ -692,6 +725,17 @@ mod tests {
                 .unwrap()
                 .contains(" fl\n")
         );
+    }
+
+    /// clap writes no values into powershell's script, so the wrapper offers those of `--color`.
+    #[test]
+    fn the_powershell_script_offers_the_values_of_color() {
+        let script = String::from_utf8(script(Shell::PowerShell, true)).unwrap();
+        assert!(
+            script.contains("$colors = @('auto', 'always', 'never')"),
+            "{script}"
+        );
+        assert!(script.contains("$words[-1] -eq '--color'"), "{script}");
     }
 
     #[test]

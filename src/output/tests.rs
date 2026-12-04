@@ -1669,6 +1669,45 @@ fn naming_a_withheld_folder() -> String {
 const NAMED_FOLDER: &str =
     r"<name> is C:\Users\ada\R&D\proj, which no command here can hold safely";
 
+/// a path windows resolved starts with `\\?\`, which no message, detail, help or warning shows,
+/// told and in `--json` alike.
+#[test]
+fn a_resolved_windows_path_is_shown_without_its_long_prefix() {
+    use crate::error::{Error, Kind};
+    let file = r"\\?\C:\proj\locked\busy.csv";
+    let share = r"\\?\UNC\lab\data\busy.csv";
+    let error = Error::new(
+        Kind::LocalIo,
+        format!("could not copy {file} into the cache"),
+    )
+    .detail(format!("also {share}"))
+    .help(format!(
+        "close {file}, then run `fetchloom add ./locked` again"
+    ));
+    let told = error.told();
+    assert_eq!(
+        told.message,
+        r"could not copy C:\proj\locked\busy.csv into the cache"
+    );
+    assert_eq!(told.details, [r"also \\lab\data\busy.csv"]);
+    assert_eq!(
+        told.help.as_deref(),
+        Some(r"close C:\proj\locked\busy.csv, then run `fetchloom add ./locked` again")
+    );
+    let text = super::failure_text(&error, Level::Normal, false);
+    assert!(!text.contains(r"\\?\"), "{text}");
+    let output = telling(false);
+    output.warn_with(
+        super::Warning::ArchivePacked,
+        &format!("{file} is open"),
+        file,
+    );
+    let warned = output.warnings.lock().unwrap()[0].clone();
+    assert_eq!(warned.message, r"C:\proj\locked\busy.csv is open");
+    assert_eq!(warned.help.as_deref(), Some(r"C:\proj\locked\busy.csv"));
+    assert!(!output.said().join("\n").contains(r"\\?\"));
+}
+
 /// a warning's message, help and details name a withheld folder by one placeholder, in its text
 /// and in `--json` alike, and one line says which folder it stands for.
 #[test]

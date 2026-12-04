@@ -6,7 +6,7 @@ A script has no one to answer questions and no eyes for progress bars. fetchloom
 
 ## Read the JSON
 
-Add `--json` to any command and stdout becomes one JSON document, with no color and no questions:
+Add `--json` to any command but `completions`, which refuses it, and stdout becomes one JSON document, with no color and no questions:
 
 ```text
 $ fetchloom --json path iris
@@ -43,6 +43,14 @@ $ python3 -c 'import json; e = json.load(open("out.json"))["errors"][0]; print(e
 lock.outdated - extra is not in data.lock yet - run `fetchloom lock` and commit data.lock
 ```
 
+In PowerShell, pipe the document instead of saving it, since `>` writes UTF-16 in Windows PowerShell 5.1, and read `$LASTEXITCODE`, since `$?` misleads there ([why](platforms.md#powershell)):
+
+```powershell
+$result = fetchloom --json status --check | ConvertFrom-Json
+$LASTEXITCODE            # 1
+$result.errors[0].kind   # data.not_ready
+```
+
 ## Exit codes
 
 Each failure kind has one exit code, in groups: 1 for "not ready" kinds, 2 for a usage mistake, 10 for a wrong reference, 20 for network trouble, 30 for a hash mismatch, 40 for a login, 50 for a local problem and 130 for Ctrl-C. Of these, only 20 is worth retrying later. [Exit codes](../reference/exit-codes.md) says what to do about each kind.
@@ -71,7 +79,7 @@ steps:
       version: 0.1.0
 ```
 
-Its other inputs are `project` (the folder, `.` by default), `mirrors` and `cache`; its `cache-hit` output is `true` when the cache came back. After a lock change, the last cache returns and only changed files download. In a public repository, anyone who opens a pull request can read GitHub's cache, so the default `auto` keeps it only where that gives nothing away: a private repository, or datasets that anyone may read. `always` and `never` override it. A private dataset's key goes in the job's secrets, in the source's own variable, such as `HF_TOKEN`. On another CI system, cache the folder `FETCHLOOM_CACHE` names, keyed on `data.lock`, and run `fetchloom sync --locked --yes`.
+Its other inputs are `project` (the folder, `.` by default), `mirrors` and `cache`; its `cache-hit` output is `true` only when a cache saved under the same `data.lock` came back. After a lock change, the latest earlier cache is restored as a fallback, if one exists, so only changed files download; `cache-hit` stays `false`. In a public repository, anyone who opens a pull request can read GitHub's cache, so the default `auto` keeps it only where that gives nothing away: a private repository, or datasets that anyone may read, fetched with no key, into a cache no other project on the runner uses. Otherwise it restores but doesn't save, and says why. `always` skips these checks, so use it only when the cache holds nothing private; `never` keeps none. A private dataset's key goes in the job's secrets, in the data site's own variable, such as `HF_TOKEN`. On another CI system, cache the folder `FETCHLOOM_CACHE` names, keyed on `data.lock`, and run `fetchloom sync --locked --yes`.
 
 For exactly the pinned bytes, add `--verify`: it hashes every placed file and every cached file it places, which takes longer.
 

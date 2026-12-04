@@ -17,7 +17,7 @@ For each setting, fetchloom takes the first of these that holds a value:
 
 `--offline` and `FETCHLOOM_OFFLINE` each turn offline mode on. `--no-config` and `FETCHLOOM_NO_CONFIG` each skip the settings file.
 
-A true or false value reads `true` or `1`, and `false` or `0`, in any case. Anything else is a `usage` error, since a run meant to be offline must never go online by accident.
+A true or false value reads `true` or `1`, and `false` or `0`, in any case. Anything else is a `usage` error for the switches that change what a run does, such as `FETCHLOOM_OFFLINE`, `FETCHLOOM_SPLIT` and `FETCHLOOM_KEYRING`, since a run meant to be offline must never go online by accident. The display switches, `FETCHLOOM_ACCESSIBLE` and `FETCHLOOM_NO_HINTS`, read anything else as off.
 
 ## Settings
 

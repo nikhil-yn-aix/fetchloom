@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SITE_URL = "https://nikhil-yn-aix.github.io/fetchloom"
 HOST = urlsplit(SITE_URL).netloc
 PRINTED = re.compile(re.escape(SITE_URL) + r"[^\s\"'`<>()\[\]\\]*")
+POINTERS = ("README.md", "llms.txt", "skills/fetchloom/SKILL.md", "CONTRIBUTING.md", "bench/README.md")
 # a page address put together in src/ from `site!("page")`, or from the SITE constant of src/error.rs
 SITE_MACRO = re.compile(r'\bsite!\(\s*"([^"]*)"\s*\)')
 USES_SITE = re.compile(r"\berror::(?:SITE\b|\{[^}]*\bSITE\b)")
@@ -62,16 +63,19 @@ def parsed(page):
 
 
 def printed(root):
-    """every docs address in src/, tests/, README.md and the python helper.
+    """every docs address in src/, tests/, the python helper and the files that point readers to the
+    site: README.md, llms.txt, SKILL.md, CONTRIBUTING.md, bench/README.md and .github's pages and
+    issue templates.
 
     an address is written out, or put together by `site!` or from the SITE constant of src/error.rs,
     where {name} stands for each command's page.
     """
-    commands = sorted(page.stem for page in (root / "docs/user/commands").glob("*.md")
-                      if page.stem not in ("README", "global-options"))
+    commands = sorted(page.stem for page in (root / "docs/user/commands").glob("*.md") if page.stem != "README")
     paths = [path for folder in ("src", "tests") for path in sorted((root / folder).rglob("*"))]
+    paths += [root / name for name in POINTERS] + sorted((root / ".github").glob("*.md"))
+    paths += sorted((root / ".github/ISSUE_TEMPLATE").glob("*"))
     found = set()
-    for path in paths + [root / "README.md", root / "python/fetchloom/__init__.py"]:
+    for path in paths + [root / "python/fetchloom/__init__.py"]:
         try:
             text = path.read_text(encoding="utf-8") if path.is_file() else ""
         except UnicodeDecodeError:

@@ -45,13 +45,13 @@ pub(crate) use ports::Refusing;
 pub(crate) use programs::executable;
 #[cfg(unix)]
 pub(crate) use programs::program;
-#[cfg(windows)]
-pub(crate) use project::deep_clone;
 #[cfg(unix)]
 pub(crate) use project::shared_cache;
 pub(crate) use project::{
     IRIS, PATH, added, clone, copy_tree, git_warnings, listing_in, named_folder, parts,
 };
+#[cfg(windows)]
+pub(crate) use project::{deep_clone, send_ctrl_break};
 #[cfg(unix)]
 pub(crate) use project::{partial_bytes, told_a_stop, told_a_stop_kept_or_not, tree_writable};
 pub(crate) use running::Running;
@@ -768,7 +768,6 @@ pub(crate) fn edit(path: &Path, bytes: &[u8]) -> Result {
 /// its writer gathers arrived, its reader keeping back up to 256 KiB, or at its save, once a
 /// second while bytes arrive and a second after the last: all of a 1 MiB body can arrive in the
 /// first second of a writer that opened late and wait for that save, so a stop finds it in memory.
-#[cfg(unix)]
 pub(crate) fn held_body() -> Vec<u8> {
     (0..2u32 << 20).map(|n| (n % 251) as u8).collect()
 }
@@ -1056,7 +1055,6 @@ impl Server {
     /// [`Server::slow_file`] of [`held_body`], except that the first connection holds back its
     /// last 64 KiB until its client hangs up, so a stop lands inside the body however busy the
     /// machine is.
-    #[cfg(unix)]
     pub(crate) fn held_file(path: &str) -> Result<Server> {
         Server::file_twice(path, held_body(), true)
     }

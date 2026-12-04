@@ -321,15 +321,19 @@ impl Withheld {
     /// quotes, so no shell reads it as a redirection from a file of its name, and `--json`'s fix
     /// never offers it. a placeholder that `text` or `others`, the other texts of the same error,
     /// already hold, as an example does, names another word. marks a name holds outside a command
-    /// stay as they are.
+    /// stay as they are. every error, warning and line of output passes here, so a path resolved
+    /// on windows is shown without the `\\?\` it starts with, as [`crate::name::plain_text`]
+    /// says.
     pub(crate) fn place<'t>(
         &mut self,
         text: &'t str,
         others: &[&str],
     ) -> (Cow<'t, str>, Vec<String>) {
+        let text = crate::name::plain_text(text);
         if !text.contains(OPEN) {
-            return (Cow::Borrowed(text), Vec::new());
+            return (text, Vec::new());
         }
+        let text = text.as_ref();
         let mut shown = String::with_capacity(text.len());
         let mut lines = Vec::new();
         let mut rest = text;

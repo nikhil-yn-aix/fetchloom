@@ -673,6 +673,50 @@ fn bash_takes_the_names_it_is_given_literally() -> Result {
     Ok(())
 }
 
+/// powershell offers the values of `--color` after it, spaced or joined by `=`, before any name
+/// the command takes. skipped where pwsh is not installed.
+#[cfg(unix)]
+#[test]
+fn powershell_completes_color_values() -> Result {
+    let sandbox = Sandbox::new()?;
+    let script = sandbox.folder("scripts")?.join("fetchloom.ps1");
+    std::fs::write(&script, sandbox.run(&["completions", "powershell"])?.stdout)?;
+    let complete = format!(
+        "Get-Content -Raw '{}' | Invoke-Expression; \
+         foreach ($line in 'fetchloom --color ', 'fetchloom --color al', 'fetchloom add --color n', \
+         'fetchloom --color=ne') {{ \
+         (TabExpansion2 -inputScript $line -cursorColumn $line.Length).CompletionMatches | \
+         ForEach-Object {{ $line + ' offers ' + $_.CompletionText }} }}",
+        script.display()
+    );
+    let output = match std::process::Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &complete])
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_UPDATECHECK", "Off")
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return crate::support::skipped("pwsh", "no pwsh, so no powershell to complete in");
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let stderr = text(&output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        text(&output.stdout)?.lines().collect::<Vec<_>>(),
+        [
+            "fetchloom --color  offers auto",
+            "fetchloom --color  offers always",
+            "fetchloom --color  offers never",
+            "fetchloom --color al offers always",
+            "fetchloom add --color n offers never",
+            "fetchloom --color=ne offers --color=never",
+        ]
+    );
+    Ok(())
+}
+
 /// a name of more than letters, digits, `-`, `_` and `.` comes in single quotes. skipped where
 /// pwsh is not installed.
 #[cfg(unix)]

@@ -1508,7 +1508,8 @@ fn ask(output: &Output, yes: bool, what: &str, size: &str, above: u64) -> Result
     }
 }
 
-/// the runtime for a command, with ctrl-c and SIGTERM handled before any work starts.
+/// the runtime for a command, with ctrl-c and SIGTERM, or on windows ctrl-break and closing the
+/// console window, handled before any work starts.
 fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Error> {
     let workers = crate::threads::available_parallelism().map_or(2, |n| n.get().min(4));
     let runtime = crate::threads::start_runtime(|| {
@@ -1536,6 +1537,8 @@ fn command_runtime(context: &Arc<Context>) -> Result<tokio::runtime::Runtime, Er
     let (heard, interrupted) = tokio::sync::mpsc::unbounded_channel();
     #[cfg(unix)]
     listen_for_terminate(&runtime, heard.clone());
+    #[cfg(windows)]
+    listen_for_console_stops(&runtime, &heard);
     runtime.spawn(pass_on_ctrl_c(signal, already_stopped, heard));
     let stopping = Arc::clone(context);
     let quitting = Arc::clone(context);
@@ -1583,6 +1586,36 @@ fn listen_for_terminate(
             });
         }
         Err(err) => tracing::debug!(%err, "could not listen for SIGTERM"),
+    }
+}
+
+/// passes each ctrl-break and each closing of the console window on to `heard`, as ctrl-c goes.
+/// without a listener windows ends the run at once, with no line and no `--json` document. a
+/// closing window allows about five seconds, which tokio holds the close handler for.
+#[cfg(windows)]
+fn listen_for_console_stops(
+    runtime: &tokio::runtime::Runtime,
+    heard: &tokio::sync::mpsc::UnboundedSender<Interrupt>,
+) {
+    use tokio::signal::windows::{ctrl_break, ctrl_close};
+    let _entered = runtime.enter();
+    match ctrl_break() {
+        Ok(mut stop) => {
+            let heard = heard.clone();
+            runtime.spawn(async move {
+                while stop.recv().await.is_some() && heard.send(Interrupt::CtrlC).is_ok() {}
+            });
+        }
+        Err(err) => tracing::debug!(%err, "could not listen for ctrl-break"),
+    }
+    match ctrl_close() {
+        Ok(mut stop) => {
+            let heard = heard.clone();
+            runtime.spawn(async move {
+                while stop.recv().await.is_some() && heard.send(Interrupt::CtrlC).is_ok() {}
+            });
+        }
+        Err(err) => tracing::debug!(%err, "could not listen for closing the console window"),
     }
 }
 

@@ -2384,12 +2384,33 @@ fn a_cache_folder_others_can_write_is_warned_about() -> Result {
     Ok(())
 }
 
-/// on windows a folder takes its permissions from the folders above it, so a cache outside the
-/// user profile may let the machine's other users change what projects place from it; one inside
-/// the profile does not, nor one on a FAT or exFAT drive, which keeps no permissions.
+/// replaces the access list of `folder` with the one `sddl` writes, protected from the folders
+/// above it, as the warning reads it.
+#[cfg(windows)]
+fn set_list(folder: &std::path::Path, sddl: &str) -> Result {
+    use windows_permissions::constants::{SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::SetNamedSecurityInfo;
+    use windows_permissions::{LocalBox, SecurityDescriptor};
+    let list: LocalBox<SecurityDescriptor> = sddl.parse()?;
+    SetNamedSecurityInfo(
+        folder,
+        SeObjectType::SE_FILE_OBJECT,
+        SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+        None,
+        None,
+        list.dacl(),
+        None,
+    )?;
+    Ok(())
+}
+
+/// on windows a cache outside the user profile warns when the folder's access list lets someone
+/// but its owner, SYSTEM, Administrators and `TrustedInstaller` write it, and not when it does
+/// not; one inside the profile does not warn, nor one on a FAT or exFAT drive, which keeps no
+/// permissions.
 #[cfg(windows)]
 #[test]
-fn a_cache_folder_outside_the_windows_profile_is_warned_about() -> Result {
+fn a_cache_folder_outside_the_windows_profile_is_warned_about_when_others_may_write_it() -> Result {
     let sandbox = Sandbox::new()?;
     fs::create_dir_all(sandbox.cache())?;
     let root = sandbox.work().parent().ok_or("no sandbox")?.to_path_buf();
@@ -2406,15 +2427,32 @@ fn a_cache_folder_outside_the_windows_profile_is_warned_about() -> Result {
             }
             json(&command.output()?)
         };
+    let cache = sandbox.cache();
+    // the owner keeps its own access through owner rights, so the sandbox can be removed
+    let private = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+    let shared = format!("{private}(A;OICI;0x1301bf;;;BU)");
+    // a drive that keeps no permissions, as fat and exfat, takes none and never warns
+    if set_list(&cache, &shared).is_err()
+        || !crate::support::kinds(&report(None, None)?).contains(&"cache.foreign")
+    {
+        return crate::support::skipped("permissions", "this drive keeps no permissions");
+    }
+    // users of the machine may read it and not change it
+    set_list(&cache, &format!("{private}(A;OICI;0x1200a9;;;BU)"))?;
+    let kept = report(None, Some("ntfs"))?;
+    assert!(
+        !crate::support::kinds(&kept).contains(&"cache.foreign"),
+        "{kept}"
+    );
 
+    set_list(&cache, &shared)?;
     // ci also runs this on fat and exfat drives, which keep no permissions to warn about
     let outside = report(None, Some("ntfs"))?;
-
     let warning = crate::support::warning(&outside, "cache.foreign");
     let message = warning["message"].as_str().unwrap_or_default();
     assert!(
         message.starts_with("the cache folder ")
-            && message.ends_with(" is outside your user profile and takes its permissions from the folders above it, so other users of this machine may be able to change the files projects place from it"),
+            && message.ends_with(" is outside your user profile and its permissions let other users of this machine change the files projects place from it"),
         "{outside}"
     );
     assert!(

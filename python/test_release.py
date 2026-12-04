@@ -163,16 +163,16 @@ class ThirdPartyLicenses(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("sha256sum") and sys.platform != "win32", "runs the documented check with sh and sha256sum")
 class ProvenanceDocumentation(unittest.TestCase):
-    """the check releasing.md has the owner run on a draft, against a stand-in gh."""
+    """the check testing-and-releasing.md has the owner run on a draft, against a stand-in gh."""
 
     NAMES = ["fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz", "fetchloom-0.1.0-x86_64-pc-windows-msvc.zip",
              "fetchloom_0.1.0_amd64.deb", "fetchloom-0.1.0-py3-none-win_amd64.whl", "fetchloom-0.1.0.cdx.json",
              "install.sh", "install.ps1"]
 
     def run_documented(self, refuse=""):
-        text = (ROOT / "docs/dev/engineering/releasing.md").read_text(encoding="utf-8")
+        text = (ROOT / "docs/dev/testing-and-releasing.md").read_text(encoding="utf-8")
         blocks = [block.split("```", 1)[0] for block in text.split("```sh\n")[1:] if "gh attestation verify \"$file\"" in block]
-        self.assertEqual(len(blocks), 1, "releasing.md must have one release provenance check")
+        self.assertEqual(len(blocks), 1, "testing-and-releasing.md must have one release provenance check")
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = Path(folder.name)
@@ -208,9 +208,9 @@ class VerifyAdvice(unittest.TestCase):
     """a bare --repo accepts an attestation any workflow of the repository made from any ref, so
     every place that tells someone how to check an archive names the release workflow and tag."""
 
-    def test_the_installers_and_releasing_md_name_the_release_workflow_and_tag(self):
+    def test_the_installers_and_the_release_page_name_the_release_workflow_and_tag(self):
         for path, start in [("install.sh", "gh attestation verify <archive>"), ("install.ps1", "gh attestation verify <archive>"),
-                            ("docs/dev/engineering/releasing.md", "gh attestation verify fetchloom-")]:
+                            ("docs/dev/testing-and-releasing.md", "gh attestation verify \"$file\"")]:
             with self.subTest(path=path):
                 lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
                 first = next(number for number, line in enumerate(lines) if start in line)
@@ -237,8 +237,7 @@ class GateDocumentation(unittest.TestCase):
         ]
         cases = [
             (".github/pull_request_template.md", "", None),
-            ("docs/dev/engineering/README.md", "run the full gate:", "## Commands"),
-            ("docs/dev/engineering/other-platforms.md", "## WSL gate", "## XFS loop mount"),
+            ("docs/dev/README.md", "run the full gate:", "\n## "),
         ]
         for path, start, end in cases:
             text = (ROOT / path).read_text(encoding="utf-8")
@@ -246,10 +245,17 @@ class GateDocumentation(unittest.TestCase):
                 text = text.split(start, 1)[1]
             if end:
                 # a renamed heading would widen the span, so the bound heading must be there
-                self.assertTrue(end in text, f"{path} lacks {end}")
+                self.assertTrue(end in text, f"{path} lacks {end.strip()}")
                 text = text.split(end, 1)[0]
             for command in required:
                 with self.subTest(path=path, command=command):
                     self.assertTrue(command in text, f"{path} lacks {command}")
-        ci = (ROOT / "docs/dev/engineering/ci.md").read_text(encoding="utf-8")
-        self.assertTrue(required[0] in ci, "the CI table omits release clippy")
+
+    def test_the_other_pages_send_readers_to_the_gate_instead_of_copying_it(self):
+        """one list of commands cannot drift from itself; a copy can, so the pages that run the gate link to it."""
+        page = (ROOT / "docs/dev/testing-and-releasing.md").read_text(encoding="utf-8")
+        wsl = page.split("## WSL gate", 1)[1].split("\n## ", 1)[0]
+        ci = page.split("## CI lanes", 1)[1].split("\n## ", 1)[0]
+        for name, text in (("the WSL gate section", wsl), ("the CI table", ci)):
+            with self.subTest(name=name):
+                self.assertIn("(README.md#the-full-gate)", text, f"{name} does not link to the gate")

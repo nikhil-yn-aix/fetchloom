@@ -15,7 +15,7 @@ fetchloom add https://archive.ics.uci.edu/static/public/53/iris.zip   # a plain 
 
 A data site is a place that holds research data and that fetchloom knows how to list: Hugging Face, Zenodo, Kaggle, GEO and many more. For one of those, fetchloom asks the site what the dataset holds and pins each file at that exact version. A plain link is a bare file, so fetchloom downloads it once to learn its SHA-256. [Sources](../reference/sources.md) shows how to write each kind.
 
-The dataset takes its name from the link. `--as <name>` picks another, which is also the name of its folder in `data/`. `--dry-run` shows what would happen and changes nothing:
+The dataset takes its name from the link. `--as <name>` picks another, which is also the name of its folder in `data/`. `--dry-run` shows what would happen and leaves the project unchanged (a sign-in it offers is the one exception, and saves a key only if you agree):
 
 ```text
 $ fetchloom add zenodo:3608990 --dry-run
@@ -29,7 +29,7 @@ $ fetchloom add zenodo:3608990 --dry-run
          Ok dry run, nothing was changed
 ```
 
-Plain words work too. `fetchloom add iris` searches the big sites and, at a terminal, lets you pick one. A script gets no list to pick from: it exits 10 with `reference.ambiguous`, and `fetchloom search iris` prints each match as an id you can pass to `add`.
+Plain words work too. `fetchloom add iris` searches the big sites and, at a terminal, lets you pick one. A script gets no picker. Several matches exit 10 with `reference.ambiguous`, with the matches listed in the text or `--json` output; none exits 10 with `reference.unresolved`. `fetchloom search iris` prints each match as an id you can pass to `add`.
 
 ## Files on your machine
 

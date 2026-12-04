@@ -14,7 +14,7 @@ A change to `data.lock` is a change to the data. [Updating](updating.md#review-d
 
 ## Merge conflicts
 
-Two branches that each add a dataset can both edit the end of `data.toml` and `data.lock`, and git stops with conflict markers. Until you deal with it, every command refuses, and says what to run:
+Two branches that each add a dataset can both edit the end of `data.toml` and `data.lock`, and git stops with conflict markers. Until you deal with it, every command that reads those files refuses (`help`, `--version` and `completions` don't), and says what to run:
 
 ```text
 $ fetchloom status

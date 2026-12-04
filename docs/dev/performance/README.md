@@ -1,13 +1,13 @@
 # Performance
 
-This page lists each optimisation: what it does, why it's there, and what it costs. It ends with how to measure a change, so a speed claim comes with evidence.
+This page lists each optimization: what it does, why it's there, and what it costs. It ends with how to measure a change, so a speed claim comes with evidence.
 
 Spots marked `<!-- number from the benchmark -->` wait for the 0.1.0 benchmark run. The generated results are in [Benchmarks](benchmarks.md), and [Method](method.md) explains how the benchmark is built and why its numbers can be believed. A few facts below come from comments in the code, and each names the file.
 
 ## The ground rules
 
 - **Work first, time second.** The cheapest request, copy or hash is the one not made. Most wins below are about *not doing* something.
-- **Never trade the check for speed.** Every optimisation keeps the rule that a file is the pinned one only if it hashes to the pin. [Architecture](../architecture.md#rules-that-hold-everywhere) lists the rules.
+- **Never trade the check for speed.** Every optimization keeps the rule that a file is the pinned one only if it hashes to the pin. [Architecture](../architecture.md#rules-that-hold-everywhere) lists the rules.
 - **A change stays only if it wins.** A/B it against the plain build (below). Keep it if the gain clears its threshold, with no regression elsewhere.
 - **No timing assertions in tests.** Tests count work (requests, downloads, copies) so a slow runner can't fail one.
 
@@ -15,7 +15,7 @@ Spots marked `<!-- number from the benchmark -->` wait for the 0.1.0 benchmark r
 
 **Settled sync.** When `data.toml`, `data.lock` and every placed file are as the last complete sync left them, `sync` stats each file and prints "nothing to do". `settled_plain` even skips parsing `data.toml` when its text hashes the same. *Why:* most `sync` calls change nothing, and a project of 100,000 files shouldn't pay to find out. *Cost:* a `.fetchloom/state` to keep right, and rules for when it may vouch (a file must look exactly as recorded, from before the state was written). <!-- number from the benchmark -->
 
-**Resolve only what drifted.** A lock entry's `spec` hash lets an unchanged dataset skip the network entirely. *Why:* a fresh clone's sync needs no request to know what to fetch. *Cost:* the spec's inputs are a contract. <!-- number from the benchmark -->
+**Resolve only what drifted.** A lock entry's `spec` hash lets an unchanged dataset skip resolving its source. *Why:* a fresh clone's sync needs no request to know what to fetch. Files the cache lacks still download. *Cost:* the spec's inputs are a contract. <!-- number from the benchmark -->
 
 **Commands that name datasets read only those.** `path iris` reads iris's pins, records and folder, and plans the datasets whose folders meet it, so a clash is still found. *Why:* `path` is called in loops by scripts. *Cost:* one more way a command can read less than the whole project. <!-- number from the benchmark -->
 
@@ -82,7 +82,7 @@ Rules that make a result believable:
 
 ```sh
 python3 bench/native.py --baseline /path/to/baseline --candidate /path/to/candidate \
-  --root /path/to/new-run --scenarios small,zip --rounds 10 --out /path/to/new-results
+  --root /path/to/fresh-run --scenarios small,zip --rounds 10 --out /path/to/results
 ```
 
 Use a fresh `--root` for each run, never a shared cache, and close other heavy work. It measures loopback wall time only, not a real link. Setup, the lab's full commands and the checks are in [bench/README.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md).

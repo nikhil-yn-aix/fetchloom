@@ -25,7 +25,7 @@ Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is 
 | `unconfirmed` | A question got no yes. Check the download's size and pass `--yes` if you approve. After a git merge, choose a side with `lock --ours <name>` or `--theirs <name>`; `--yes` never does. |
 | `lock.outdated` | `data.lock` is behind `data.toml`. Run `fetchloom lock` on purpose and commit the result. |
 | `source.changed` | `audit --check` found a newer version or a changed title, license or access. Read what changed, then `fetchloom lock --upgrade <name>` pins it. |
-| `data.not_ready` | `sync --strict` or `status --check` found data that isn't ready, or `audit --check` found a pinned file no site serves. The details name each file and what makes it ready. |
+| `data.not_ready` | `sync --strict` or `status --check` found data that isn't ready, or `audit --check` found a pinned file no site serves. The details summarize what's wrong and name up to 20 of them; with `--json`, the `result` lists every one. |
 | `usage` | The command line is wrong, or a setting holds a bad value. The error names which. |
 | `reference.invalid` | The link or id can't be read. Check how it is written in [sources](sources.md). |
 | `reference.unresolved` | The data site has nothing under that name, or none you can see. Check the name and your account. |
@@ -48,7 +48,7 @@ Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is 
 ## Good to know
 
 - `status` and `sync` exit 0 even when they find differences or keep an edited file. [Scripts and CI](../guides/scripts-and-ci.md#fail-when-the-data-isnt-ready) shows the flags that turn that into exit 1.
-- `cache verify` exits 30 when it finds changed bytes, or 50 when paths were unreadable. `cache gc` exits 50 if any removal fails.
+- `cache verify` exits 30 when it finds changed bytes, even if some paths were also unreadable. It exits 50 only when unreadable paths are all it found, so check both `changed` and `unreadable`. `cache gc` exits 50 if any removal fails.
 - A person who cancels a question, or presses Ctrl-C, sees a `Cancelled` or `Stopped` line, not `error:`.
 
 ## Where next

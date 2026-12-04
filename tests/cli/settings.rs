@@ -94,16 +94,16 @@ fn settings_show_each_value_and_where_it_came_from() -> Result {
 }
 
 /// a cache as fetchloom lays one out, in the sandbox's old-cache folder: 13 bytes a project's
-/// data/ links to, and 11 no other name holds.
-fn old_cache(sandbox: &Sandbox) -> Result<PathBuf> {
+/// data/ links to, and 11 no other name holds. none on a drive that makes no hardlink, as fat does.
+fn old_cache(sandbox: &Sandbox) -> Result<Option<PathBuf>> {
     let old = sandbox.folder("old-cache")?;
     for (bytes, linked) in [(&b"kept in data/"[..], true), (&b"only cached"[..], false)] {
         let hex = sha256_hex(bytes);
         let object = old.join("objects").join(&hex[..2]).join(&hex[2..]);
         std::fs::create_dir_all(object.parent().ok_or("no fan folder")?)?;
         std::fs::write(&object, bytes)?;
-        if linked {
-            std::fs::hard_link(&object, sandbox.work().join("linked.csv"))?;
+        if linked && std::fs::hard_link(&object, sandbox.work().join("linked.csv")).is_err() {
+            return Ok(None);
         }
     }
     std::fs::create_dir_all(old.join("partial"))?;
@@ -111,7 +111,7 @@ fn old_cache(sandbox: &Sandbox) -> Result<PathBuf> {
         old.join("CACHEDIR.TAG"),
         "Signature: 8a477f597d28d172789f06886806bc55\n# a cache made by fetchloom. backup tools can skip this folder.\n",
     )?;
-    Ok(old)
+    Ok(Some(old))
 }
 
 /// `settings set cache <folder>` with the settings file at `path` holding `before` as its cache:
@@ -134,7 +134,12 @@ fn moved(sandbox: &Sandbox, path: &std::path::Path, before: &str, folder: &str) 
 fn a_moved_cache_says_what_deleting_the_old_one_frees() -> Result {
     let sandbox = Sandbox::new()?;
     let path = settings_file(&sandbox)?;
-    let old = old_cache(&sandbox)?;
+    let Some(old) = old_cache(&sandbox)? else {
+        return crate::support::skipped(
+            "hardlinks",
+            "this drive makes no hardlink to a cached file",
+        );
+    };
     let documents = sandbox.folder("documents")?;
     std::fs::write(documents.join("thesis.tex"), b"mine\n")?;
     let new = sandbox.folder("place")?.join("new-cache");
@@ -169,7 +174,12 @@ fn a_moved_cache_says_what_deleting_the_old_one_frees() -> Result {
 fn a_cache_in_use_or_holding_imports_is_never_called_free_to_delete() -> Result {
     let sandbox = Sandbox::new()?;
     let path = settings_file(&sandbox)?;
-    let old = old_cache(&sandbox)?;
+    let Some(old) = old_cache(&sandbox)? else {
+        return crate::support::skipped(
+            "hardlinks",
+            "this drive makes no hardlink to a cached file",
+        );
+    };
     std::fs::create_dir(old.join("x"))?;
     let shown = old.display().to_string();
     let mut spellings = vec![old.join("x").join("..").display().to_string()];
@@ -213,7 +223,12 @@ fn a_relative_cache_in_a_linked_settings_file_is_the_one_runs_used() -> Result {
     std::fs::write(dotfiles.join("settings.toml"), "")?;
     std::os::unix::fs::symlink(dotfiles.join("settings.toml"), &path)?;
     let folder = path.parent().ok_or("no settings folder")?;
-    let old = old_cache(&sandbox)?;
+    let Some(old) = old_cache(&sandbox)? else {
+        return crate::support::skipped(
+            "hardlinks",
+            "this drive makes no hardlink to a cached file",
+        );
+    };
     std::fs::rename(&old, folder.join("cache"))?;
     let new = sandbox.folder("place")?.join("new-cache");
     let stderr = moved(&sandbox, &path, "cache", &new.display().to_string())?;

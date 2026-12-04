@@ -11,7 +11,7 @@ $ fetchloom path iris/Iris.csv
 /home/you/iris-study/data/iris/Iris.csv
 ```
 
-The path is the only thing on stdout, so a shell can use it directly: `head "$(fetchloom path -q iris/Iris.csv)"`. `-q` also silences the progress on stderr. Python and R call this too, as `fetchloom.path("iris")` and `fetchloom::path("iris")`. [Python and R](../reference/python-and-r.md) has both.
+The path is the only thing on stdout, so a shell can use it directly: `head "$(fetchloom path -q iris/Iris.csv)"`, or in PowerShell `Get-Content (fetchloom path -q iris/Iris.csv) -TotalCount 5`. `-q` also silences the progress on stderr. Python and R call this too, as `fetchloom.path("iris")` and `fetchloom::path("iris")`. [Python and R](../reference/python-and-r.md) has both.
 
 If the dataset isn't ready, `path` syncs that one dataset alone, as `fetchloom sync iris` would. The progress goes to stderr. With `--locked` it fails rather than change `data.lock`, which is what CI wants.
 

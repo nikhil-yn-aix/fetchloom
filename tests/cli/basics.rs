@@ -516,27 +516,6 @@ fn a_bare_run_prints_a_short_welcome_with_a_first_command() -> Result {
     Ok(())
 }
 
-/// the quick start in the readme matches what the welcome shows, bar its version line.
-#[test]
-fn the_readme_quick_start_is_the_first_run() -> Result {
-    let readme = std::fs::read_to_string(crate::support::workspace().join("README.md"))?
-        .replace("\r\n", "\n");
-    let (_, start) = readme
-        .split_once("## quick start\n")
-        .ok_or("README.md has no quick start")?;
-    let (_, block) = start
-        .split_once("```text\n")
-        .ok_or("the quick start shows no first run")?;
-    let (shown, _) = block.split_once("```").ok_or("the first run never ends")?;
-    let welcome = text(&Sandbox::new()?.run(&[])?.stdout)?;
-    // the version line is left out, so a release never dates the readme
-    let (_, welcome) = welcome
-        .split_once("\n\n")
-        .ok_or("the welcome has no version line")?;
-    assert_eq!(shown, welcome);
-    Ok(())
-}
-
 /// `--help`, `help` and `-h` open with what fetchloom does in one line and commands to copy, and
 /// leave the welcome to a bare run.
 #[test]

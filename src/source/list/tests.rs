@@ -33,6 +33,34 @@ fn refused(text: &str) -> Error {
 
 /// GNU's two modes and `md5 -r`'s one space, BSD's tagged lines, pooch's registry and a list of
 /// links all read as the same files with the same hashes.
+/// a list that powershell 5.1's `>` wrote says it is UTF-16 and how to save it as UTF-8, while
+/// other bytes that are not UTF-8 get the plain error.
+#[test]
+fn a_utf16_list_says_so_and_a_list_of_other_bytes_does_not() {
+    let wide = |bom: [u8; 2], units: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        bom.into_iter()
+            .chain(
+                "https://example.org/a.csv\r\n"
+                    .encode_utf16()
+                    .flat_map(units),
+            )
+            .collect()
+    };
+    for bytes in [
+        wide([0xff, 0xfe], u16::to_le_bytes),
+        wide([0xfe, 0xff], u16::to_be_bytes),
+    ] {
+        let error = read("links.txt", bytes.as_slice(), 10).unwrap_err();
+        assert_eq!(error.kind, Kind::Usage);
+        assert!(error.message.contains("UTF-16"), "{}", error.message);
+        assert!(error.help.unwrap().contains("Set-Content -Encoding utf8"));
+    }
+    let error = read("links.txt", &b"https://example.org/\xff\n"[..], 10).unwrap_err();
+    assert_eq!(error.message, "links.txt is not UTF-8 text");
+    let later = read("links.txt", &b"a.csv\n\xff\xfe\n"[..], 10).unwrap_err();
+    assert_eq!(later.message, "links.txt is not UTF-8 text");
+}
+
 #[test]
 fn every_published_form_reads_as_the_same_files() {
     let same = [

@@ -20,8 +20,8 @@ fn cache(read_only: bool) -> (TempDir, PathBuf) {
     (folder, object)
 }
 
-/// a project inside a sync client's folder gets the reason files were copied but no advice, since
-/// where the project lives is the person's choice and no setting allows links there.
+/// a project inside a sync client's folder gets the reason files were copied and that a folder
+/// outside the client lets fetchloom try links, which promises no zero disk use.
 #[test]
 fn synced_copy_advice_does_not_promise_zero_disk() {
     for (place, subject, expected) in [
@@ -36,11 +36,11 @@ fn synced_copy_advice_does_not_promise_zero_disk() {
             "iris is inside onedrive, which breaks links, so the file was copied",
         ),
     ] {
+        let because = Unlinked::Synced("onedrive").copied_because(place, subject);
+        assert_eq!(because.said, expected);
         assert_eq!(
-            Unlinked::Synced("onedrive")
-                .copied_because(place, subject)
-                .to_string(),
-            expected
+            because.help.as_deref(),
+            Some("a folder outside onedrive lets fetchloom try links")
         );
     }
 }

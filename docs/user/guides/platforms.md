@@ -21,7 +21,42 @@ The release programs aren't signed with a developer certificate.
 
 **Paths.** Use `/` in `data.toml`, on Windows too. Windows limits path length, so keep the project and cache folders short when a dataset nests deeply.
 
-**PowerShell.** Windows PowerShell 5.1 shows stderr as red `NativeCommandError` text when you redirect it with `2>&1`, even when the command worked; the exit code tells you whether it did. PowerShell 7 doesn't do this. fetchloom prints UTF-8, but PowerShell may read another code page, so a path with accents can come out wrong in a variable. Set `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first. `--json` is plain ASCII, so it reads the same under any code page.
+**A cache outside your profile.** A cache on a Dev Drive or any folder outside your user profile, such as `D:\fetchloom-cache`, warns `cache.foreign` on every command. A new folder there takes its permissions from the folders above it, so other users may be able to change the files your projects get. The check looks only at where the folder is, so it warns even after you lock the folder down. To keep others out, drop its inherited permissions and give only yourself access. In `cmd`:
+
+```text
+mkdir D:\fetchloom-cache
+icacls D:\fetchloom-cache /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+```
+
+PowerShell doesn't expand `%USERNAME%`; write `"${env:USERNAME}:(OI)(CI)F"`. Backup tools that run as another account can't read the folder then.
+
+## PowerShell
+
+Windows PowerShell 5.1 is the one Windows ships. PowerShell 7.4 and later don't do the first two things below.
+
+**Check `$LASTEXITCODE`, not `$?`.** fetchloom prints progress on stderr, and 5.1 treats any text a program writes there as an error. With `2>&1` it shows as red `NativeCommandError` text. With `2> file` the file holds UTF-16 `NativeCommandError` records. `$?` turns `False` after an exit 0, and under `$ErrorActionPreference = 'Stop'` the run throws although it worked. Read the exit code, and under `Stop` keep stderr empty with `-q`, `--json` or `2>$null`:
+
+```powershell
+fetchloom -q sync
+if ($LASTEXITCODE -ne 0) { "sync failed with exit $LASTEXITCODE" }
+```
+
+**Write files as UTF-8.** In 5.1, `>` and `Out-File` write UTF-16 and `Set-Content` writes your ANSI code page. fetchloom reads `data.toml`, `data.lock` and link lists as UTF-8, with or without a BOM, and refuses the rest:
+
+```text
+error: data.toml is not UTF-8 text
+  help: save it as UTF-8, then run `fetchloom status` again
+```
+
+Use `Set-Content -Encoding utf8`:
+
+```powershell
+'[datasets.iris]', 'ref = "hf:datasets/scikit-learn/iris"' | Set-Content -Encoding utf8 data.toml
+```
+
+**Paste-safe commands.** 5.1 has no `&&`. Use separate lines, or `;` when the second command doesn't depend on the first. Quote paths. A saved `.ps1` won't run on a default install: use `powershell -ExecutionPolicy Bypass -File script.ps1`, or `Unblock-File script.ps1` if a browser saved it.
+
+**Accents.** fetchloom prints UTF-8, but PowerShell may read another code page, so an accented path can come out wrong in a variable. Set `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first. `--json` is plain ASCII and reads the same under any code page.
 
 ## The short name
 

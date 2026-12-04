@@ -7,7 +7,8 @@ This page makes a small project, adds one dataset to it, reads the data from Pyt
 A project is a folder. Make one and add the iris measurements, a small classic on Hugging Face:
 
 ```text
-$ mkdir iris-study && cd iris-study
+$ mkdir iris-study
+$ cd iris-study
 $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
    Resolved hf:datasets/scikit-learn/iris@0bda0ce · 3 of 4 files · 16.6 KiB · license cc0-1.0
  Downloaded 3 files · 16.6 KiB in 82 ms
@@ -68,10 +69,11 @@ $ python look.py
 
 ## Lose the data, get it back
 
-Delete the data folder. fetchloom notices, and `sync` puts back exactly what the lock names:
+Delete the data folder (in PowerShell, `Remove-Item -Recurse -Force data`). fetchloom notices, and `sync` puts back exactly what the lock names:
 
 ```text
-$ rm -rf data && fetchloom status
+$ rm -rf data
+$ fetchloom status
     Missing data/iris/Iris.csv
     Missing data/iris/README.md
     Missing data/iris/database.sqlite
@@ -88,7 +90,7 @@ Nothing was downloaded. The cache, one shared folder of every file fetchloom has
 
 A teammate who clones your project gets the same result. Commit `data.toml` and `data.lock`, leave `data/` out (fetchloom writes a `.gitignore` for it), and they run `fetchloom sync` and get the same bytes, checked against the lock. Their cache is empty, so that sync downloads first.
 
-On most disks the three files aren't copies. They share their bytes with the cache's copy, so a second project that uses iris costs no more space. Where they're hard links, a second name for the same bytes, editing one in place would edit the cache's copy too, so fetchloom makes them read-only. If that happens anyway, the next sync notices and puts the right bytes back. [Cache and placement](../concepts/cache-and-placement.md) has the details.
+On most disks the three files aren't copies. They share their bytes with the cache's copy, so a second project that uses iris costs no more space. [Cache and placement](../concepts/cache-and-placement.md) says how, and why placed files are read-only.
 
 ## Undo it
 

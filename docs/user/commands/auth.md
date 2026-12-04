@@ -12,11 +12,11 @@ $ fetchloom auth
 
 `fetchloom auth login hf` asks for the key, and asks before saving it. `auth logout <account>` removes it. In scripts, `--with-token` reads the key from stdin. For any other website, `login` takes a host name and one of `--token`, `--header`, `--cookies` or `--browser`.
 
-Each key lands where that site's own tools read it, so one sign-in serves them too. [Private cloud storage](../guides/private-cloud-storage.md#where-keys-live) lists the places.
+A Hugging Face key lands where `hf auth login` puts it, a Kaggle key in `~/.kaggle` and a website login in `.netrc`, so those tools share it. Other keys, and any site token, header or cookies, stay with fetchloom, in the credential store or `credentials.json`. [Private cloud storage](../guides/private-cloud-storage.md#where-keys-live) lists the places.
 
 ## Gotchas
 
-- Keys never go in `data.toml` or `data.lock`. fetchloom refuses a link that carries one, since git would share it.
+- Keys never go in `data.toml` or `data.lock`. `add` refuses a link that carries one, since git would share it. A one-off `get` can use a signed link.
 - A key that a site refuses is named, and `auth` says whether the variable or the saved key was refused.
 - Competitions and gated datasets also need their terms accepted on the site, in a browser. A key alone won't do.
 - `logout` asks first when other tools read the same key file.

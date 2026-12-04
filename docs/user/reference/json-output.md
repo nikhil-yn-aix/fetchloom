@@ -2,7 +2,7 @@
 
 This page lists what `--json` prints: the envelope, each command's result fields, the warning kinds and the work counters.
 
-`--json` prints one document on stdout and nothing else, in ASCII: other characters become `\u` escapes. stderr stays empty, or holds plain progress lines with `--progress`. Every command takes it except `completions`. `fetchloom help agents` is a short version of this page.
+`--json` prints one document on stdout and nothing else, in ASCII: other characters become `\u` escapes. stderr stays empty, or holds plain progress lines with `--progress`, or log lines with `-vv` or `FETCHLOOM_LOG`. Parse stdout alone. Every command takes it except `completions`. `fetchloom help agents` is a short version of this page.
 
 ```json
 {"schema":1,"command":"path","status":"ok","result":{"path":"/home/you/iris-study/data/iris"},"warnings":[],"errors":[],"work":{"requests":0,"bytes_down":0,"retries":0,"resumes":0,"objects_written":0,"downloads_skipped":0,"reflinks":0,"hardlinks":0,"copies":0,"placed_from_cache":0,"mirror_objects":0,"mirror_bytes":0,"data_folder_objects":0,"data_folder_bytes":0,"reused_objects":0,"reused_bytes":0,"elapsed_ms":2}}
@@ -13,7 +13,7 @@ This page lists what `--json` prints: the envelope, each command's result fields
 - `schema`: the integer `1`. [Stability](../stability.md) says when it changes
 - `command`: the command that ran, such as `sync` or `cache gc`; `null` when none ran, as for `--version`
 - `status`: `ok` or `error`
-- `result`: the command's fields, listed below; on some failures the partial result, else `null`
+- `result`: the command's fields, listed below; `null` for most failures. A failure that comes after the work keeps it: a failed `status --check`, `audit --check` or `--strict` run (`data.not_ready`), and a partly done `drop`, `cache gc`, `cache verify`, `push`, `export` or `get`
 - `warnings`: objects with `kind`, `message`, `details` and `help`, present even with `-q`
 - `errors`: empty on success, else one object
 - `work`: counters of what the run did, on success and failure
@@ -30,11 +30,11 @@ An error object has `kind`, `message`, `details` (an array of lines), `help` (ad
 |---|---|
 | `add`, `remove`, `sync`, `lock` | `project`; `datasets`, the names whose pins changed; `lock_changed`; `placement`, or `null` for `lock`. `sync` adds `selected`, the names given or `null`. With `--dry-run`, also `dry_run` and `changes` (`place`, `replace`, `remove`, `download`, `unpack`, `to_download`). A `lock` that merged a git merge adds `merge` |
 | `exclude` | `project`; `excluded`, a `{path, dataset, archive, pattern}` record per file; `copied`; `lock_changed`; `placement` |
-| `drop` | `project`; `dropped`, `already`; `files`, `objects` and `bytes` freed; `placement`. With `--dry-run`, `dry_run` |
+| `drop` | `project`; `dropped`, `already`, and `absent` when a name has nothing here; `files`, `objects` and `bytes` freed; `placement`; `not_removed`, cache files that couldn't be removed. With `--dry-run`, `dry_run`. A run where some datasets were refused still frees the rest and keeps this result on the error |
 | `status` | `project`, the arrays [below](#status-arrays), and `to_download`: `files`, `bytes`, `sizes_unknown` and `time` of what a sync would fetch |
 | `list` | `datasets`: `name`, `ref`, `resolved`, `files`, `bytes`, `folder`, `title`, `license`, `doi`, `access` (`public`, `login`, `terms` or `unknown`), `locked_files` (`path`, `size`, `sha256`, `url`) and `downloaded`. A dropped dataset has `dropped`, and one waiting for its list has `waiting` |
 | `audit` | `project`, `files`, `served`, `unchecked`, and per dataset `name`, `files`, `served`, `on_mirrors`, `no_size`, `not_served`, `unchecked`, `lost_at_source`, `newer`, `changed`, `unlisted`, `latest` |
-| `diff` | `project`; `from` and `to`, each with `revision`, `commit` and `has_lock`; `datasets`: `name`, `change` (`added`, `removed` or `changed`), `fields`, `selection_changed`, the counts `added`, `removed`, `changed` and `relinked`, and `files` |
+| `diff` | `project`; `from` and `to`, each with `revision`, `commit` and `has_lock`; `datasets`: `name`, `change` (`added`, `removed` or `changed`), `renamed_from` when only the name changed, `unlisted` (the sides, `from` or `to`, whose commit lacks the file list, so their files weren't compared), `fields`, `selection_changed`, the counts `added`, `removed`, `changed` and `relinked`, and `files` |
 | `export` | `file`; `placed` and `sources`, a record per file; `unlocked`, `not_unpacked`, `no_link`, `left_out`; `citations`, for `bibtex`, `csl` and `ris` |
 | `push` | `target`, `started`, `selected`, `datasets`; `objects`, `bytes`; `planned`, `copied`, `present` and their `_bytes`; `replaced`, `trees`, `asks` |
 | `search` | `candidates`: `reference`, `title`, `source`, `size`, `downloads`, `note`, `time` |
@@ -53,7 +53,7 @@ With no command, `--version` returns `version` and `commit` (40 hex digits, or `
 
 ### Placement
 
-`placement` counts `placed`, `replaced`, `removed` and `unchanged`, and lists `kept` and `overwritten` (each `{path, reason}`), `restored`, `changed_copies` and `put_back`, with project-relative paths. A `kept` reason is `changed`, `shared`, `foreign`, `unneeded` or `blocked`.
+`placement` counts `placed`, `replaced`, `removed` and `unchanged`, and lists `kept` and `overwritten` (each `{path, reason}`), `restored`, `changed_copies` and `put_back`, with project-relative paths. A `kept` reason is `changed`, `shared`, `foreign`, `unneeded`, `blocked` or `tracked` (git tracks it, in an output's folder).
 
 ### Status arrays
 

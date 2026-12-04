@@ -1,13 +1,14 @@
 # Benchmarks
 
-How to run the benchmark lab: a disposable Linux network and filesystem setup that times fetchloom against the tools researchers use today. What each case measures, the fairness rules and how results are analysed live in [performance](../docs/dev/performance/README.md). To compare builds on Windows, macOS or another filesystem without this lab, use `native.py`; that page covers it too.
+How to run the benchmark lab: a disposable Linux network and filesystem setup that times fetchloom against the tools researchers use today. What each case measures, the fairness rules and how results are analyzed live in [how the benchmark is designed](../docs/dev/performance/method.md). To compare builds on Windows, macOS or another filesystem without this lab, use `native.py`; [performance](../docs/dev/performance/README.md#how-to-measure) covers it.
 
 The steps are requirements, setup, a smoke run, a pilot, the real run and teardown. Run them in that order, and never start the real run before the pilot has planned it.
 
 ## Requirements
 
 - Linux x86_64 with root, network namespaces, loop devices, ext4 and xfs, and cgroup v2 with the cpu, memory and io controllers.
-- Python 3.12 for the client environment, and [uv](https://docs.astral.sh/uv/getting-started/installation/) where root can run it. The runner and the renderer need only the standard library.
+- The system `python3` runs the scripts, which need only the standard library. It must start a new session in `posix_spawn`: check with `python3 -c 'import os; os.waitpid(os.posix_spawn("/bin/true", ["true"], {}, setsid=True), 0)'`, which prints nothing when it can.
+- [uv](https://docs.astral.sh/uv/getting-started/installation/), where root can run it. It builds the environment for the measured Python clients, which needs Python 3.12.
 - A local SSD for `FL_BENCH_ROOT` (default `/srv/fl-bench`) with at least 30 GiB free. Setup refuses a rotational or network-attached disk, because every fsync inside the test filesystems ends in an fsync of an image file on that disk.
 - Nothing else running. Dropping page caches affects the whole machine.
 
@@ -30,12 +31,13 @@ systemctl disable --now nginx
 
 The lab starts its own nginx in a network namespace, so disable the system service. Use an Ubuntu package snapshot if a pin has left the mirror.
 
-Ubuntu 26.04 needs two changes. It ships Rust's coreutils by default and the lab expects GNU's, so install `coreutils-from-gnu`. Its own Python is newer than the 3.12 the pinned clients need, so let uv install 3.12, as root, before setup:
+Ubuntu 26.04 needs one change. It ships Rust's coreutils by default and the lab expects GNU's, so install `coreutils-from-gnu`:
 
 ```sh
 apt-get install -y coreutils-from-gnu
-uv python install 3.12
 ```
+
+Its `python3` is newer than 3.12, and that is the one that runs the scripts. Don't point them at a uv-installed Python: uv's prebuilt CPython is built against an old glibc, so its `posix_spawn` can't start a new session, which the runner needs. uv still provides the 3.12 the measured clients need; the sync command below downloads it when the system has none.
 
 ### The AWS CLI
 
@@ -72,11 +74,11 @@ export FL_BENCH_ROOT="${FL_BENCH_ROOT:-/srv/fl-bench}"
 export FL_BENCH_VENV="${FL_BENCH_VENV:-/opt/fl-bench/venv}"
 python3 bench/lab.py setup
 export TMPDIR="$FL_BENCH_ROOT/scratch"
-UV_PROJECT_ENVIRONMENT="$FL_BENCH_VENV" UV_PYTHON_DOWNLOADS=never uv sync --project bench --locked
+UV_PROJECT_ENVIRONMENT="$FL_BENCH_VENV" uv sync --project bench --locked --python 3.12
 python3 -m unittest discover -s bench -p 'test_*.py'
 ```
 
-Setup creates the network namespace `flb-srv` with a veth pair, a private CA, nginx, and two 12 GiB sparse ext4 and xfs images mounted under `FL_BENCH_ROOT`. It turns off segmentation offloads on the veth ends and fails if any stays on. It never edits `/etc/hosts` or the system trust store, and it replaces only a lab that carries its own ownership marker. [Performance](../docs/dev/performance/README.md) lists what the lab changes on the machine.
+Setup creates the network namespace `flb-srv` with a veth pair, a private CA, nginx, and two 12 GiB sparse ext4 and xfs images mounted under `FL_BENCH_ROOT`. It turns off segmentation offloads on the veth ends and fails if any stays on. It never edits `/etc/hosts` or the system trust store, and it replaces only a lab that carries its own ownership marker. [How the benchmark is designed](../docs/dev/performance/method.md#what-the-lab-changes-on-the-machine) lists what the lab changes on the machine.
 
 ## Run
 
@@ -115,29 +117,50 @@ python3 bench/live.py --fetchloom "$benchmark_binary" --rounds 1 \
 python3 bench/project.py "$FL_BENCH_ROOT/results/pilot" > plan.json
 python3 -c 'import json; print(json.dumps(json.load(open("plan.json"))["comparators"]))' > comparators.json
 headline_rounds="$(python3 -c 'import json; print(json.load(open("plan.json"))["headline_rounds"])')"
+poor_scale="$(python3 -c 'import json; print(json.load(open("plan.json"))["scale"])')"
 ```
 
 `plan.json` holds the projected hours, the frozen `comparators`, the `scale` for the poor link's sizes, the `headline_rounds` (15 if the projection fits the main block, otherwise 10) and `apart`, the cases that run as a block of their own. `project.py` refuses a pilot that cannot stand for the real run, names why and exits 2; fix that before going on. A live pilot that missed a service only moves the live part to a daytime run, with its reason in `live_reason`.
 
 ### The real run
 
-Give every part the pilot's comparators and headline rounds, and `--poor-scale` from `plan.json` when it is below 1. Leave the live part for a daytime run when `plan.json` says so. When `apart` lists s3, give the ext4 run `--scenarios s1,s2r,s4,s5,s6,s7,s8,s10,s11,s12,s13,s14`, and run s3 last as its own block, as the last command does.
+Give each lab part the pilot's comparators and `headline_rounds`, and the ext4 run its `scale` as `--poor-scale`, which only changes the poor link's sizes. The live part takes none of these: `live.py` runs ten rounds of each service whatever `headline_rounds` says. Leave it for a daytime run when `plan.json` says `"live": "daytime"`.
+
+Run one of the next two ext4 commands, as `apart` in `plan.json` decides. With `"apart": []`, s3 runs inside the ext4 run:
 
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators comparators.json --headline-rounds "$headline_rounds" \
-  --profiles lan,home,poor,local --fs ext4 --seed 1729 --cpus 4-7 --server-cpus 2-3 \
+  --poor-scale "$poor_scale" --profiles lan,home,poor,local --fs ext4 --seed 1729 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/full/lab-ext4"
+```
+
+With `"apart": ["s3"]`, the ext4 run leaves s3 out, and s3 gets a block of its own after everything else:
+
+```sh
+python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators comparators.json --headline-rounds "$headline_rounds" \
+  --poor-scale "$poor_scale" --profiles lan,home,poor,local --fs ext4 --seed 1729 --cpus 4-7 --server-cpus 2-3 \
+  --scenarios s1,s2r,s4,s5,s6,s7,s8,s10,s11,s12,s13,s14 --out "$FL_BENCH_ROOT/results/full/lab-ext4"
+```
+
+Either way, then run xfs and live:
+
+```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators comparators.json --headline-rounds "$headline_rounds" \
   --profiles lan --scenarios s5 --fs xfs --seed 1729 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/full/lab-xfs"
 python3 bench/live.py --fetchloom "$benchmark_binary" --services zenodo,huggingface,kaggle,awsopendata \
   --seed 1729 --out "$FL_BENCH_ROOT/results/full/live"
+```
+
+Only with `"apart": ["s3"]`, last:
+
+```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators comparators.json --headline-rounds "$headline_rounds" \
   --profiles lan --scenarios s3 --fs ext4 --seed 1729 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/full/lab-apart"
 ```
 
-Every invocation needs a new `--out` folder. A run may come in parts, one `--profiles` or `--scenarios` slice for each folder under one results root; the renderer combines them as long as no case is measured twice. `--only-tools fetchloom,curl` narrows the clients, and `--services` the live services. A failed command, a timeout or a wrong hash is a failed record, never a short timing.
+Every invocation needs a fresh `--out` folder. A run may come in parts, one `--profiles` or `--scenarios` slice for each folder under one results root; the renderer combines them as long as no case is measured twice. `--only-tools fetchloom,curl` narrows the clients, and `--services` the live services. A failed command, a timeout or a wrong hash is a failed record, never a short timing.
 
 When the run is done, render the results and keep a copy:
 
@@ -163,4 +186,4 @@ The second setup checks that the lifecycle repeats cleanly. The Python environme
 
 ## Where next
 
-[Performance](../docs/dev/performance/README.md) explains each case, the variants and A/B comparison with `ab.py`, the CPU island check and how to add a client.
+[How the benchmark is designed](../docs/dev/performance/method.md) explains each case, the variants and A/B comparison with `ab.py`, the CPU island check and how to add a client. [Performance](../docs/dev/performance/README.md) says how to measure a change.

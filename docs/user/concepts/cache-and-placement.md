@@ -21,7 +21,7 @@ The default folder is `~/.cache/fetchloom` on Linux (or under `$XDG_CACHE_HOME`)
 
 ## Placing a file in a project
 
-Placing is putting a cached file where the project expects it. fetchloom tries three ways, in this order, and takes the first that works:
+Placing is putting a cached file where the project expects it. fetchloom tries three ways and takes the first that works. On Windows it tries a hardlink first for a read-only file, and a reflink next. Elsewhere the order is:
 
 1. **Reflink.** A separate file that shares the cached file's blocks on disk until one side changes. It costs no space. Btrfs, XFS, APFS and ReFS can do it.
 2. **Hardlink.** A second name for the very same file. It costs no space either. NTFS, ext4 and most other disks can do it.
@@ -57,7 +57,7 @@ ref = "hf:datasets/scikit-learn/iris"
 copy = true
 ```
 
-After `fetchloom sync`, that dataset's files are writable reflinks or copies, never hardlinks, so an edit can't reach the cache. Sync keeps files you edit, as [how it works](how-it-works.md#sync-keeps-your-edits) says. Keep your own results outside the data folder, and use `fetchloom exclude <path>` to leave a bad sample out for good.
+After `fetchloom sync`, that dataset's files are writable reflinks or copies, never hardlinks, so an edit can't reach the cache. Sync keeps files you edit, as [how it works](how-it-works.md#sync-keeps-your-edits) says. Take `copy` out again and the next sync turns unchanged copies back into read-only links; files you edited stay. Keep your own results outside the data folder, and use `fetchloom exclude <path>` to leave a bad sample out for good.
 
 ## Links need one drive
 
@@ -78,7 +78,7 @@ The files are right, but each project takes the full size of its data again. Fix
 export FETCHLOOM_CACHE=/path/on/the/projects/drive/fetchloom-cache
 ```
 
-Or save it once with `fetchloom settings set cache <folder>`. [Clusters](../guides/clusters.md#keep-the-project-and-the-cache-on-one-drive) compares the choices. Some places never get links, however you arrange them: FAT and exFAT drives, folders that OneDrive or Dropbox sync, and a read-only cache. [Platforms](../guides/platforms.md) lists them.
+In PowerShell that's `$env:FETCHLOOM_CACHE = 'D:\fetchloom-cache'`, for the session; a folder outside your profile warns `cache.foreign`, as [platforms](../guides/platforms.md#windows) explains. Or save it once with `fetchloom settings set cache <folder>`. [Clusters](../guides/clusters.md#keep-the-project-and-the-cache-on-one-drive) compares the choices. Some places never get links, however you arrange them: FAT and exFAT drives and a read-only cache. Folders that OneDrive or Dropbox sync never get hardlinks, but may still get reflinks or copies. [Platforms](../guides/platforms.md) lists them.
 
 ## Where next
 

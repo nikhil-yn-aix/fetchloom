@@ -18,7 +18,7 @@ By default it compares size and time, which is fast. `--verify` hashes every pla
 
 ## Gotchas
 
-- It exits 0 even with differences, since it's a report. In scripts, `status --check` exits 1 with `data.not_ready` while the data isn't ready, and names each file.
+- It exits 0 even with differences, since it's a report. In scripts, `status --check` exits 1 with `data.not_ready` while the data isn't ready, and names up to 20 files. `--json` keeps the full lists in `result`.
 
     ```text
     error: the data is not ready to use

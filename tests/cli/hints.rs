@@ -119,7 +119,7 @@ fn a_folder_that_is_not_there_or_a_data_toml_that_does_not_parse_says_what_to_do
     let stderr = text(&wide.stderr)?;
     assert_eq!(
         stderr,
-        "error: data.toml is not UTF-8 text\n  help: save it as UTF-8, then run `fetchloom status` again\n"
+        "error: data.toml is UTF-16 text, as powershell 5.1's `>` and `Out-File` write it\n  help: save it as UTF-8, for example with `Set-Content -Encoding utf8`, then run `fetchloom status` again\n"
     );
     Ok(())
 }

@@ -23,5 +23,7 @@ flate2 = "flate2"
 DOUB = "DOUB"
 
 [default.extend-words]
+# SDDL's name for Administrators, in the access lists the cache folder tests read
+ba = "ba"
 # SPSS's file type, which generated names leave out
 sav = "sav"

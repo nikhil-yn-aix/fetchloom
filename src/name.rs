@@ -773,6 +773,37 @@ pub(crate) fn system_file(name: &str) -> bool {
             .any(|made| name.eq_ignore_ascii_case(made))
 }
 
+/// `text` with the `\\?\` that starts a drive path and the `\\?\UNC\` that starts a share's written
+/// as a person writes them, as [`crate::machine::plain`] does for a path. any other `\\?\` stays.
+pub(crate) fn plain_text(text: &str) -> std::borrow::Cow<'_, str> {
+    const VERBATIM: &str = r"\\?\";
+    if !text.contains(VERBATIM) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut shown = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(VERBATIM) {
+        shown.push_str(&rest[..start]);
+        let after = &rest[start + VERBATIM.len()..];
+        let drive = after.as_bytes();
+        if let Some(share) = after.strip_prefix(r"UNC\") {
+            shown.push_str(r"\\");
+            rest = share;
+        } else if drive.len() >= 3
+            && drive[0].is_ascii_alphabetic()
+            && drive[1] == b':'
+            && drive[2] == b'\\'
+        {
+            rest = after;
+        } else {
+            shown.push_str(VERBATIM);
+            rest = after;
+        }
+    }
+    shown.push_str(rest);
+    std::borrow::Cow::Owned(shown)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1337,6 +1368,29 @@ mod tests {
             "__init__.py",
         ] {
             assert!(!made_by_tool(name), "{name}");
+        }
+    }
+
+    /// only the `\\?\` of a drive path or a share's goes, wherever the text holds one.
+    #[test]
+    fn plain_text_drops_the_long_prefix_of_drive_and_share_paths_only() {
+        for (text, shown) in [
+            (r"copy \\?\C:\a\b.csv now", r"copy C:\a\b.csv now"),
+            (
+                r"copy \\?\UNC\lab\data\b.csv now",
+                r"copy \\lab\data\b.csv now",
+            ),
+            (r"\\?\C:\a and \\?\d:\b", r"C:\a and d:\b"),
+            (r"\\?\Volume{1}\a", r"\\?\Volume{1}\a"),
+            (r"\\?\C:", r"\\?\C:"),
+            (r"\\?\", r"\\?\"),
+            (
+                r"C:\plain\path and \\lab\share",
+                r"C:\plain\path and \\lab\share",
+            ),
+            ("no paths", "no paths"),
+        ] {
+            assert_eq!(plain_text(text), shown, "{text}");
         }
     }
 }

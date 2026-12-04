@@ -39,7 +39,7 @@ Each part earns its place:
 - `resolved` is the exact version, here a commit. "Latest" is a moving target; a commit isn't.
 - `sha256`, a fingerprint of the file's bytes, is the file's identity. Same bytes, same fingerprint; change one bit and it differs. Because identity comes from the bytes and not from where they came from, a lab mirror, another tool's cache and the original site all answer to the same check. fetchloom takes the bytes from whichever is nearest and believes none of them until they hash right.
 - `size` and `url` let fetchloom plan a download, show a progress bar and resume.
-- `spec` is a hash of the parts of the `data.toml` entry that decide what's downloaded: `ref`, `select` and `exclude`. If it still matches, fetchloom keeps the entry without asking any server. That is why a fresh clone knows what to fetch with no network at all.
+- `spec` is a hash of the parts of the `data.toml` entry that decide what's downloaded: `ref`, `select` and `exclude`, plus `web_page` when it's on. If it still matches, fetchloom keeps the entry without asking any server. That is why a fresh clone knows what to fetch with no network at all.
 
 They're two files because they change for different reasons. You change the wish. A data site changes the finding. If they were one file, every edit would look like a fresh lookup and every lookup would look like an edit.
 

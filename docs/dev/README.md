@@ -13,7 +13,7 @@ cargo build --locked
 cargo run --locked -- --version
 ```
 
-`--locked` keeps `Cargo.lock` as committed, so you build what CI builds. The first build is slow, because it compiles the dependencies. Later builds reuse them.
+`--locked` keeps `Cargo.lock` as committed, so you build what CI builds. The first build is slow, since it compiles the dependencies.
 
 ## Run one test
 
@@ -25,7 +25,7 @@ cargo test --locked --lib threads::
 cargo test --locked --test cli caps::
 ```
 
-The first runs one unit test. The second runs its whole module. The third runs one scenario file of the CLI suite, which drives the real binary against local servers. [Testing and releasing](testing-and-releasing.md#test-layout) explains the layers and how to choose.
+The first runs one unit test. The second runs its whole module. The third runs one scenario file of the CLI suite, which drives the real binary against local servers; `cargo test --locked -- --ignored live_` runs the live service tests, which need the internet. Keep `live_`: `--ignored` alone also runs a test that rewrites fixtures. [Testing and releasing](testing-and-releasing.md#test-layout) explains the layers and how to choose.
 
 For a bug, write a test that fails on the current code first, at the lowest layer that shows it. Then fix, rerun that test, then its module.
 
@@ -45,16 +45,7 @@ python3 -m unittest discover -s bench
 typos
 ```
 
-CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesystems and the installed packages. [Testing and releasing](testing-and-releasing.md#ci-lanes) lists the lanes. On Windows, the [WSL gate](testing-and-releasing.md#wsl-gate) runs the Linux half.
-
-## Commands
-
-| To | Run |
-|---|---|
-| Test one adapter | `cargo test --locked --lib source::zenodo::` |
-| Test placing through the binary | `cargo test --locked --test cli placing::` |
-| Run live service tests (they need the internet) | `cargo test --locked -- --ignored` |
-| Build the docs site | `uv run --locked --project docs-site python python/build_site.py` |
+CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesystems and the installed packages. [Testing and releasing](testing-and-releasing.md#ci-lanes) lists the lanes. On Windows, the [WSL gate](testing-and-releasing.md#wsl-gate) runs the Linux half. To build the docs site, run `uv run --locked --project docs-site python python/build_site.py`.
 
 ## Repo map
 
@@ -66,8 +57,8 @@ CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesy
 | `tests/` | `cli/` runs the binary against scripted servers, `fixtures/` holds recorded answers and sample archives, `support/` holds helpers shared with the unit tests. |
 | `docs/` | These pages, the user guide and the manual page `man/fetchloom.1`. |
 | `docs-site/` | The site's pinned toolchain, its theme and the home page's recorded run. `zensical.toml` configures the site. |
-| `bench/` | The benchmark lab, `native.py` for comparing two builds on any filesystem, and the code that renders the results. |
-| `python/` | The Python helper package `fetchloom/`, plus the scripts CI and releases use to build the site, check packages and drive installed journeys, each with its tests. |
+| `bench/` | The benchmark lab, `native.py` for comparing two builds on any filesystem, and the renderer of the results. |
+| `python/` | The Python helper package `fetchloom/`, plus the scripts CI and releases use to build the site and check packages, each with its tests. |
 | `r/` | The R helper package. |
 | `skills/` | `fetchloom/SKILL.md`, the guide for coding agents. |
 | `.github/` | Workflows, issue and pull request templates, the security policy and the scripts the workflows call. |
@@ -77,7 +68,6 @@ CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesy
 | `pyproject.toml` | Builds the Python wheels with maturin, which ships the executable inside them. |
 | `action.yml`, `install.sh`, `install.ps1` | The GitHub Action, and the installers for Linux and macOS and for Windows. |
 | `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `llms.txt`, `CITATION.cff`, `LICENSE` | The front door, the change loop, release notes, the index for language models, citation data and the Apache-2.0 license. |
-| `.clippy.toml`, `.typos.toml`, `.gitattributes`, `.gitignore` | Tool settings. |
 
 ### Modules in `src/`
 
@@ -86,7 +76,7 @@ Each module's `//!` comment is the detail; this is the one-line version. [Archit
 | Module | Job |
 |---|---|
 | `lib`, `main` | `main` calls `lib::main`, which sets the crash message and runs `cli::run`. |
-| `cli` | Reads arguments, runs a command, prints, returns the exit code. One folder per command family; `sync/` holds the loop most commands share. |
+| `cli` | Reads arguments, runs a command, prints, returns the exit code. `sync/` holds the loop most commands share. |
 | `project` | `data.toml`, `data.lock` and the `.fetchloom` folder of what was placed. |
 | `plan` | Where every locked file lands, checked for clashes before anything is written. |
 | `source` | Turns a name into a listing of files: one adapter per data site, plus links, lists and local folders. |
@@ -100,9 +90,9 @@ Each module's `//!` comment is the detail; this is the one-line version. [Archit
 | `auth` | Accounts at the data sites: which key each takes, where it lives and how to check it. |
 | `account` | The plain data a refusal names and a key belongs to: an account or a login for one host. |
 | `settings` | Every setting, read once at the start, with where each value came from. |
-| `machine` | What the machine gives a run: processors, memory, open files, programs on `PATH` and the environment. |
+| `machine` | What the machine gives a run: processors, memory, open files, programs on `PATH`, the environment. |
 | `threads` | The optional ceiling on local worker groups. |
-| `space` | Free space on the download disk, and the largest file the disk can hold. |
+| `space` | Free space on the download disk, and the largest file it can hold. |
 | `output` | What gets printed: stdout carries the answer and stderr the story. |
 | `error` | Failures as stable kinds with exit codes, for people and scripts. |
 | `shown` | Links as messages show them, with secrets masked. |

@@ -14,7 +14,7 @@ Name several datasets to remove them together, and add `--dry-run` to see the pl
 
 ## Gotchas
 
-- It deletes only unchanged files that fetchloom placed. Files you edited, or put in a dataset's folder yourself, stay.
+- It deletes only unchanged files that are fetchloom's. Files it doesn't track stay, and so do files you edited. A file you put in a dataset's folder that holds a pinned file's bytes counts as fetchloom's: `sync` adopts it, and `remove` deletes it if unchanged, with a warning that it was already there. `remove --dry-run` shows what goes.
 - A dataset imported from your machine is removed only after a yes. Once `data/<name>` and the cache's copy are gone, no data site can give the files back. The run asks, and `--yes` answers for scripts:
 
     ```text

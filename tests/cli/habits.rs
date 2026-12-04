@@ -293,10 +293,9 @@ fn the_copy_reason_is_told_once_per_disk() -> Result {
         assert_eq!(output.status.code(), Some(0), "{stderr}");
         Ok(stderr)
     };
-    let told = "warning: data is inside onedrive, which breaks links, so files were copied\n";
+    let told = "warning: data is inside onedrive, which breaks links, so files were copied\n  help: a folder outside onedrive lets fetchloom try links\n";
     let first = inside("1", "iris")?;
     assert!(first.contains(told), "{first}");
-    assert!(!first.contains("outside onedrive"), "{first}");
     let second = inside("1", "wine")?;
     assert_eq!(
         fs::read(sandbox.work().join("data/wine/wine.csv"))?,

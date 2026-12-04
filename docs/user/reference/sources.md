@@ -38,7 +38,7 @@ A DOI leads to one of the sites above when fetchloom knows how to read that site
 
 ## Cloud buckets
 
-A folder of an object store is one dataset. A prefix that ends in `/`, or none, names the whole folder; a key names one object. A pasted https link to a bucket's folder works too.
+A folder of an object store is one dataset. A prefix that ends in `/`, or none, names the whole folder. A key without `/` at the end names one object if one exists, and otherwise is tried as a folder. End it with `/` to mean the folder. A pasted https link to a bucket's folder works too.
 
 | Store | Write it as |
 |---|---|
@@ -57,8 +57,8 @@ Any `https://` or `http://` link works, for one file or for a page fetchloom rec
 | A file | One file, named by the server |
 | A folder a web server lists, ending in `/` | One dataset of every file in the folder and below. Apache, nginx, lighttpd, Caddy, rclone and Python's `http.server` listings are read |
 | A page where a file was expected | Refused. `web_page = true` (or `--web-page`) keeps the page as the data |
-| A link with a token or a signed query | Refused, since `data.toml` and `data.lock` would keep and share the secret. Sign in once instead |
-| A link to a private network address | Refused unless the server is in `allowed_origins` |
+| A link with a token or a signed query | `add` refuses it, since `data.toml` and `data.lock` would keep and share the secret. Sign in once instead. A one-off `get` can use it |
+| A link to a private network address | Refused unless the server is in `allowed_origins`, or you typed its address in this `add` or `get` command. A project's links and redirects need `allowed_origins` |
 | `ftp://host/path` | Asked once over https, as `https://host/path`, and taken as that link when it serves |
 | `sftp:` | Refused. Copy the files with sftp or rclone, then `add` the copy |
 
@@ -85,7 +85,7 @@ A list is one dataset of the files it names. It can be a `SHA256SUMS` or `MD5SUM
 | `list:https://example.org/data/SHA256SUMS` | A list at a link. A link named `SHA256SUMS` or `md5sums.txt` is read as one |
 | `list:lists/files.txt` | A list inside the project, with `/` between folders. `fetchloom add -i links.txt` writes this |
 
-Commit a project's list with `data.toml`. `data.lock` pins each file by its link, so a clone syncs without the list. A list path can't leave the project or use `~` or `$`.
+A list is UTF-8 text too. Commit a project's list with `data.toml`. `data.lock` pins each file by its link, so a clone syncs without the list. A list path can't leave the project or use `~` or `$`.
 
 ## Local folders
 

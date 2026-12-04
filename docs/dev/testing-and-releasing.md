@@ -14,17 +14,11 @@ This page covers the test layout, how to run the narrowest test, what each CI la
 | `python/test_*.py`, `bench/test_*.py` | The Python helper, release and site scripts, the benchmark harness | `python3 -m unittest discover -s python` (and `-s bench`) |
 | Fuzz properties (bolero) | Parsers never panic | `cargo test --locked --lib fuzz_` |
 
-Put a test at the lowest layer that shows the behaviour. Use a CLI scenario when the exit status, files left on disk or recovery across commands is part of the contract. Tests never call `env::set_var`: they read settings once into a field the test sets, or set a variable on the child `Command`. They assert decisions on fixed inputs and *work counters* (requests, downloads, copies), never wall-clock time, so a slow runner can't fail one.
+Put a test at the lowest layer that shows the behavior. Use a CLI scenario when the exit status, files left on disk or recovery across commands is part of the contract. Tests never call `env::set_var`: they read settings once into a field the test sets, or set a variable on the child `Command`. They assert decisions on fixed inputs and *work counters* (requests, downloads, copies), never wall-clock time, so a slow runner can't fail one.
 
 ### The narrowest test
 
-```sh
-cargo test --locked --lib threads::tests::archives_share_the_cap_between_readers_and_writers -- --exact
-cargo test --locked --lib source::zenodo::
-cargo test --locked --test cli placing::
-```
-
-A filter that matches nothing runs zero tests and passes, so check the count.
+[The developer guide](README.md#run-one-test) shows the commands. A filter that matches nothing runs zero tests and passes, so check the count.
 
 ### Debug-only hooks
 
@@ -40,21 +34,21 @@ Run the owning test first and read the diff, then `cargo insta review`. Never ac
 
 ## CI lanes
 
-`.github/workflows/ci.yml` runs on pushes to main, pull requests, merge groups and manual dispatch. The one required check is `ci`: it needs every job below to report `success`, and a skip counts as failure. On a push to main, `verified` looks for a pull-request run of `ci` that already passed on the same commit, so main doesn't repeat it.
+`.github/workflows/ci.yml` runs on pushes to main, pull requests, merge groups and manual dispatch. The one required check is `ci`: it needs every job below to succeed, and a skip counts as failure, except for jobs skipped after `verified` finds a pull-request run of `ci` that already passed on the same commit (so main doesn't repeat it), and `artifacts`, `action` and `r` when the run's scope is `tests`.
 
 | Lane | What it runs |
 |---|---|
 | `quality` | rustfmt, cargo-deny, zizmor, cargo-machete, typos, ruff, ShellCheck, PSScriptAnalyzer, `python3 -m unittest discover -s bench` |
-| `clippy` | `cargo clippy --all-targets --locked -- -D warnings` on Linux and Windows, plus `cargo clippy --release --locked -- -D warnings` on Linux |
+| `clippy` | The two clippy commands of the [gate](README.md#the-full-gate), on Linux and Windows (release only on Linux) |
 | `test` | The suite through nextest on Ubuntu x86_64 and arm64, Windows arm64 and macOS arm64, with rustdoc and the Python tests |
 | `windows` | The same on Windows x86_64 (NTFS) |
-| `macos-fs`, `windows-fs` | The disk-touching tests again on HFS+, exFAT, ReFS, exFAT and FAT32 |
+| `macos-fs`, `windows-fs` | The disk-touching tests again on HFS+ and exFAT (macOS), ReFS, exFAT and FAT32 (Windows) |
 | `snapshots` | Every committed snapshot is used and none is pending |
 | `docs` | Builds the site with `python/build_site.py`, then checks it and its links |
 | `artifacts` | Builds the six packaged targets and runs the installed-artifact journeys |
 | `action`, `r` | `action.yml` on three systems; `R CMD check` for `r/` |
 
-nextest runs a failing test once more and still reports a pass-on-retry as failed (`flaky-result = "fail"`). A test is killed after 180 s: a hang guard, not a speed assertion. `python/ci_tests.py` proves nextest ran exactly the tests Cargo lists. The weekly lanes (`deep.yml` on Tuesdays: coverage, fuzzing, links, workflow audits, and manual mutation tests; `live.yml` on Mondays) are outside the required result.
+nextest runs a failing test once more and still reports a pass-on-retry as failed (`flaky-result = "fail"`). A test is killed after 180 s: a hang guard, not a speed assertion. `python/ci_tests.py` proves nextest ran exactly the tests Cargo lists. The weekly lanes (`deep.yml` on Tuesdays: coverage, fuzzing, links, workflow audits, mutation tests; `live.yml` on Mondays) are outside the required result.
 
 ## Filesystems
 
@@ -73,15 +67,9 @@ git -C ~/fetchloom fetch origin main
 git -C ~/fetchloom worktree add --detach ~/fetchloom-gate origin/main
 cd ~/fetchloom-gate
 export CARGO_TARGET_DIR="$HOME/fetchloom-target"
-cargo fmt --all -- --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo clippy --release --locked -- -D warnings
-cargo test --locked
-python3 -m unittest discover -s python
-python3 -m unittest discover -s bench
 ```
 
-Keep build output on the Linux filesystem, and remove the worktree afterwards.
+Then run the [full gate](README.md#the-full-gate) there. Keep build output on the Linux filesystem, and remove the worktree afterwards.
 
 ## XFS loop mount
 
@@ -104,11 +92,11 @@ Unmount even if tests fail.
 
 ## Live tests
 
-Tests marked `#[ignore]` talk to real services. Each is named `live_` and states its hosts in its ignore reason. A changed upstream record can fail one.
+Tests marked `#[ignore]` talk to real services. Each is named `live_` and states its hosts in its ignore reason. A changed upstream record can fail one. Keep the `live_` filter: another ignored test writes fixtures into the repository.
 
 ```sh
-cargo test --locked -- --list --ignored
-cargo test --locked --lib source::zenodo::tests::live_zenodo -- --ignored --exact
+cargo test --locked -- --list --ignored live_
+cargo test --locked --lib source::invenio::tests::live_zenodo -- --ignored --exact
 ```
 
 Most use no credentials; the few that do skip and say so without them. `live.yml` runs them weekly on Linux, Windows and macOS. A failure is classified as service, configuration or product, never retried until green.
@@ -142,14 +130,7 @@ To rehearse without a tag, dispatch `release.yml` against a branch. Only the rea
 
 ### Why the checks are shaped this way
 
-Checksums come from the same release as the archive, so they show a download arrived whole, not who built it: whoever can replace an archive can replace `SHA256SUMS` too. The attestation is the stronger check. A bare `--repo` would accept an attestation any workflow of the repository made from any ref, so every instruction names the release workflow and the tag. A user who wants to check one archive before unpacking does:
-
-```sh
-gh release download v0.1.0 --repo nikhil-yn-aix/fetchloom --pattern 'fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz'
-gh attestation verify fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz --repo nikhil-yn-aix/fetchloom \
-    --signer-workflow nikhil-yn-aix/fetchloom/.github/workflows/release.yml --source-ref refs/tags/v0.1.0 \
-    --deny-self-hosted-runners
-```
+Checksums come from the same release as the archive, so they show a download arrived whole, not who built it: whoever can replace an archive can replace `SHA256SUMS` too. The attestation is the stronger check. A bare `--repo` would accept an attestation any workflow of the repository made from any ref, so every instruction names the release workflow and the tag. A user who wants to check one archive before unpacking downloads it with `gh release download --pattern` and runs `gh attestation verify` on it with the same four flags. The header of `install.sh` has the full command.
 
 ### Publishing
 
@@ -157,7 +138,7 @@ Nothing reaches a package index until someone has looked at the draft. `publish.
 
 ### Artifacts
 
-Six archives, two Debian packages, six wheels, a CycloneDX SBOM, the two installers and `SHA256SUMS`. Archives are packed so equal inputs give equal bytes: file times come from the tag commit and entries are sorted with owners zeroed. Each carries `THIRD-PARTY-LICENSES`, made with cargo-about. Each wheel holds the executable and gets an `fl` launcher from `python/wheel_scripts.py`. The macOS and Windows binaries aren't signed or notarised.
+Six archives, two Debian packages, six wheels, a CycloneDX SBOM, the two installers and `SHA256SUMS`. Archives are packed so equal inputs give equal bytes: file times come from the tag commit and entries are sorted with owners zeroed. Each carries `THIRD-PARTY-LICENSES`, made with cargo-about. Each wheel holds the executable and gets an `fl` launcher from `python/wheel_scripts.py`. The macOS and Windows binaries aren't signed or notarized.
 
 ## Where next
 

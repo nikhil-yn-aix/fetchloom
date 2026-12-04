@@ -40,7 +40,7 @@ A project whose `data.toml` is gone stops being registered, so its files become 
 
 ## verify
 
-`fetchloom cache verify` hashes every cached file again. A file whose bytes changed is reported, exits 30 with `integrity.mismatch`, and is downloaded again the next time it is needed. Where a project's file was linked to the changed copy, `fetchloom sync` puts the pinned bytes back and keeps the changed ones as `<file>.changed`.
+`fetchloom cache verify` hashes every cached file again. A file whose bytes changed is reported and exits 30 with `integrity.mismatch`. One that came from a data site or mirror is downloaded again the next time it is needed. An imported file has no source to ask, so it comes back only from a folder mirror, or by adding the folder again. If fetchloom can't mark a changed file, it names it and the file isn't repaired until you fix its permissions and verify again. Where a project's file was linked to the changed copy, `fetchloom sync` puts the pinned bytes back and keeps the changed ones as `<file>.changed`.
 
 ## Where next
 

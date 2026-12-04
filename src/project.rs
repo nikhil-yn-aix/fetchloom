@@ -41,6 +41,10 @@ const LOCK_MOST: u64 = 1 << 30;
 /// `fetchloom add` writes, and far less than a machine's memory, so a planted file is refused
 /// first.
 const MANIFEST_MOST: u64 = 256 << 20;
+
+/// what to do with a UTF-16 file, which powershell 5.1 makes of a plain `>` or `Out-File`.
+const SAVE_AS_UTF8: &str =
+    "save it as UTF-8, for example with `Set-Content -Encoding utf8`, then run the command again";
 /// the file in `.fetchloom` holding a [`Pending`] line, then the data.lock a command writes after
 /// data.toml. it exists from before the first write until the second is done.
 const PENDING: &str = "pending-lock";
@@ -415,12 +419,17 @@ impl Project {
         }
         match read_text(file, found.len(), MANIFEST_MOST) {
             Ok(text) => Ok(text),
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(Error::new(
+            Err(Unread::Utf16) => Err(Error::new(
+                Kind::ProjectInvalid,
+                "data.toml is UTF-16 text, as powershell 5.1's `>` and `Out-File` write it",
+            )
+            .help(SAVE_AS_UTF8)),
+            Err(Unread::NotUtf8) => Err(Error::new(
                 Kind::ProjectInvalid,
                 "data.toml is not UTF-8 text",
             )
             .help("save it as UTF-8, then run the command again")),
-            Err(err) => Err(self.unreadable(manifest::FILE, &err)),
+            Err(Unread::Io(err)) => Err(self.unreadable(manifest::FILE, &err)),
         }
     }
 
@@ -538,12 +547,17 @@ impl Project {
         lock::fits_file(found.len())?;
         match read_text(file, found.len(), LOCK_MOST) {
             Ok(text) => Ok(Some(text)),
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(Error::new(
+            Err(Unread::Utf16) => Err(Error::new(
+                Kind::ProjectInvalid,
+                "data.lock cannot be read: it is UTF-16 text, as powershell 5.1's `>` and `Out-File` write it",
+            )
+            .help(format!("save it as UTF-8, or {}", lock::recovery()))),
+            Err(Unread::NotUtf8) => Err(Error::new(
                 Kind::ProjectInvalid,
                 "data.lock cannot be read: it is not UTF-8 text",
             )
             .help(lock::recovery())),
-            Err(err) => Err(self.unreadable(lock::FILE, &err)),
+            Err(Unread::Io(err)) => Err(self.unreadable(lock::FILE, &err)),
         }
     }
 
@@ -1605,12 +1619,28 @@ fn too_big(name: &str, found: u64, most: u64) -> Error {
     )
 }
 
+/// why a file's text could not be read.
+enum Unread {
+    Io(io::Error),
+    /// the file starts with a UTF-16 byte order mark, as powershell 5.1's `>` writes one.
+    Utf16,
+    NotUtf8,
+}
+
 /// the text of `file`, `found` bytes long, up to `most` bytes. it is sized up front, as
 /// `fs::read_to_string` sizes it, so a big file is copied once.
-fn read_text(file: File, found: u64, most: u64) -> io::Result<String> {
-    let mut text = String::with_capacity(usize::try_from(found).unwrap_or_default());
-    file.take(most).read_to_string(&mut text)?;
-    Ok(text)
+fn read_text(file: File, found: u64, most: u64) -> Result<String, Unread> {
+    let mut bytes = Vec::with_capacity(usize::try_from(found).unwrap_or_default());
+    file.take(most)
+        .read_to_end(&mut bytes)
+        .map_err(Unread::Io)?;
+    String::from_utf8(bytes).map_err(|err| {
+        if crate::source::list::starts_utf16(err.as_bytes()) {
+            Unread::Utf16
+        } else {
+            Unread::NotUtf8
+        }
+    })
 }
 
 /// `path`, a path in the project with `/` between names, joined below `root` with this system's
@@ -3182,7 +3212,7 @@ mod tests {
     fn invalid_utf8_metadata_has_a_project_error_and_a_recovery_step() {
         let (_dir, project) = project(&[]);
         for name in [manifest::FILE, lock::FILE] {
-            fs::write(project.root.join(name), [0xff, 0xfe]).unwrap();
+            fs::write(project.root.join(name), [0xff, 0x80]).unwrap();
         }
         let manifest = project.manifest().unwrap_err();
         assert_eq!(manifest.kind, Kind::ProjectInvalid);
@@ -3192,6 +3222,34 @@ mod tests {
         assert_eq!(lock.kind, Kind::ProjectInvalid);
         assert!(lock.message.contains("UTF-8"));
         assert_eq!(lock.help.as_deref(), Some(lock::recovery().as_str()));
+    }
+
+    /// powershell 5.1's `>` writes UTF-16 with a byte order mark, and the error says so.
+    #[test]
+    fn utf16_metadata_says_it_is_utf16_and_how_to_save_it_as_utf8() {
+        let (_dir, project) = project(&[]);
+        let wide: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain("[datasets]\n".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        for name in [manifest::FILE, lock::FILE] {
+            fs::write(project.root.join(name), &wide).unwrap();
+        }
+        let manifest = project.manifest().unwrap_err();
+        assert_eq!(manifest.kind, Kind::ProjectInvalid);
+        assert!(manifest.message.contains("UTF-16"), "{}", manifest.message);
+        assert!(
+            manifest
+                .help
+                .unwrap()
+                .contains("Set-Content -Encoding utf8")
+        );
+        let lock = project.lock_and_text().unwrap_err();
+        assert_eq!(lock.kind, Kind::ProjectInvalid);
+        assert!(lock.message.contains("UTF-16"), "{}", lock.message);
+        let help = lock.help.unwrap();
+        assert!(help.starts_with("save it as UTF-8"), "{help}");
+        assert!(help.contains(&lock::recovery()), "{help}");
     }
 
     /// the message names the merge, not the TOML mistake its conflict lines make, in either of

@@ -13,11 +13,11 @@ Public data needs no account. For private data, fetchloom uses the keys your clo
 | Google Drive, shared with some people | `drive_folders` | the same credentials, with a Drive scope |
 | Azure Blob Storage | `azure_containers` | `az login`, a SAS or an account key |
 
-Every request goes without a key first, so a public bucket never sees one. The key follows only if the store refuses, and only to the host that refused. For an unlisted private bucket, the error says to add it to `s3_buckets` if you trust it with your AWS keys.
+Reads go without a key first, so a public bucket never sees one. The key follows only if the store refuses, and only to the host that refused. With S3, the later requests to that bucket are signed too. An S3 `push` is different: you named its target, so it signs from its first request. For an unlisted private bucket, the error says to add it to `s3_buckets` if you trust it with your AWS keys.
 
 ## Where keys live
 
-[`fetchloom auth`](../commands/auth.md) shows who you're signed in to, and `auth login <source>` saves a key once, where that site's own tools read it: Hugging Face keys where `hf auth login` puts them, Kaggle keys in `~/.kaggle`, website logins in `.netrc`. Everything else goes in the system's credential store, or, with none, in `credentials.json` in fetchloom's settings folder, readable by you only. The cloud keys (AWS, Google, Azure) are the clouds' own; fetchloom reads them and never saves a copy. A variable such as `HF_TOKEN` wins over a saved key; [environment](../reference/environment.md) lists them all.
+[`fetchloom auth`](../commands/auth.md) shows who you're signed in to, and `auth login <source>` saves a key once, where that site's own tools read it: Hugging Face keys where `hf auth login` puts them, Kaggle keys in `~/.kaggle`, website logins in `.netrc`. Everything else goes in the system's credential store, or, with none, in `credentials.json` in fetchloom's settings folder. On Linux and macOS only you can read it. On Windows it takes its folder's permissions, which keep other users out of your profile, so a settings folder outside it can be readable by others, and fetchloom warns. The credential store, or a protected profile folder, is the safer home. The cloud keys (AWS, Google, Azure) are the clouds' own; fetchloom reads them and never saves a copy. A variable such as `HF_TOKEN` wins over a saved key; [environment](../reference/environment.md) lists them all.
 
 A key never appears in `data.toml`, `data.lock`, the cache, a log or `--json` output.
 
@@ -32,12 +32,12 @@ s3_buckets = ["s3://lab-raw", "s3:https://minio.lab.example:9000/scans"]
 fetchloom finds keys where the AWS tools do, in this order:
 
 1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (with `AWS_SESSION_TOKEN` for temporary keys).
-2. The profile `AWS_PROFILE` names, else `default`, in `~/.aws/credentials` and `~/.aws/config`: keys, a `credential_process`, or a role or SSO sign-in.
+2. The profile `AWS_PROFILE` names, else `AWS_DEFAULT_PROFILE`, else `default`, in `~/.aws/credentials` and `~/.aws/config`: keys, a `credential_process`, or a role or SSO sign-in.
 3. With neither, the AWS CLI's default chain: a container's or machine's own role.
 
-Roles and SSO need the AWS CLI 2.9 or later; fetchloom asks it for keys only after a listed bucket refused a request. An expired SSO sign-in says to run `aws sso login`. A listed bucket with no keys stops with `auth.required` (exit 40).
+Roles and SSO need the AWS CLI 2.9 or later; fetchloom asks it for keys only after a listed bucket refused a read, or at once for a push. An expired SSO sign-in says to run `aws sso login`. A listed bucket with no keys stops with `auth.required` (exit 40).
 
-Only the key's id and a signature go out; the secret stays here. At another service, keys go only where `AWS_ENDPOINT_URL_S3` or the profile's `endpoint_url` points, never to AWS.
+Only the key's id and a signature go out, plus the session token when the keys are temporary; the secret stays here. At another service, keys go only where `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` or the profile's `endpoint_url` points, never to AWS.
 
 ## Private Google Drive files
 
@@ -70,7 +70,7 @@ fetchloom has no telemetry and no update check. A request goes out only for work
 - Search words go to the sites that search; a reference goes to the site it names, and a DOI to doi.org first.
 - A download goes to the file's host, or to a mirror you named, which is asked by SHA-256 alone.
 - A key goes over HTTPS to its own host only, never after a redirect leaves it.
-- When a pinned file's link and site no longer give it, its SHA-256 goes to Software Heritage, then the Wayback Machine, unless the host is private or a key was used. `fetchloom settings set web_archives false` turns both off.
+- When a pinned file's link and site no longer give it, Software Heritage gets its SHA-256, then the Wayback Machine gets the original link, unless the host is private or a key was used. The Wayback Machine never gets a link with a login or query, or a share link. `fetchloom settings set web_archives false` turns both off.
 - Every request says `fetchloom/0.1.0` in its `User-Agent`.
 
 A path on your machine never leaves it. Your repository shares each dataset's reference, links, file names, sizes and SHA-256.

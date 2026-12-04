@@ -23,7 +23,7 @@ Each line is the reference, the title and, where the site says, the size, separa
 
 - Without `--source`, it searches Hugging Face, Kaggle, Zenodo, GEO and OpenNeuro. ENA, DANDI, arXiv and Semantic Scholar are searched only when you name them: `--source arxiv`.
 - Sizes are what each site lists. A zipped download is larger once unpacked.
-- `--limit` is per site, 1 to 20. Without it you get 12 in all, the best of each site.
+- `--limit` is per site, 1 to 20. Without it you get up to 12 in all, and no more than 3 from any one site.
 - A site that is down is left out, and the run says so. The others still answer.
 - `fetchloom add iris` and `fetchloom get iris` search too, then ask you to pick at a terminal.
 

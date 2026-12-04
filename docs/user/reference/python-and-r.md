@@ -43,7 +43,7 @@ frame = pandas.read_csv(fetchloom.get("https://example.org/iris.csv", "data.csv"
 | `locked` | Raise `lock.outdated` instead of updating `data.lock` |
 | `verify` | Hash every placed file, as `sync --verify` does |
 
-`path()` syncs the dataset first when it isn't in place. A file already at `get`'s `path` with the same bytes is returned as it is, so running a cell again is safe. Without `path`, an archive is unpacked into the folder. The files there may be read-only links to the cache; the file at `path` is your own writable copy.
+`path()` syncs the dataset first when it isn't in place. A file already at `get`'s `path` with the same bytes is returned as it is, so running a cell again is safe. Without `path`, a supported archive is unpacked into the folder; a RAR stays packed. The files there may be read-only links to the cache; the file at `path` is your own writable copy.
 
 ### Errors and warnings
 
@@ -87,12 +87,13 @@ table <- read.csv(fetchloom::download("https://example.org/data.csv", "data.csv"
 
 The arguments mean what the Python keywords mean. `download()` is Python's `get()`; a function named `get` would hide `base::get`.
 
-A failure stops with a condition of class `fetchloom_error`, holding `kind` (`NA` when no JSON came back), `message`, `details`, `help`, `code` and `result`. Each warning is an R warning of class `fetchloom_warning`.
+A failure stops with a condition of class `fetchloom_error`, holding `kind` (`NA` when no JSON came back), `message`, `details`, `help`, `code` and `result`. Each warning is an R warning of class `fetchloom_warning`. A missing `fetchloom` program is the exception: it raises a plain R error, so keep a general `error` handler beside the class one.
 
 ```r
 tryCatch(
   fetchloom::path("irs"),
-  fetchloom_error = function(error) message(error$kind, ": ", error$help)
+  fetchloom_error = function(error) message(error$kind, ": ", error$help),
+  error = function(error) message(conditionMessage(error))
 )
 ```
 

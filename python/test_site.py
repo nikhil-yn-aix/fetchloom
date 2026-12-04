@@ -322,7 +322,6 @@ class Fonts(unittest.TestCase):
             drawn.update(character for code in blocks + spans for character in code)
         lacking = sorted(character for character in drawn
                          if not any(low <= ord(character) <= high for low, high in self.LATIN))
-        self.assertTrue(lacking)
         for character in lacking:
             with self.subTest(character=f"U+{ord(character):04X}"):
                 self.assertTrue(any(low <= ord(character) <= high for low, high in claimed))
@@ -361,12 +360,16 @@ class BuiltSite(Folder):
                                              'format!("docs: {SITE}\\nreport a bug: {}", ISSUES)')
         self.write(root / "src/source/gitlab.rs", 'const SITE: &str = "https://gitlab.com";\nformat!("{SITE}/api/v4/projects")')
         self.write(root / "src/place.rs", 'format!("see {}", site!("user/guides/private-cloud-storage/#private-google-drive-files"))')
-        self.write(root / "docs/user/commands/global-options.md")
         self.write(root / "tests/cli/snapshots/help.snap",
                    "docs: https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-s3-buckets.\n")
         self.write(root / "README.md", "[install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/)\n")
+        self.write(root / "llms.txt", "- [JSON](https://nikhil-yn-aix.github.io/fetchloom/user/reference/json-output/)\n")
+        self.write(root / ".github/SECURITY.md", "see https://nikhil-yn-aix.github.io/fetchloom/dev/security/.\n")
+        self.write(root / ".github/ISSUE_TEMPLATE/bug_report.md",
+                   "[report](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/#collect-a-debug-report)\n")
+        self.write(root / ".github/workflows/pages.yml", "# deb https://nikhil-yn-aix.github.io/fetchloom/apt ./\n")
         self.write(root / "python/fetchloom/__init__.py",
-                   '"""https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-helper/ describes them."""\n')
+                   '"""https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-and-r/ describes them."""\n')
         self.assertEqual(check_site.printed(root), {
             "https://nikhil-yn-aix.github.io/fetchloom/",
             "https://nikhil-yn-aix.github.io/fetchloom/user/commands/",
@@ -376,7 +379,10 @@ class BuiltSite(Folder):
             "https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-google-drive-files",
             "https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/#private-s3-buckets",
             "https://nikhil-yn-aix.github.io/fetchloom/user/start/install/",
-            "https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-helper/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-and-r/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/reference/json-output/",
+            "https://nikhil-yn-aix.github.io/fetchloom/dev/security/",
+            "https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/#collect-a-debug-report",
         })
 
     def test_an_address_reaches_its_page_and_heading(self):

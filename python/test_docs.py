@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import build_site
 import docs_index
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,17 @@ def links(page):
     for number, line in prose(page):
         for link in re.findall(r"\[[^]]*\]\(([^)\s]+)\)", line):
             yield number, link
+
+
+def site_file(address):
+    """the file and heading a site address names: a docs page, or a file the site copies from the
+    repository, such as llms.txt. the file is None when the repository has none for it."""
+    path, _, fragment = address[len(build_site.SITE_URL):].partition("#")
+    docs = ROOT / "docs"
+    pages = {build_site.page_url(page.relative_to(docs).as_posix()): page
+             for page in docs.rglob("*.md") if page.name != "SUMMARY.md"}
+    file = pages.get(path) or (ROOT / path if path and not path.endswith("/") else None)
+    return (file if file and file.is_file() else None), fragment
 
 
 def anchors(page):
@@ -160,7 +172,7 @@ class HelperPage(unittest.TestCase):
     def test_each_function_is_listed_with_its_parameters_and_defaults(self):
         import fetchloom
 
-        page = (ROOT / "docs/user/reference/python-helper.md").read_text(encoding="utf-8")
+        page = (ROOT / "docs/user/reference/python-and-r.md").read_text(encoding="utf-8")
         listed = dict(re.findall(r"^\| `fetchloom\.(\w+)\((.*?)\)` \|", page, re.M))
         self.assertEqual(set(listed), {"sync", "path", "get"})
         for name, written in listed.items():
@@ -198,19 +210,21 @@ class DocumentationLinks(unittest.TestCase):
 
     def test_links_reach_their_files_and_headings(self):
         pages = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", ROOT / "llms.txt"]
-        for folder in ("docs", "bench", "skills", "python"):
+        for folder in ("docs", "bench", "skills", "python", ".github"):
             pages += sorted((ROOT / folder).rglob("*.md"))
         for page in pages:
             for number, link in links(page):
                 path, _, fragment = link.partition("#")
-                if link.startswith(BLOB):
+                if link.startswith(build_site.SITE_URL):
+                    target, fragment = site_file(link)
+                elif link.startswith(BLOB):
                     target = ROOT / unquote(path[len(BLOB):])
                 elif re.match(r"[a-z]+:", link):
                     continue
                 else:
                     target = (page.parent / unquote(path)).resolve() if path else page
                 with self.subTest(page=page.relative_to(ROOT).as_posix(), line=number, link=link):
-                    self.assertTrue(target.exists(), "the link names no file")
+                    self.assertTrue(target and target.exists(), "the link names no file")
                     if fragment and target.suffix == ".md":
                         self.assertIn(fragment, anchors(target), "the link names no heading")
 
@@ -224,9 +238,11 @@ class DocumentationLinks(unittest.TestCase):
         self.assertEqual(missing, [], "SUMMARY.md does not list these pages")
 
     def test_llms_txt_names_only_pages_the_summary_lists(self):
-        """llms.txt is a hand-kept choice of pages, each one the site's navigation holds."""
+        """llms.txt is a hand-kept index of absolute addresses, each page one the site's navigation holds."""
         docs = (ROOT / "docs").resolve()
-        named = {page for page in listed(ROOT / "llms.txt") if page.is_relative_to(docs) and page.suffix == ".md"}
+        named = {file.resolve() for _, link in links(ROOT / "llms.txt") if link.startswith(build_site.SITE_URL)
+                 for file in [site_file(link)[0]] if file and file.is_relative_to(docs)}
+        self.assertTrue(named, "llms.txt names no docs page")
         outside = sorted(page.relative_to(docs).as_posix() for page in named - listed(docs / "SUMMARY.md"))
         self.assertEqual(outside, [], "llms.txt names pages SUMMARY.md does not list")
 

@@ -6,24 +6,24 @@ This page follows a request through `net`: how many run at once, what happens wh
 
 Metadata (a listing, a search, a key check) goes through `Api` in `src/net/api.rs`. A file body goes through `Fetch` (`src/net/download.rs`) and ends in the cache's `PartialWriter`. Both share one `Net`, which owns the HTTP clients, the request permits, the byte-rate budget and the retry rules.
 
-`Api` memoises successful (2xx) answers for the run, so a listing asked twice is fetched once. The key includes the headers and any credential, so a memo never hands one caller another's answer.
+`Api` memoizes successful (2xx) answers for the run, so a listing asked twice is fetched once. The key includes the headers and any credential, so a memo never hands one caller another's answer.
 
 ## How many at once
 
 Two limits apply to every request: `FETCHLOOM_JOBS` in all (8 by default) and `FETCHLOOM_HOST_JOBS` per host (4). The download queue takes one job from each host in turn, so a slow host with a thousand files can't fill the queue and starve a fast one.
 
-A request that sleeps (a retry, a rate-limit wait) gives its slots back and retakes them when it wakes, so a sleeper blocks nobody. It keeps its *claim* on the partial file, so no second run starts the same download meanwhile. File bodies use their own HTTP/1.1 connections; metadata keeps HTTP/2.
+A request that sleeps (a retry, a rate-limit wait) gives its slots back and retakes them when it wakes, so a sleeper blocks nobody. It keeps its *claim* on the partial file, so no second run starts the same download meanwhile. File bodies use their own HTTP/1.1 connections; metadata uses HTTP/2.
 
 ## Retries
 
-A failure is sorted at once into one of three kinds (`Failure` in `src/net/failure.rs`): final, transient, or limited by a rate limit. Only the middle kind is retried. A 404 will say 404 again; a reset connection, a 502 or a timeout often won't.
+A failure is sorted at once into one of three kinds (`Failure` in `src/net/failure.rs`): final, transient, or limited by a rate limit. A 404 will say 404 again, so a final failure ends the request. A reset connection, a 502 or a timeout often won't repeat, so a transient one is retried. A rate-limited one waits for the limit to reset, and its first ten waits spend no try ([rate limits](#rate-limits)).
 
 - **Tries.** `RETRIES` is 4 after the first try, or `FETCHLOOM_RETRIES` (at most 20). Waits are jittered exponential backoff, from a second up to a minute. The jitter keeps a hundred clients that failed together from coming back together. A server's `Retry-After` is a floor.
 - **Progress earns tries back.** A try that took the file further than any try before it (by at least `MOVING`, 1 MiB) resets the count. A flaky link that moves a gigabyte in many small bites finishes. `MOST_TRIES` (50) ends a server that sends a few bytes before every break.
 - **Redirects and range restarts are free.** They aren't failures.
 - **A bar says what's happening.** `Event::Retrying` carries the try number and the wait, so you see `try 3 of 5 · next in 2 s`, not a stall.
 
-Failing fast matters as much as retrying. A host name DNS says doesn't exist fails at once as `network.unreachable`, and a reply that isn't HTTP ends the request, because the server will send it every time.
+Failing fast matters as much as retrying. A host name DNS says doesn't exist fails at once as `network.unreachable`, and a reply that isn't HTTP ends the request.
 
 ### Rate limits
 
@@ -42,7 +42,7 @@ How long it waits depends on who is watching, which `Net::with_watched` decides 
 | Someone's at a terminal | up to 5 minutes (`LONGEST_OUTAGE`): a laptop rejoins wifi in seconds, a router restarts in one to three minutes |
 | A script, CI or a job | 30 seconds (`UNWATCHED_OUTAGE`) |
 
-An unwatched run also ends at once when nothing has answered yet and the machine has no route out (`routed` reads Linux's routing tables). A job on a node with no network gets none by waiting, and a quick, clear failure that names `--offline` is kinder than a hung job. After the window, tries count as before. The person hears about the wait only after 5 s of silence (`TELL_OUTAGE_AFTER`), so a blip stays quiet.
+An unwatched run also ends at once when nothing has answered yet and the machine has no route out (`routed` reads Linux's routing tables). A job on a node with no network gets none by waiting, and a quick failure that names `--offline` is kinder than a hung job. After the window, tries count as before. The person hears about the wait only after 5 s of silence (`TELL_OUTAGE_AFTER`), so a blip stays quiet.
 
 A host that refuses a connection *has* answered, and one host down while others answer is down alone. Both spend tries as usual.
 
@@ -68,7 +68,7 @@ A split that ends in a wrong hash gets one single-stream restart before it fails
 
 ## Where a request may go
 
-`send_on` in `src/net.rs` makes each hop on its own: redirects are checked hop by hop, credentials attach only to the host and port they belong to, and an address in a private range (`is_private` in `src/net/address.rs`) is refused unless a person typed that origin or listed it in `allowed_origins`. The reasoning is in [Security](security.md#where-a-request-may-go). Here the point is the shape: a project file can *name* a host, but only a person *trusts* one.
+`send_on` in `src/net.rs` makes each hop on its own, so a redirect can't carry a request or a credential somewhere the first hop wasn't allowed to go. [Security](security.md#where-a-request-may-go) has the rules. The shape is the point: a project file can *name* a host, but only a person *trusts* one.
 
 ## Invariants
 

@@ -11,14 +11,7 @@ $ fetchloom sync
 
 When something is missing, it fetches, then links the cached files into place. If `data.lock` is behind `data.toml`, it updates it first, unless you add `--locked`, which fails instead. That's the flag for CI. Name datasets, as `fetchloom sync iris`, to touch only those.
 
-Say you edited a placed file. Sync keeps your edit and says so:
-
-```text
-$ fetchloom sync
-warning: data/iris/README.md has changed, so it stays
-  help: keep your version as a file or dataset of your own, or set copy = true for iris in data.toml to edit its files in place; `fetchloom sync --force` discards your edit
-     Synced 3 datasets into data, 1 file left unchanged; see the warnings above
-```
+Say you edited a placed file. Sync keeps your edit and says so, and `--force` is how you discard it; [how it works](../concepts/how-it-works.md#sync-keeps-your-edits) shows the message.
 
 ## Gotchas
 

@@ -5,7 +5,9 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use super::{Result, Sandbox, Server, add_ok, partial_files, warned};
+#[cfg(unix)]
+use super::partial_files;
+use super::{Result, Sandbox, Server, add_ok, warned};
 
 pub(crate) const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 pub(crate) const PATH: &str = "/files/iris.csv";
@@ -119,6 +121,26 @@ pub(crate) fn named_folder(told: &str, then: &str) -> Option<PathBuf> {
         .and_then(|inner| inner.strip_suffix(['"', '\'']))
         .unwrap_or(quoted);
     Some(PathBuf::from(unquoted))
+}
+
+/// sends ctrl-break to the process group of `pid`, as a person at the console does. the group is
+/// one `in_new_process_group` made, and python's `os.kill` is the safe way to send the event.
+#[cfg(windows)]
+pub(crate) fn send_ctrl_break(pid: u32) -> Result {
+    let script = "import os, signal, sys; os.kill(int(sys.argv[1]), signal.CTRL_BREAK_EVENT)";
+    for (program, first) in [("python", None), ("py", Some("-3"))] {
+        let mut command = std::process::Command::new(program);
+        command.args(first).args(["-c", script, &pid.to_string()]);
+        match command.status() {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => {
+                return Err(format!("{program} could not send ctrl-break: {status}").into());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err("no python to send ctrl-break with".into())
 }
 
 /// how many bytes the partial downloads in `cache` hold.
