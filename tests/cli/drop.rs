@@ -5,10 +5,9 @@ use std::fs;
 
 use serde_json::json;
 
-use crate::mirrors::{IRIS, mirror_of};
 use crate::support::{
-    Result, Routes, Running, Sandbox, edit, file, hang_up, json, object, ok, reply, text,
-    wait_until, zip_of,
+    MIRROR_IRIS as IRIS, Result, Routes, Running, Sandbox, edit, file, hang_up, json, mirror_of,
+    object, ok, reply, text, wait_until, zip_of,
 };
 
 /// a project in the sandbox's work folder whose dataset iris is iris.csv from the source it
@@ -512,7 +511,7 @@ fn a_drop_in_a_copied_project_frees_the_files_in_place() -> Result {
     let _source = iris(&sandbox)?;
     let (two, three) = (sandbox.folder("two")?, sandbox.folder("three")?);
     for copy in [&two, &three] {
-        crate::copied::copy_tree(&sandbox.work(), copy)?;
+        crate::support::copy_tree(&sandbox.work(), copy)?;
     }
     let output = sandbox
         .command_in(&two, &["--json", "--yes", "drop", "iris"])
@@ -543,7 +542,7 @@ fn a_drop_in_a_copied_project_frees_the_files_in_place() -> Result {
     assert_eq!(fs::read(&other)?, b"my notes\n");
     // on a machine whose cache never held them, the data folder's files are still this machine's
     let (four, cache) = (sandbox.folder("four")?, sandbox.folder("four cache")?);
-    crate::copied::copy_tree(&sandbox.work(), &four)?;
+    crate::support::copy_tree(&sandbox.work(), &four)?;
     let output = sandbox
         .command_in(&four, &["--json", "--yes", "drop", "iris"])
         .env("FETCHLOOM_CACHE", &cache)

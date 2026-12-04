@@ -783,7 +783,8 @@ def page(rows, metas, cases, services):
         lines += case_section(case)
     lines += capabilities(rows)
     if any(row.get("kind") == "live" for row in rows):
-        lines += ["## live services, on this machine's datacenter link\n",
+        lines += ["## live services, over the internet\n",
+                  "absolute times depend on the connection, so only the paired ratios are compared.\n",
                   "each service's own tool runs beside fetchloom in every round, in alternating order (ABBA), so a service's "
                   "slow minute meets both alike, and its time over fetchloom's pairs the rounds. the ratios hold for that "
                   "run alone, so they get no verdict and confirm none of the lab's. file comparisons retain layout and "
@@ -861,19 +862,21 @@ def notes(rows):
 
 
 def disk_line(disks):
-    """the disk under the lab, by device, model, kind and transport, and the test filesystems whose
-    images sit on it."""
-    root = disks.get("root") or {}
-    line = f"- disk: `{root.get('device', 'unknown')}`"
-    if root.get("model"):
-        kind = "rotational" if root.get("rotational") else "solid-state"
-        line += ", " + ", ".join(part for part in (root["model"], kind, root.get("transport")) if part)
-    images = sorted(name for name, found in disks.items() if name != "root" and found.get("backing_file"))
-    under = {(disks[name].get("backing") or {}).get("device") for name in images}
-    if images:
-        place = "there" if under == {root.get("device")} else "on " + " and ".join(f"`{device}`" for device in sorted(map(str, under)))
-        line += f"; {' and '.join(images)} on {'a loop image' if len(images) == 1 else 'loop images'} {place}"
-    return line
+    """the kind of disk under the lab and where the test filesystems' images sit, from the redacted
+    record."""
+    solid = (disks.get("root") or {}).get("solid_state")
+    line = "- disk: a " + {True: "local solid-state disk", False: "rotational disk"}.get(solid, "disk")
+    images = {name: found["image_on_root_disk"] for name, found in sorted(disks.items()) if "image_on_root_disk" in found}
+    parts = []
+    for here, place in ((True, "there"), (False, "on another disk")):
+        names = [name for name, found in images.items() if found is here]
+        if names:
+            parts.append(f"{' and '.join(names)} on {'a loop image' if len(names) == 1 else 'loop images'} {place}")
+    return "; ".join([line, *parts])
+
+
+def thread_count(count):
+    return f"{count} CPU thread{'s' if count != 1 else ''}"
 
 
 def machines(metas):
@@ -882,17 +885,16 @@ def machines(metas):
     lines = []
     shared = None
     for meta in metas:
-        machine = meta.get("machine", {})
-        setting = [f"- CPU: {machine.get('cpu', 'unknown')}; cores: {machine.get('cores', 'unknown')}; memory: {machine.get('memory', 'unknown')}",
-                   f"- kernel: `{meta.get('kernel', 'unknown')}`; seed: `{meta.get('seed', 'unknown')}`",
+        setting = [f"- seed: `{meta.get('seed', 'unknown')}`",
                    f"- fetchloom: `{meta.get('tool_versions', {}).get('fetchloom', 'unknown')}`; repository: `{meta.get('repo_head', 'unknown')}`",
                    "- versions: " + "; ".join(f"{name} `{version}`" for name, version in meta.get("tool_versions", {}).items())]
         if meta.get("disks"):
             setting.append(disk_line(meta["disks"]))
         if meta.get("cpu_affinity") is not None:
-            setting.append(f"- measured CPUs: `{meta['cpu_affinity']}`; nginx threads: `{meta.get('nginx_cpu_affinity', {})}`")
+            server = {cpu for cpus in (meta.get("nginx_cpu_affinity") or {}).values() for cpu in cpus}
+            setting.append(f"- measured commands pinned to {thread_count(len(meta['cpu_affinity']))}; the lab's server had {thread_count(len(server))}")
         if meta.get("fetchloom_binary"):
-            setting.append(f"- supplied executable: `{meta['fetchloom_binary']['path']}`; SHA-256: `{meta['fetchloom_binary']['sha256']}`")
+            setting.append(f"- supplied executable SHA-256: `{meta['fetchloom_binary']['sha256']}`")
         if meta.get("budget"):
             setting.append(f"- politeness budget: at most {meta['budget']} requests in flight to one host, for every tool")
         cases = ", ".join(sorted({f"{case['filesystem']}/{case['profile']}/{case['id']}" for case in meta.get("cases") or []}))

@@ -7,9 +7,9 @@ use std::process::Output;
 
 use super::{
     Asked, CLOUD_LOGIN, CLOUD_TOKEN, DRIVE_SERVICE_TOKEN, EMAIL, LOGIN_TOKEN, REFRESH_TOKEN,
-    Standin, assert_no_secret, command, kept_files, login, respond, service_account, token,
+    Standin, assert_no_secret, command, login, respond, service_account, token,
 };
-use crate::support::{Result, Sandbox, json, text};
+use crate::support::{Result, Sandbox, json, kept_files, text};
 
 /// a private folder, `lab-raw`: participants.tsv, a google doc, and the subfolder scans with
 /// scans.tsv. drive lists the root in two pages.

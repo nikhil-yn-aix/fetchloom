@@ -50,6 +50,8 @@ fn a_file_another_program_holds_says_to_close_it() -> Result {
     Ok(())
 }
 
+/// patterns that leave nothing are a usage error, and the help says to loosen them where they
+/// were given.
 #[test]
 fn patterns_are_loosened_where_they_were_given() -> Result {
     let sandbox = Sandbox::new()?;
@@ -83,6 +85,8 @@ fn patterns_are_loosened_where_they_were_given() -> Result {
     Ok(())
 }
 
+/// `-C` naming a folder that is not there, or a data.toml that does not parse, says what to do
+/// about it.
 #[test]
 fn a_folder_that_is_not_there_or_a_data_toml_that_does_not_parse_says_what_to_do() -> Result {
     let sandbox = Sandbox::new()?;
@@ -170,6 +174,7 @@ fn a_folder_name_windows_refuses_is_named_for_its_character() -> Result {
     Ok(())
 }
 
+/// a name add cannot use, such as one data.toml already has, is refused before any request.
 #[test]
 fn a_name_add_cannot_use_is_refused_before_any_request() -> Result {
     let sandbox = Sandbox::new()?;
@@ -198,6 +203,8 @@ fn a_name_add_cannot_use_is_refused_before_any_request() -> Result {
     Ok(())
 }
 
+/// offline, the hint for a listing that needs the network differs from the one for a download
+/// the cache holds.
 #[test]
 fn offline_hints_distinguish_listings_from_cached_downloads() -> Result {
     let sandbox = Sandbox::new()?;
@@ -279,31 +286,14 @@ fn offline_hints_distinguish_listings_from_cached_downloads() -> Result {
     Ok(())
 }
 
+/// a mistyped account name that holds a secret, as a link or in one of the ways a terminal or a
+/// paste mangles a link, is never echoed back, in text, in json or with verbose logs.
 #[test]
-fn errors_messages_account_typos_never_echo_link_secrets() -> Result {
+fn a_mistyped_account_never_echoes_the_secret_in_it() -> Result {
     let sandbox = Sandbox::new()?;
     for account in [
-        "https://example.org/?token=EM_CANARY",
-        "https://user:EM_CANARY@example.org/",
-    ] {
-        for json in [false, true] {
-            let mut args = vec!["auth", "login", account];
-            if json {
-                args.push("--json");
-            }
-            let output = sandbox.run(&args)?;
-            assert_eq!(output.status.code(), Some(2));
-            let shown = format!("{}{}", text(&output.stdout)?, text(&output.stderr)?);
-            assert!(!shown.contains("EM_CANARY"), "{shown}");
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn normalized_account_typos_never_echo_link_secrets() -> Result {
-    let sandbox = Sandbox::new()?;
-    for account in [
+        "https://example.org/?token=mask_canary",
+        "https://user:mask_canary@example.org/",
         "ht\ttps://reader:mask_canary@example.org/data",
         "http\rs://reader:mask_canary@example.org/data",
         "https:\n//reader:mask%5Fcanary@example.org/data",
@@ -329,9 +319,10 @@ fn normalized_account_typos_never_echo_link_secrets() -> Result {
     Ok(())
 }
 
+/// the json help still answers when an argument is not unicode, as a file name on unix may be.
 #[cfg(unix)]
 #[test]
-fn errors_messages_json_help_survives_non_unicode_arguments() -> Result {
+fn the_json_help_survives_arguments_that_are_not_unicode() -> Result {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt as _;
     let sandbox = Sandbox::new()?;
@@ -445,8 +436,9 @@ fn a_broken_data_toml_gives_no_fix_to_run_again() -> Result {
     Ok(())
 }
 
+/// a lock that cannot be read offers no fix, since running the fix again would fail the same way.
 #[test]
-fn errors_messages_a_broken_lock_has_no_unusable_fix() -> Result {
+fn a_broken_lock_offers_no_fix_that_fails_again() -> Result {
     let sandbox = Sandbox::new()?;
     fs::write(sandbox.work().join("data.toml"), "[datasets]\n")?;
     fs::write(sandbox.work().join("data.lock"), "version = [\n")?;
@@ -467,8 +459,9 @@ fn errors_messages_a_broken_lock_has_no_unusable_fix() -> Result {
     Ok(())
 }
 
+/// `get --help` colors its text with the palette the person set, the same as `help get` does.
 #[test]
-fn errors_messages_flag_help_uses_the_same_palette() -> Result {
+fn the_help_flag_uses_the_same_palette_as_the_help_command() -> Result {
     let sandbox = Sandbox::new()?;
     let flag = sandbox
         .command(&["--color", "always", "get", "--help"])
@@ -488,8 +481,9 @@ fn errors_messages_flag_help_uses_the_same_palette() -> Result {
     Ok(())
 }
 
+/// a palette entry that names no color is warned about by `get --help` as it is by `help get`.
 #[test]
-fn errors_messages_flag_help_warns_about_invalid_palette_entries() -> Result {
+fn the_help_flag_warns_about_a_palette_entry_that_names_no_color() -> Result {
     let sandbox = Sandbox::new()?;
     let flag = sandbox
         .command(&["--color", "always", "get", "--help"])
@@ -504,8 +498,10 @@ fn errors_messages_flag_help_warns_about_invalid_palette_entries() -> Result {
     Ok(())
 }
 
+/// short flags bundled together, such as `-qh` or `-qCcache`, still give the json help of the
+/// command asked about.
 #[test]
-fn errors_messages_bundled_help_uses_json_and_the_right_command() -> Result {
+fn bundled_short_flags_still_give_the_json_help_of_the_right_command() -> Result {
     let sandbox = Sandbox::new()?;
     for (args, expected) in [
         (&["--json", "-qh"][..], None),
@@ -535,6 +531,8 @@ fn errors_messages_bundled_help_uses_json_and_the_right_command() -> Result {
     Ok(())
 }
 
+/// a folder named in bytes that are not unicode, attached to `-C`, keeps the help topic that was
+/// asked for.
 #[cfg(any(unix, windows))]
 #[test]
 fn attached_non_unicode_directories_keep_the_help_topic() -> Result {
@@ -584,7 +582,7 @@ fn pinned_then_changed(sandbox: &Sandbox, servers: &[&Server]) -> Result<std::pa
         let added = sandbox.run(&["add", &server.url])?;
         assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     }
-    crate::project::clone(sandbox, "cold")
+    crate::support::clone(sandbox, "cold")
 }
 
 /// what `--json` says about a sync of `project` with a cache nobody filled.

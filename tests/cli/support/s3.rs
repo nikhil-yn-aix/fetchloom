@@ -12,7 +12,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 
 use super::server::ServerTask;
-use super::{Result, hex, sha256_hex};
+use super::{Result, head, hex, sha256_hex};
 
 /// what escapes in a signed path or query: everything but the unreserved characters.
 const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
@@ -345,7 +345,8 @@ fn between<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(&text[start..end])
 }
 
-fn escaped(text: &str) -> String {
+/// `text` escaped as a signature does, whether it came escaped or not.
+pub(crate) fn escaped(text: &str) -> String {
     let bytes: Vec<u8> = percent_decode_str(text).collect();
     percent_encode(&bytes, UNRESERVED).to_string()
 }
@@ -408,14 +409,4 @@ fn reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
     let mut bytes = head(status, &all);
     bytes.extend_from_slice(body);
     bytes
-}
-
-/// a status line and headers alone, as a HEAD is answered.
-fn head(status: &str, headers: &[(&str, &str)]) -> Vec<u8> {
-    let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        let _ = write!(head, "{name}: {value}\r\n");
-    }
-    head.push_str("\r\n");
-    head.into_bytes()
 }

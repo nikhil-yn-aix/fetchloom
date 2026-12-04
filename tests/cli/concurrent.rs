@@ -4,10 +4,9 @@ use std::fs;
 
 #[cfg(unix)]
 use crate::support::wait_until;
-use crate::support::{Part, Result, Running, Sandbox, Server, file, reply, sha256_hex, text};
-
-const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
-const PATH: &str = "/files/iris.csv";
+use crate::support::{
+    IRIS, PATH, Part, Result, Running, Sandbox, Server, file, reply, sha256_hex, text,
+};
 
 #[test]
 fn path_waits_for_a_running_sync_and_answers() -> Result {
@@ -80,10 +79,10 @@ fn a_sync_that_waited_for_another_download_says_it_downloaded_nothing() -> Resul
     slow.push(Part::Wait(held));
     slow.push(Part::Bytes(IRIS.to_vec()));
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), slow])?;
-    crate::project::added(&sandbox, &server)?;
+    crate::support::added(&sandbox, &server)?;
     let (first, second) = (
-        crate::project::clone(&sandbox, "first")?,
-        crate::project::clone(&sandbox, "second")?,
+        crate::support::clone(&sandbox, "first")?,
+        crate::support::clone(&sandbox, "second")?,
     );
     let cold = sandbox.folder("cold")?;
     let sync = |project: &std::path::Path| {
@@ -139,10 +138,10 @@ fn a_sync_that_waited_finds_the_bytes_a_stale_view_hides() -> Result {
     slow.push(Part::Wait(held));
     slow.push(Part::Bytes(IRIS.to_vec()));
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), slow])?;
-    crate::project::added(&sandbox, &server)?;
+    crate::support::added(&sandbox, &server)?;
     let (first, second) = (
-        crate::project::clone(&sandbox, "first")?,
-        crate::project::clone(&sandbox, "second")?,
+        crate::support::clone(&sandbox, "first")?,
+        crate::support::clone(&sandbox, "second")?,
     );
     let cold = sandbox.folder("cold")?;
     let fan = cold.join("objects").join(&sha256_hex(IRIS)[..2]);
@@ -197,10 +196,10 @@ fn a_sync_goes_on_in_a_cache_folder_a_stale_view_hides() -> Result {
             file(IRIS, "\"v1\""),
         ],
     )?;
-    crate::project::added(&sandbox, &server)?;
+    crate::support::added(&sandbox, &server)?;
     let (first, second) = (
-        crate::project::clone(&sandbox, "first")?,
-        crate::project::clone(&sandbox, "second")?,
+        crate::support::clone(&sandbox, "first")?,
+        crate::support::clone(&sandbox, "second")?,
     );
     let cold = sandbox.folder("cold")?;
     let synced = sandbox
@@ -499,8 +498,8 @@ fn of_two_first_adds_only_the_one_that_starts_the_project_says_so() -> Result {
 #[cfg(debug_assertions)]
 #[test]
 fn a_run_names_its_finished_downloads_while_its_largest_still_downloads() -> Result {
-    use crate::buckets::{s3_listing, s3_page};
     use crate::support::{Routes, md5_hex, wait_until};
+    use crate::support::{s3_listing, s3_page};
 
     let sandbox = Sandbox::new()?;
     let keys: Vec<String> = (0..70).map(|index| format!("s/f{index:02}.bin")).collect();

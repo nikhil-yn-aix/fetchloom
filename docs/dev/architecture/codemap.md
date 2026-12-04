@@ -363,7 +363,13 @@ the cli tests run the real binary in a sandbox; [building and testing](../engine
 | `tests/cli/support/command.rs` | a command with a deadline, whose failure shows its stderr and the end of its debug log | `Fetchloom` |  |
 | `tests/cli/support/running.rs` | a command running beside its test, its stderr read as it comes | `Running` |  |
 | `tests/cli/support/server.rs` | listeners and connections, stopped and joined with their test server | `ServerTask` |  |
-| `tests/cli/support/programs.rs` | the fetchloom binary the tests run | `executable` |  |
+| `tests/cli/support/programs.rs` | the fetchloom binary the tests run, and stand-ins for the tools it may find | `executable`, `program` |  |
+| `tests/cli/support/project.rs` | the project most tests start from, a clone of it, and the helpers that read and bend a project's files | `added`, `clone` | `copy_tree`, `parts`, `tree_writable` |
+| `tests/cli/support/mirrors.rs` | a project with a source, a folder or web mirror made from its cache, and clones that start cold | `project`, `mirror_of` | `cold`, `web_mirror_of` |
+| `tests/cli/support/git.rs` | git as a person runs it in a sandbox, and a repository left conflicted by a merge | `git`, `git_ok` | `two_additions`, `run_without_git_settings` |
+| `tests/cli/support/s3.rs` | a server that keeps objects as S3 does, for bucket mirrors | `S3` |  |
+| `tests/cli/support/s3_pages.rs` | the pages an S3 listing answers with, for tests that script a public bucket | `s3_page`, `s3_listing` | `s3_stated` |
+| `tests/cli/support/compressed.rs` | single files compressed as each decoder expects | `gz`, `bz2` | `xz`, `zst` |
 | `tests/support/links.rs` | a folder that links to another, a junction on windows, shared by unit and cli tests | `link_folder` |  |
 | `tests/support/paths.rs` | the workspace folder, shared by unit and cli tests | `workspace` |  |
 | `tests/support/ports.rs` | an address where every connection is refused, shared by unit and cli tests | `Refusing` |  |

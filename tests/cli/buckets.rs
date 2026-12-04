@@ -7,67 +7,18 @@ use std::fs;
 use std::process::Output;
 
 use hmac::{Hmac, KeyInit, Mac};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::Sha256;
 
+#[cfg(unix)]
+use crate::support::program;
 use crate::support::{
-    Fetchloom, Part, Result, Routes, Sandbox, Server, delete, file, hex, json, md5_hex, reply,
-    sha256_hex, tar_of, text,
+    Fetchloom, Part, Result, Routes, Sandbox, Server, cold, delete, escaped, file, hex, json,
+    kept_files, md5_hex, reply, s3_listing, s3_page, s3_stated, sha256_hex, tar_of, text,
 };
 
 const PARTICIPANTS: &[u8] = b"participant_id\tsex\nsub-01\tF\n";
 const SCAN: &[u8] = b"onset\tduration\n0\t1\n";
 const README: &[u8] = b"a tiny dataset\n";
-
-/// the listing query fetchloom sends S3 for `prefix`, escaped as it escapes it.
-pub(crate) fn s3_listing(path: &str, prefix: &str, token: Option<&str>) -> String {
-    let mut target = format!(
-        "{path}?list-type=2&prefix={}&encoding-type=url",
-        prefix.replace('/', "%2F")
-    );
-    if let Some(token) = token {
-        let _ = write!(target, "&continuation-token={token}");
-    }
-    target
-}
-
-/// an S3 listing page of `(key, body)` objects, with each key escaped as `encoding-type=url` asks.
-pub(crate) fn s3_page(objects: &[(&str, &[u8])], next: Option<&str>) -> Vec<Part> {
-    let stated: Vec<(&str, String, u64)> = objects
-        .iter()
-        .map(|(key, body)| (*key, md5_hex(body), body.len() as u64))
-        .collect();
-    s3_stated(&stated, next)
-}
-
-/// an S3 listing page of `(key, md5, size)` objects, stating whatever the test asks.
-pub(crate) fn s3_stated(objects: &[(&str, String, u64)], next: Option<&str>) -> Vec<Part> {
-    let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>b</Name><EncodingType>url</EncodingType>",
-    );
-    match next {
-        Some(next) => {
-            let _ = write!(
-                xml,
-                "<IsTruncated>true</IsTruncated><NextContinuationToken>{next}</NextContinuationToken>"
-            );
-        }
-        None => xml.push_str("<IsTruncated>false</IsTruncated>"),
-    }
-    for (key, md5, size) in objects {
-        let _ = write!(
-            xml,
-            "<Contents><Key>{}</Key><LastModified>2020-08-21T20:24:12.000Z</LastModified><ETag>&quot;{md5}&quot;</ETag><Size>{size}</Size></Contents>",
-            key.replace('/', "%2F").replace(' ', "+"),
-        );
-    }
-    xml.push_str("</ListBucketResult>");
-    reply(
-        "200 OK",
-        &[("Content-Type", "application/xml")],
-        xml.as_bytes(),
-    )
-}
 
 /// a command that sends every S3 and cloud storage request to `routes`, with AWS and google
 /// credentials set in its environment, which fetchloom must never send.
@@ -472,18 +423,6 @@ fn refusal() -> Vec<Part> {
     )
 }
 
-/// what escapes in a signed path or query: everything but the unreserved characters.
-const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
-
-fn escaped(text: &str) -> String {
-    let bytes: Vec<u8> = percent_decode_str(text).collect();
-    percent_encode(&bytes, UNRESERVED).to_string()
-}
-
 fn mac(key: &[u8], text: &str) -> Result<Vec<u8>> {
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).map_err(|_| "no key")?;
     mac.update(text.as_bytes());
@@ -573,19 +512,6 @@ fn keyed_command(sandbox: &Sandbox, routes: &str, args: &[&str]) -> Fetchloom {
         .env("AWS_SECRET_ACCESS_KEY", SECRET)
         .env("AWS_SESSION_TOKEN", SESSION);
     command
-}
-
-/// every file a project and the cache kept, which no secret may reach.
-fn kept_files(folder: &std::path::Path, found: &mut Vec<(String, Vec<u8>)>) -> Result {
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            kept_files(&path, found)?;
-        } else {
-            found.push((path.display().to_string(), fs::read(&path)?));
-        }
-    }
-    Ok(())
 }
 
 fn assert_no_secret(surfaces: &[(String, Vec<u8>)]) {
@@ -907,15 +833,6 @@ const PRINTED: &str = r#"{"Version": 1, "AccessKeyId": "akiaprintedkey", "Secret
 const PRINTED_SECRET: &str = "printed-secret-never-shown";
 #[cfg(unix)]
 const PRINTED_SESSION: &str = "printed-session-never-shown";
-
-/// writes a program at `path` that runs `script` in sh, as a `credential_process` or the AWS CLI.
-#[cfg(unix)]
-pub(crate) fn program(path: &std::path::Path, script: &str) -> Result {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, format!("#!/bin/sh\n{script}\n"))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    Ok(())
-}
 
 /// a command for the private bucket `private-lab`, served by `routes`, whose keys come from the
 /// AWS profile `lab` in the config file `config`, with no keys in the environment.
@@ -1597,7 +1514,7 @@ fn a_sync_that_locks_and_places_past_the_cache_budget_warns_once() -> Result {
     let routes = Routes::start(served)?;
     let added = command(&sandbox, &routes, &["add", "s3://audit-bucket/one/"]).output()?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    let (fresh, cache) = crate::mirrors::cold(&sandbox, "fresh")?;
+    let (fresh, cache) = cold(&sandbox, "fresh")?;
     let manifest = fresh.join("data.toml");
     let more = "\n[datasets.two]\nref = \"s3://audit-bucket/two/\"\n";
     fs::write(&manifest, fs::read_to_string(&manifest)? + more)?;
@@ -2112,7 +2029,7 @@ fn an_upgrade_downloads_only_the_objects_a_listing_shows_are_new_or_changed() ->
 #[test]
 fn an_add_in_a_shared_cache_downloads_an_object_another_member_recorded() -> Result {
     let sandbox = Sandbox::new()?;
-    if !crate::folders::shared_cache(&sandbox)? {
+    if !crate::support::shared_cache(&sandbox)? {
         return crate::support::skipped("permissions", "this disk keeps no setgid folder");
     }
     let shards = speech_shards(2)?;
@@ -2152,7 +2069,7 @@ fn an_add_in_a_shared_cache_downloads_an_object_another_member_recorded() -> Res
 #[test]
 fn an_add_in_a_shared_cache_proves_md5_records_ahead() -> Result {
     let sandbox = Sandbox::new()?;
-    if !crate::folders::shared_cache(&sandbox)? {
+    if !crate::support::shared_cache(&sandbox)? {
         return crate::support::skipped("permissions", "this disk keeps no setgid folder");
     }
     let base = "/audit-bucket.s3.amazonaws.com/";

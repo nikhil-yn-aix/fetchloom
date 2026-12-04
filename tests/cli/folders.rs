@@ -5,7 +5,11 @@
 use std::fs;
 
 use crate::lists::pinned;
-use crate::support::{Part, Result, Routes, Sandbox, file, json, reply, sha256_hex, text, warning};
+#[cfg(unix)]
+use crate::support::shared_cache;
+use crate::support::{
+    Part, Result, Routes, Sandbox, cold, file, json, reply, sha256_hex, text, warning,
+};
 
 const IRIS: &[u8] = b"sepal,petal\n5.1,1.4\n";
 const TIPS: &[u8] = b"bill,tip\n16.99,1.01\n";
@@ -187,7 +191,7 @@ fn a_listed_folder_is_one_dataset_of_every_file_below_it() -> Result {
         assert_eq!(fs::read(work.join("data/data/iris.csv"))?, IRIS);
         assert_eq!(fs::read(work.join("data/data/sub/tips.csv"))?, TIPS);
 
-        let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+        let (clone, cache) = cold(&sandbox, "clone")?;
         sandbox.allow(&server.url);
         let asked = server.targets().len();
         let synced = sandbox
@@ -893,7 +897,7 @@ fn a_synced_folder_upgrades_by_asking_whether_its_files_changed() -> Result {
     let folder = format!("{}/data/", server.url);
     let added = sandbox.run(&["add", &folder])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     sandbox.allow(&server.url);
     let run = |args: &[&str]| {
         sandbox
@@ -964,7 +968,7 @@ fn a_sync_keeps_records_only_of_files_their_server_vouches_for() -> Result {
         let added = sandbox.run(&["add", &link])?;
         assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
     }
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     sandbox.allow(&server.url);
     let synced = sandbox
         .command_in(&clone, &["sync"])
@@ -994,17 +998,6 @@ fn a_sync_keeps_records_only_of_files_their_server_vouches_for() -> Result {
 /// bytes a member of the cache's group chose, other than the server's, for its record of a link.
 #[cfg(unix)]
 const FORGED: &[u8] = b"sepal,petal\n9.9,9.9\nchosen,by another member\n";
-
-/// makes the sandbox's cache one a group shares, as the clusters guide makes a lab's: a setgid
-/// folder its group may write. false where the disk keeps no setgid folder.
-#[cfg(unix)]
-pub(crate) fn shared_cache(sandbox: &Sandbox) -> Result<bool> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let cache = sandbox.cache();
-    fs::create_dir_all(&cache)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o2770))?;
-    Ok(fs::metadata(&cache)?.mode() & 0o7777 == 0o2770)
-}
 
 /// gives the group write on every folder in `folder`, as a umask of 002 makes them.
 #[cfg(unix)]

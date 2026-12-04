@@ -430,7 +430,7 @@ def python_packages():
 
 
 def binary_identity(path):
-    """the executable's path, sha256 and size; RuntimeError if it changes while it is hashed."""
+    """the executable's sha256 and size, not its path; RuntimeError if it changes while it is hashed."""
     path = Path(path).resolve(strict=True)
     before = path.stat()
     digest = fixtures.sha256(path)
@@ -438,27 +438,43 @@ def binary_identity(path):
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
         raise RuntimeError(f"measured executable changed while recording its identity: {path}")
-    return dict(path=str(path), sha256=digest, size=after.st_size)
+    return dict(sha256=digest, size=after.st_size)
+
+
+def redact_disks(found):
+    """what lab.disks found, reduced to the lab root's kind and, per mounted image, its kind and
+    whether the image sits on the root's disk; no device, model or transport."""
+    def kind(record):
+        return None if "rotational" not in record else not record["rotational"]
+
+    root = found["root"]
+    result = dict(root=dict(solid_state=kind(root)))
+    for name, record in found.items():
+        if name == "root":
+            continue
+        backing = record.get("backing")
+        result[name] = dict(solid_state=kind(backing or record))
+        if backing:
+            result[name]["image_on_root_disk"] = (backing.get("disk") or backing.get("device")) == (root.get("disk") or root.get("device"))
+    return result
 
 
 def metadata(args, adapters):
-    """the whole run's record: machine, kernel, filesystems, versions of every tool and package, the
-    fetchloom build and the run settings."""
-    cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                if line.startswith("model name")), platform.machine())
-    memory = next(line for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemTotal"))
+    """the whole run's record: the measured conditions, filesystems, versions of every tool and package,
+    the fetchloom build and the run settings. it names no hardware, kernel or device."""
     layout = json.loads((lab.ROOT / "owned.json").read_text())
+    release = platform.freedesktop_os_release()
     return dict(schema_version=1, kind="lab", date=datetime.now(timezone.utc).isoformat(),
-                machine=dict(cpu=cpu, cores=os.cpu_count(), memory=memory, architecture=platform.machine()),
-                kernel=platform.release(), distro=platform.freedesktop_os_release(),
+                machine=dict(architecture=platform.machine()),
+                distro={key: release[key] for key in ("NAME", "VERSION_ID") if key in release},
                 lab_layout={key: found for key, found in layout.items() if key != "offloads"},
                 # what `ethtool -k` showed at both ends of the veth as this run started
                 offloads=getattr(args, "offloads", None),
                 backing_filesystem=subprocess.check_output(["findmnt", "-n", "-T", str(lab.ROOT),
-                                                            "-o", "FSTYPE,SOURCE,OPTIONS"], text=True).strip(),
+                                                            "-o", "FSTYPE,OPTIONS"], text=True).strip(),
                 filesystems={filesystem: subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE,OPTIONS", str(lab.ROOT / "fs" / filesystem)], text=True).strip()
                              for filesystem in args.fs},
-                disks=lab.disks(args.fs),
+                disks=redact_disks(lab.disks(args.fs)),
                 tool_versions={name: tool.version() for name, tool in adapters.items()},
                 repo_head=repo_head(),
                 fetchloom_binary=binary_identity(args.fetchloom) if any(

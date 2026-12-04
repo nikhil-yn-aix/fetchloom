@@ -1,8 +1,9 @@
+"""lab.py makes the lab's paths, links, cgroups, locks and writes the same way every run."""
+
 import argparse
 import contextlib
 from email.utils import formatdate
 import errno
-import hashlib
 import io
 import json
 import os
@@ -20,11 +21,9 @@ from unittest import mock
 import urllib.error
 import urllib.request
 
-import fixtures
 import lab
-import stubs
-import live
 import run
+import stubs
 import tools
 
 
@@ -70,51 +69,7 @@ with tempfile.TemporaryDirectory() as folder:
             self.assertTrue((alias / "results").resolve().is_relative_to(Path(paths[0])))
 
 
-class FixtureTests(unittest.TestCase):
-    def test_seed_controls_entropy(self):
-        a = fixtures.content(17, "a", 4096)
-        self.assertEqual(len(a), 4096)
-        self.assertEqual(a, fixtures.content(17, "a", 4096))
-        self.assertNotEqual(a, fixtures.content(18, "a", 4096))
-        self.assertNotEqual(a, fixtures.content(17, "b", 4096))
-        self.assertGreater(len(set(a)), 240)
-
-    def test_each_scenario_runs_on_the_links_of_the_design(self):
-        cases = fixtures.case_specs(list(lab.PROFILES), fixtures.ALL_SCENARIOS, False)
-        self.assertEqual(sorted((c["id"], c["profile"]) for c in cases),
-                         sorted([("s1", "home"), ("s1", "poor"), ("s2r", "home"), ("s2r", "poor"), ("s3", "lan"),
-                                 ("s4", "home"), ("s5", "lan"), ("s6", "lan"), ("s7", "home"), ("s8", "home"),
-                                 ("s10", "home"), ("s11", "lan"), ("s12", "home"), ("s13", "local"), ("s14", "poor")]))
-        sized = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in cases}
-        self.assertEqual(sized["s1", "home"], (1, 256 * 1024 * 1024))
-        # the poor link's sizes come from the runs measured on its loss
-        self.assertEqual(sized["s1", "poor"], (1, 4 * 1024 * 1024))
-        self.assertEqual(sized["s7", "home"], sized["s1", "home"])
-        self.assertEqual(sized["s10", "home"], sized["s1", "home"])
-        self.assertEqual(sized["s14", "poor"], sized["s1", "poor"])
-        self.assertEqual(sized["s2r", "home"], (1000, 102400))
-        self.assertEqual(sized["s2r", "poor"], (50, 102400))
-        self.assertEqual(sized["s3", "lan"], (10000, 4096))
-        self.assertEqual(sized["s12", "home"], (1000, 102400))
-        self.assertEqual(sized["s11", "lan"], (1000, 102400))
-        # 2 GiB in 1,000 files
-        self.assertEqual(sized["s13", "local"], (1000, 2 * 1024 * 1024))
-        # a pilot over its hours shrinks the poor link alone, the same for every tool
-        shrunk = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in fixtures.case_specs(["poor", "home"], ["s1", "s2r"], False, .5)}
-        self.assertEqual(shrunk, {("s1", "poor"): (1, 2 * 1024 * 1024), ("s2r", "poor"): (25, 102400),
-                                  ("s1", "home"): sized["s1", "home"], ("s2r", "home"): sized["s2r", "home"]})
-        # a broken download keeps its whole file in a smoke run
-        quick = {(c["id"], c["profile"]): c["size"] for c in fixtures.case_specs(list(lab.PROFILES), ["s1", "s7", "s10", "s14"], True)}
-        self.assertEqual(quick, {("s1", "home"): 2 * 1024 * 1024, ("s1", "poor"): 2 * 1024 * 1024,
-                                 ("s7", "home"): 256 * 1024 * 1024, ("s10", "home"): 256 * 1024 * 1024,
-                                 ("s14", "poor"): 4 * 1024 * 1024})
-
-    def test_the_second_project_and_the_no_op_run_over_the_files_of_the_many_files_job(self):
-        cases = fixtures.case_specs(["lan", "home"], ["s2r", "s5", "s6"], False)
-        self.assertEqual([(c["profile"], c["id"], c["base"]) for c in cases],
-                         [("lan", "s5", "s2r"), ("lan", "s6", "s2r"), ("home", "s2r", "s2r")])
-        self.assertEqual({(c["count"], c["size"]) for c in cases}, {(1000, 102400)})
-
+class LabServerTests(unittest.TestCase):
     def test_shaping_splits_roundtrip_and_limits_server(self):
         client, server = lab.shaping("home")
         self.assertIn("10ms", client)
@@ -246,8 +201,6 @@ class FixtureTests(unittest.TestCase):
                 lab.forget_connections()
             self.assertEqual([c.args[0] for c in call.call_args_list], wanted)
 
-
-class MeasurementTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FL_BENCH_LAB_CHECKS") == "1", "needs a set-up lab")
     def test_a_profile_without_a_rate_drops_the_last_cap(self):
         def server_shaping():
@@ -278,6 +231,8 @@ class MeasurementTests(unittest.TestCase):
         finally:
             path.unlink()
 
+
+class EnvironmentTests(unittest.TestCase):
     def test_environment_inherits_no_keys_or_settings(self):
         inherited = dict(PATH="/usr/bin", LANG="C.UTF-8", HF_TOKEN="hf_x", HUGGING_FACE_HUB_TOKEN="hf_y",
                          ZENODO_TOKEN="z", KAGGLE_KEY="k", KAGGLE_CONFIG_DIR="/k", NETRC="/n",
@@ -287,6 +242,23 @@ class MeasurementTests(unittest.TestCase):
             env = lab.environment()
         self.assertEqual({key for key in inherited if key in env}, {"PATH", "LANG"})
 
+    def test_external_client_configuration_is_not_inherited(self):
+        inherited = dict(PATH="/usr/bin:/bin", CURL_HOME="/foreign", CURL_CA_BUNDLE="/foreign/ca",
+                         GIT_DIR="/foreign/git", GIT_CONFIG_COUNT="1",
+                         PYTHONPATH="/foreign/modules", PYTHONHOME="/foreign/python",
+                         PYTHONUSERBASE="/foreign/user", PYTHONPYCACHEPREFIX="/foreign/bytecode",
+                         DATALAD_RUNTIME_MAX_ANNEX_JOBS="1", DVC_CACHE_DIR="/foreign/dvc", POOCH_CACHE="/foreign/pooch")
+        with mock.patch.dict(lab.os.environ, inherited, clear=True):
+            env = lab.environment()
+        for name in inherited.keys() - {"PATH", "CURL_CA_BUNDLE"}:
+            self.assertNotIn(name, env)
+        # every tool reads its roots from the lab's own file, in place of whatever the shell named
+        self.assertEqual({env[name] for name in lab.TRUST_SETTINGS}, {str(lab.bundle())})
+        # a client run as root writes no bytecode into the shared venv
+        self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
+
     def test_fetchloom_may_reach_the_lab_server_and_nothing_else_the_shell_allowed(self):
         # fetchloom refuses a private address that data.toml names unless the setting lists its origin
         with mock.patch.dict(lab.os.environ, dict(PATH="/usr/bin", FETCHLOOM_ALLOWED_ORIGINS="http://10.0.0.5:9000"), clear=True):
@@ -294,6 +266,8 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(env["FETCHLOOM_ALLOWED_ORIGINS"], "https://lab.flb,https://store.flb")
         self.assertEqual(tools.Fetchloom("unused").env(Path("/work"))["FETCHLOOM_ALLOWED_ORIGINS"], "https://lab.flb,https://store.flb")
 
+
+class ProcessTests(unittest.TestCase):
     def test_exclusive_lock_rejects_overlapping_runs(self):
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         try:
@@ -305,32 +279,19 @@ class MeasurementTests(unittest.TestCase):
         finally:
             shutil.rmtree(root)
 
-    def test_checker_rejects_missing_and_wrong_files(self):
+    def test_preparation_passes_input_and_reports_failure(self):
         root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
         try:
-            path = root / "value"
-            path.write_bytes(b"abc")
-            self.assertEqual(run.verify([(path, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")]), [])
-            self.assertEqual(len(run.verify([(path, "0" * 64)])), 1)
-            self.assertEqual(len(run.verify([(root / "missing", "0" * 64)])), 1)
+            with (root / "out").open("w") as out:
+                lab.run_group(["cat"], input="batch\n", text=True, stdout=out)
+            self.assertEqual((root / "out").read_text(), "batch\n")
+            with self.assertRaises(subprocess.CalledProcessError):
+                lab.run_group(["false"])
         finally:
             shutil.rmtree(root)
 
-    def test_a_run_reports_how_its_command_ended_and_leaves_only_its_log(self):
-        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
-        try:
-            # a signal reads as its negative number, as in subprocess, and a missing tool as 127
-            for argv, code in [(["/bin/true"], 0), (["/bin/false"], 1), (["bash", "-c", "exit 3"], 3),
-                               (["bash", "-c", "kill -INT $$"], -2), (["no-such-benchmark-tool"], 127)]:
-                with self.subTest(argv=argv):
-                    result = run.measure(argv, root, os.environ, root / "log", 5)
-                    self.assertEqual(result["exit_code"], code)
-                    self.assertFalse(result["timeout"])
-                    self.assertFalse(result["interruption_sent"])
-            self.assertEqual(sorted(path.name for path in root.iterdir()), ["log"])
-        finally:
-            shutil.rmtree(root)
 
+class CgroupTests(unittest.TestCase):
     def test_a_cgroup_gives_its_cpu_its_memory_peak_and_what_it_wrote_to_one_disk(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -388,631 +349,53 @@ class MeasurementTests(unittest.TestCase):
         # no memory.max or memory.high anywhere above the command, and huge pages as the system sets them
         self.assertEqual(seen, [f"/{lab.TREES.name}/{name}", "max max", "max max", "THP_enabled:\t1"])
 
-    def test_peak_memory_excludes_the_harness(self):
-        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
-        ballast = bytearray(os.urandom(200 * 1024 * 1024))
-        try:
-            small = run.measure(["/bin/true"], root, os.environ, root / "log", 5)
-            self.assertLess(small["maxrss_bytes"], 32 * 1024 * 1024)
-            large = run.measure(["python3", "-c", "b = bytearray(100 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096])"],
-                                root, os.environ, root / "log", 30)
-            self.assertGreater(large["maxrss_bytes"], 100 * 1024 * 1024)
-            self.assertLess(large["maxrss_bytes"], 160 * 1024 * 1024)
-        finally:
-            del ballast
-            shutil.rmtree(root)
 
-    def test_preparation_timeout_kills_the_whole_group(self):
-        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
-        child = root / "child"
-        (root / "project").mkdir()
-        try:
-            class Slow(tools.Tool):
-                def command(self, scenario, workdir):
-                    return tools.script(workdir / "command.sh", [tools.shell(["bash", "-c", 'echo $$ > "$0"; exec sleep 60', child])])
-            with mock.patch.object(lab, "PREPARE_TIMEOUT", 0.3):
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    Slow("fetchloom").untimed({}, root)
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(child.read_text()), 0)
-        finally:
-            shutil.rmtree(root)
+class FlushTests(unittest.TestCase):
+    def test_each_filesystem_is_flushed_once_and_no_other(self):
+        devices = {"/lab": 1, "/lab/www": 1, "/lab/fs/ext4": 2, "/lab/fs/xfs": 3}
+        flushed = []
+        with mock.patch.object(lab.os, "stat", side_effect=lambda path: mock.Mock(st_dev=devices[str(path)])), \
+             mock.patch.object(lab.os, "open", side_effect=lambda path, flags: devices[str(path)] * 10), \
+             mock.patch.object(lab.os, "close"), \
+             mock.patch.object(lab, "_syncfs", side_effect=flushed.append), \
+             mock.patch.object(lab.os, "sync", side_effect=AssertionError("a global sync waits on every mount")):
+            lab.flush("/lab", "/lab/www", "/lab/fs/ext4", "/lab/fs/xfs", "/lab/fs/ext4")
+        self.assertEqual(flushed, [10, 20, 30])
 
-    def test_preparation_passes_input_and_reports_failure(self):
-        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
-        try:
-            with (root / "out").open("w") as out:
-                lab.run_group(["cat"], input="batch\n", text=True, stdout=out)
-            self.assertEqual((root / "out").read_text(), "batch\n")
-            with self.assertRaises(subprocess.CalledProcessError):
-                lab.run_group(["false"])
-        finally:
-            shutil.rmtree(root)
+    def test_dropping_caches_flushes_only_the_lab(self):
+        with tempfile.TemporaryDirectory() as root:
+            drop = Path(root) / "drop_caches"
+            with mock.patch.object(lab, "ROOT", Path(root)), \
+                 mock.patch.object(lab, "DROP", drop), \
+                 mock.patch.object(lab, "require_root"), \
+                 mock.patch.object(lab, "flush") as flush, \
+                 mock.patch.object(lab.os, "sync", side_effect=AssertionError("a global sync waits on every mount")):
+                lab.drop_caches([])
+            flush.assert_called_once_with(Path(root) / "images")
+            self.assertEqual(drop.read_text(), "3\n")
 
-    def test_datalad_clones_outside_the_clock_even_for_a_second_project(self):
-        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
-        try:
-            tool = tools.Datalad("fetchloom")
-            work = root / "work"
-            prepared = root / "prepared" / "datalad"
-            calls = []
-            def record(argv, **_):
-                calls.append([str(x) for x in argv])
-            with mock.patch.object(tools.lab, "run_group", record):
-                tool.prepare(dict(id="s1", prepared=str(root / "prepared")), work)
-                allow = ["git", "config", "annex.security.allowed-ip-addresses", lab.SERVER_ADDRESS]
-                # the lab's address is allowed in the clone before the clock starts
-                self.assertEqual(calls, [["datalad", "clone", str(prepared), str(work / "project")], allow])
-                self.assertNotIn("datalad clone", tools.shell(tool.command(dict(id="s1"), work)) + (work / "command.sh").read_text())
-                self.assertEqual((work / "command.sh").read_text().splitlines()[1:], [f"cd {work / 'project'}", "datalad get -J 4 data"])
-                tools.reset(work)
-                calls.clear()
-                (work / "project").mkdir(parents=True, exist_ok=True)
-                tool.prepare(dict(id="s5", prepared=str(root / "prepared")), work)
-                self.assertEqual(calls[0:2], [["datalad", "clone", str(prepared), str(work / "project")], allow])
-                self.assertEqual(calls[-2:], [["datalad", "clone", str(work / "first-project"), str(work / "project")], allow])
-                tool.command(dict(id="s5"), work)
-                self.assertNotIn("datalad clone", (work / "command.sh").read_text())
-                self.assertNotIn("allowed-ip-addresses", (work / "command.sh").read_text())
-        finally:
-            shutil.rmtree(root)
+    def flushed(self, act):
+        """the filesystems `act` writes out, in order, as the devices of /lab: the images' disk 1, the
+        ext4 test filesystem 2 and the xfs one 3."""
+        devices = {"/lab": 1, "/lab/images": 1, "/lab/fs/ext4": 2, "/lab/fs/ext4/work": 2, "/lab/fs/xfs": 3}
+        flushed = []
+        with mock.patch.object(lab, "ROOT", Path("/lab")), \
+             mock.patch.object(lab.os.path, "ismount", return_value=True), \
+             mock.patch.object(lab.os, "stat", side_effect=lambda path: mock.Mock(st_dev=devices[str(path)])), \
+             mock.patch.object(lab.os, "open", side_effect=lambda path, flags: devices[str(path)]), \
+             mock.patch.object(lab.os, "close"), \
+             mock.patch.object(lab, "_syncfs", side_effect=flushed.append), \
+             mock.patch.object(lab, "require_root"), \
+             mock.patch.object(lab, "DROP", mock.Mock()):
+            act()
+        return flushed
 
-    def test_free_space_is_read_once_it_stops_changing(self):
-        readings = iter([100, 150, 180, 180, 999])
-        with mock.patch.object(run, "free_bytes", lambda _: next(readings)), \
-             mock.patch.object(run.lab, "flush"), \
-             mock.patch.object(run.time, "sleep", lambda _: None):
-            self.assertEqual(run.settled_free_bytes("/"), 180)
-
-    def test_dvc_keeps_its_site_cache_in_the_measured_folder(self):
-        work = lab.ROOT / "fs" / "ext4" / "work"
-        env = tools.Dvc("fetchloom").env(work)
-        self.assertTrue(Path(env["DVC_SITE_CACHE_DIR"]).is_relative_to(work))
-
-    def test_each_case_draws_its_own_reproducible_orders(self):
-        tools = ["a", "b", "c", "d", "e", "f", "g"]
-        def orders(fs, profile, scenario):
-            rng = run.case_rng(1729, fs, dict(profile=profile, id=scenario))
-            drawn = []
-            for _ in range(6):
-                order = list(tools)
-                rng.shuffle(order)
-                drawn.append(order)
-            return drawn
-        self.assertEqual(orders("ext4", "lan", "s1"), orders("ext4", "lan", "s1"))
-        self.assertNotEqual(orders("ext4", "lan", "s1"), orders("ext4", "lan", "s3"))
-        self.assertNotEqual(orders("ext4", "lan", "s1"), orders("ext4", "home", "s1"))
-
-    def test_access_counts_request_bytes_and_file_only_bytes(self):
-        result = run.parse_access([
-            '{"request":"HEAD /a HTTP/2.0","status":200,"bytes":0}',
-            '{"request":"GET /a HTTP/2.0","status":206,"bytes":13}',
-            '{"request":"GET /other HTTP/1.1","status":200,"bytes":7}',
-        ], {"/a"})
-        self.assertEqual({key: result[key] for key in ("requests", "bytes_served", "file_bytes_served")},
-                         {"requests": 3, "bytes_served": 20, "file_bytes_served": 13})
-
-
-class MetadataTests(unittest.TestCase):
-    def test_native_inventory_keeps_installed_and_missing_packages(self):
-        versions = run.native_versions(("python3", "fl-bench-package-missing"))
-        self.assertRegex(versions[0], r"^python3\t3\.\d+\.")
-        self.assertEqual(versions[1], "fl-bench-package-missing\tnot installed")
-
-    def test_native_inventory_does_not_count_removed_packages_as_installed(self):
-        answer = subprocess.CompletedProcess([], 0, "nginx\tconfig-files\t1.24.0\n", "")
-        with mock.patch.object(run.subprocess, "run", return_value=answer):
-            self.assertEqual(run.native_versions(("nginx",)), ["nginx\tnot installed"])
-
-    def test_a_missing_python_environment_is_a_recorded_fact(self):
-        with tempfile.TemporaryDirectory() as folder, \
-             mock.patch.object(lab, "VENV", Path(folder) / "absent"):
-            self.assertEqual(run.python_packages(), ["no python env"])
-
-    def test_metadata_does_not_require_a_python_environment(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "owned.json").write_text('{"image_gib": 12}')
-            args = SimpleNamespace(fs=[], seed=1729, quick=True, profiles=["lan"])
-            with mock.patch.object(lab, "ROOT", root), \
-                 mock.patch.object(lab, "VENV", root / "absent"):
-                meta = run.metadata(args, {})
-            self.assertEqual(meta["installed_packages"], ["no python env"])
-            self.assertEqual(meta["tool_versions"], {})
-            self.assertEqual(meta["lab_layout"], {"image_gib": 12})
-
-    def test_a_broken_python_environment_keeps_its_error(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "bin").mkdir()
-            (root / "bin" / "python").symlink_to("/bin/false")
-            with mock.patch.object(lab, "VENV", root):
-                [error] = run.python_packages()
-            self.assertIn("python env unavailable", error)
-            self.assertIn("exit status 1", error)
-
-
-class ToolSelectionTests(unittest.TestCase):
-    def test_unselected_adapters_are_not_constructed(self):
-        class Unselected(tools.Tool):
-            name = "unselected"
-            def __init__(self, _):
-                raise AssertionError("an unselected adapter was constructed")
-        with mock.patch.object(tools, "CLASSES", (tools.Fetchloom, Unselected)):
-            adapters = tools.available("fetchloom", [("aa", {"FETCHLOOM_EXP_NONE": "1"})],
-                                       only=("fetchloom",))
-        self.assertEqual(list(adapters), ["fetchloom", "fetchloom+aa"])
-
-    def test_native_preparation_runs_only_the_selected_client(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            fetchloom = root / "fetchloom"
-            fetchloom.write_text(f"#!{sys.executable}\nfrom pathlib import Path\nimport sys\n"
-                                 "assert sys.argv[1:] == ['-q', '--yes', 'lock']\n"
-                                 "Path('data.lock').write_text('locked')\n")
-            fetchloom.chmod(0o755)
-            with mock.patch.object(lab, "ROOT", root):
-                case = fixtures.prepare_native(dict(key="case", files=[]), fetchloom, ["fetchloom"])
-            prepared = Path(case["prepared"])
-            self.assertEqual(sorted(path.name for path in prepared.iterdir()),
-                             ["fetchloom", "fetchloom-prepare.log"])
-            self.assertEqual((prepared / "fetchloom" / "data.lock").read_text(), "locked")
-            self.assertTrue((prepared / "fetchloom" / ".ready").is_file())
-
-    def test_live_versions_query_only_selected_services(self):
-        def version(argv, **_):
-            self.assertEqual(argv[0], live.PYTHON)
-            self.assertIn("version('zenodo_get')", argv[-1])
-            return "3.1.0\n"
-        with mock.patch.object(live.subprocess, "check_output", version):
-            self.assertEqual(live.versions(["zenodo"]), {"zenodo_get": "3.1.0"})
-
-
-class ScenarioTests(unittest.TestCase):
-    def test_the_downloaders_and_pooch_unpack_the_compressed_archive(self):
-        case = dict(id="s8", members=[], files=[dict(name="members.tar.gz", sha256="0" * 64, size=1,
-                                                     url="https://lab.flb/key/members.tar.gz")])
-        with tempfile.TemporaryDirectory() as folder:
-            work = Path(folder)
-            for adapter in (tools.Curl, tools.Aria2c):
-                adapter("unused").command(case, work)
-                self.assertEqual((work / "command.sh").read_text().splitlines()[-1],
-                                 "tar -xzf data/members.tar.gz -C data", adapter.name)
-            tools.Pooch("unused").command(case, work)
-            self.assertIn("processor=pooch.Untar(extract_dir='unpacked')", (work / "retrieve.py").read_text())
-        self.assertEqual([adapter.name for adapter in tools.CLASSES if not adapter("unused").supports(case)],
-                         ["dvc", "datalad", "rsync", "rsync+fsync", "sha256sum", "cp"])
-
-    def test_aria2c_gets_the_labs_roots_by_flag_as_it_reads_no_setting_for_them(self):
-        files = [dict(name="a.bin", sha256="0" * 64, size=1, url="https://lab.flb/key/a.bin")]
-        with tempfile.TemporaryDirectory() as folder:
-            tools.Aria2c("unused").command(dict(id="s1", files=files, members=[]), Path(folder))
-            argv = (Path(folder) / "command.sh").read_text().splitlines()[2].split()
-        self.assertIn(f"--ca-certificate={lab.bundle()}", argv)
-
-    def test_aria2c_overwrites_only_in_the_kill_case_and_says_which_files_kept_a_control_file(self):
-        files = [dict(name=f"{name}.bin", sha256="0" * 64, size=1, url=f"https://lab.flb/key/{name}.bin") for name in "ab"]
-        with tempfile.TemporaryDirectory() as folder:
-            work = Path(folder)
-            for scenario, flagged in (("s14", True), ("s7", False), ("s1", False)):
-                tools.Aria2c("unused").command(dict(id=scenario, files=files, members=[]), work)
-                self.assertEqual("--allow-overwrite=true" in (work / "command.sh").read_text().split(), flagged, scenario)
-            (work / "project" / "data").mkdir(parents=True)
-            (work / "project" / "data" / "a.bin.aria2").write_text("")
-            self.assertEqual(tools.Aria2c("unused").resume_state(dict(files=files), work), dict(control_files=1, files=2))
-        self.assertEqual(tools.Curl("unused").resume_state(dict(files=files), Path("/nowhere")), {})
-
-    def test_a_no_op_skips_work_each_tool_its_own_way(self):
-        files = [dict(name="file-00000.bin", sha256="0" * 64, size=1, url="https://lab.flb/key/file-00000.bin")]
-        with tempfile.TemporaryDirectory() as folder:
-            work = Path(folder)
-            tools.Aria2c("unused").command(dict(id="s6", files=files, members=[]), work)
-            self.assertIn("--check-integrity=true", (work / "command.sh").read_text().split())
-            # curl asks the server with -z and, as the page says, still hashes every file after it
-            tools.Curl("unused").command(dict(id="s6", files=files, members=[]), work)
-            lines = (work / "command.sh").read_text().splitlines()
-            self.assertIn("-z", lines[2].split())
-            self.assertEqual(lines[3], f"sha256sum -c {work / 'SHA256SUMS'}")
-            seen = []
-            class Probe(tools.Tool):
-                name = "probe"
-                def command(self, scenario, workdir):
-                    seen.append(scenario["id"])
-                    return ["true"]
-            with mock.patch.object(tools.lab, "run_group"):
-                Probe("unused").prepare(dict(id="s6"), work / "work")
-            self.assertEqual(seen, ["s2r"])
-
-
-class VariantTests(unittest.TestCase):
-    def test_a_variant_names_only_distinct_fetchloom_settings(self):
-        self.assertEqual(tools.variant("lean-2:FETCHLOOM_EXP_A=1,FETCHLOOM_EXP_B=x=y"),
-                         ("lean-2", {"FETCHLOOM_EXP_A": "1", "FETCHLOOM_EXP_B": "x=y"}))
-        for bad in ("FETCHLOOM_EXP_A=1", "Lean:FETCHLOOM_EXP_A=1", "lean:PATH=/x", "lean:FETCHLOOM_EXP_A",
-                    "lean:FETCHLOOM_CACHE=/elsewhere", "lean:FETCHLOOM_EXP_A=1,FETCHLOOM_EXP_A=2"):
-            with self.assertRaises(ValueError, msg=bad):
-                tools.variant(bad)
-
-    def test_a_variant_syncs_the_plain_builds_project_with_its_settings(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            prepared = root / "prepared"
-            (prepared / "fetchloom").mkdir(parents=True)
-            for name in ("data.toml", "data.lock", "files.txt"):
-                (prepared / "fetchloom" / name).write_text(name)
-            adapters = tools.available("/bin/fetchloom", [("lean", {"FETCHLOOM_EXP_LEAN": "1"})])
-            plain, lean = adapters["fetchloom"], adapters["fetchloom+lean"]
-            self.assertEqual(lean.prepared_as, "fetchloom")
-            work = root / "work"
-            (work / "project").mkdir(parents=True)
-            lean.populate(dict(prepared=str(prepared)), work)
-            # the list a dataset reads comes with the project, as a git clone brings it
-            self.assertEqual((work / "project" / "data.lock").read_text(), "data.lock")
-            self.assertEqual((work / "project" / "files.txt").read_text(), "files.txt")
-            self.assertEqual(lean.command({}, work), plain.command({}, work))
-            self.assertEqual(lean.env(work)["FETCHLOOM_EXP_LEAN"], "1")
-            self.assertEqual(lean.env(work)["FETCHLOOM_CACHE"], plain.env(work)["FETCHLOOM_CACHE"])
-            self.assertNotIn("FETCHLOOM_EXP_LEAN", plain.env(work))
-
-
-def stand_in(path, program):
-    """``path`` as an executable python script running ``program``."""
-    path.write_text(f"#!{sys.executable}\n{program}")
-    path.chmod(0o755)
-    return path
-
-
-class ToolTests(unittest.TestCase):
-    FILES = [dict(name=f"file-0000{index}.bin", sha256="0" * 64, size=1, url=f"https://lab.flb/key/file-0000{index}.bin")
-             for index in range(2)]
-
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.work = Path(folder.name)
-
-    def lines(self, adapter, scenario, files=None, members=()):
-        adapter("unused").command(dict(id=scenario, files=files or self.FILES[:1], members=list(members)), self.work)
-        return (self.work / "command.sh").read_text().splitlines()
-
-    def test_every_arm_and_tool_runs_in_paths_of_one_length(self):
-        # past about 165 bytes every path lookup costs more kernel time, so a longer name runs slower
-        work = Path("/srv/fl-bench/fs/ext4/work")
-        adapters = tools.available("/bin/fetchloom", [("aa", {"FETCHLOOM_EXP_NONE": "1"}),
-                                                     ("a-longer-label", {"FETCHLOOM_EXP_LONGER": "1"})])
-
-        def paths(tool):
-            env = tool.env(work)
-            return [tool.cwd(work), tool.cache(work)] + [env[key] for key in (
-                "HOME", "TMPDIR", "XDG_CACHE_HOME", "FETCHLOOM_CACHE", "POOCH_CACHE", "DVC_SITE_CACHE_DIR")]
-
-        lengths = {name: [len(str(path)) for path in paths(tool)] for name, tool in adapters.items()}
-        self.assertEqual(len(lengths), len(tools.CLASSES) + 2)
-        self.assertEqual(len({tuple(value) for value in lengths.values()}), 1, lengths)
-
-    def test_a_version_the_tool_cannot_give_is_the_reason_why(self):
-        class Missing(tools.Tool):
-            name = "no-such-benchmark-tool"
-
-        self.assertEqual(Missing("unused").version(), "[Errno 2] No such file or directory: 'no-such-benchmark-tool'")
-        failing = stand_in(self.work / "failing", "raise SystemExit(3)\n")
-
-        class Failing(tools.Tool):
-            name = str(failing)
-
-        self.assertEqual(Failing("unused").version(), f"Command '['{failing}', '--version']' returned non-zero exit status 3.")
-        fetchloom = stand_in(self.work / "fetchloom", "print('fetchloom 0.1.0')\n")
-        self.assertEqual(tools.Fetchloom(fetchloom).version(), "fetchloom 0.1.0")
-        (self.work / "bin").mkdir()
-        stand_in(self.work / "bin/python", "print(' 1.8.2 ')\n")
-        with mock.patch.object(lab, "VENV", self.work):
-            self.assertEqual(tools.Pooch("unused").version(), "1.8.2")
-
-    def test_each_downloader_fetches_every_file_and_resumes_the_interrupted_one(self):
-        curl = self.lines(tools.Curl, "s1", self.FILES)[2].split()
-        # one transfer each, one after another in a single parallel curl
-        self.assertEqual(curl.count("--next"), 1)
-        self.assertEqual(curl.count("--output"), 2)
-        # curl continues the file the interrupted first attempt left, and only then
-        resumed = self.lines(tools.Curl, "s7")[2].split()
-        self.assertEqual(resumed[resumed.index("-C") + 1], "-")
-        self.assertNotIn("-C", self.lines(tools.Curl, "s1")[2].split())
-
-    def test_the_zip_is_unpacked_and_each_member_checked_where_its_tool_puts_it(self):
-        zipped = [dict(name="members.zip", sha256="0" * 64, size=1, url="https://lab.flb/key/members.zip")]
-        members = [dict(name="file-00000.bin", sha256="1" * 64)]
-        for adapter in (tools.Curl, tools.Aria2c):
-            with self.subTest(adapter.name):
-                self.assertEqual(self.lines(adapter, "s4", zipped, members)[-1], "unzip -q data/members.zip -d data")
-        case = dict(id="s4", files=zipped, members=members)
-        self.assertEqual(tools.Fetchloom("unused").outputs(case, self.work),
-                         [(self.work / "project/data/files/file-00000.bin", "1" * 64)])
-        self.assertEqual(tools.Pooch("unused").outputs(case, self.work),
-                         [(self.work / "cache/tool/unpacked/file-00000.bin", "1" * 64)])
-        plain = dict(id="s1", files=self.FILES, members=[])
-        self.assertEqual(tools.Pooch("unused").outputs(plain, self.work),
-                         [(self.work / "cache/tool" / item["name"], item["sha256"]) for item in self.FILES])
-        self.assertEqual(tools.Curl("unused").outputs(plain, self.work),
-                         [(self.work / "project/data" / item["name"], item["sha256"]) for item in self.FILES])
-
-    def test_each_tool_fetches_the_version_before_untimed_then_learns_of_the_next_its_own_way(self):
-        previous = [dict(item, url=item["url"].replace("/key/", "/key/previous/")) for item in self.FILES]
-        files = [dict(item, url=item["url"].replace("/key/", "/key/next/"), sha256="1" * 64) for item in self.FILES]
-        prepared = self.work / "prepared"
-        for folder, items in ((prepared / "fetchloom", files), (prepared / "fetchloom/previous", previous)):
-            folder.mkdir(parents=True)
-            (folder / "data.toml").write_text(items[0]["url"])
-            (folder / "data.lock").write_text("lock")
-        case = dict(id="s12", base="s12", files=files, previous=previous, members=[], prepared=str(prepared))
-        steps = []
-
-        def untimed(tool, scenario, workdir):
-            told = (workdir / "project/data.toml").read_text() if tool.name == "fetchloom" else None
-            steps.append(("untimed", scenario["files"][0]["url"], told))
-
-        work = self.work / "work"
-        with mock.patch.object(tools.Tool, "untimed", untimed), \
-             mock.patch.object(tools.subprocess, "run", side_effect=lambda argv, **kwargs: steps.append(argv[:4])), \
-             mock.patch.object(tools.shutil, "copytree"), \
-             mock.patch.object(lab, "run_group", side_effect=lambda argv, **kwargs: steps.append([str(x) for x in argv[:4]])):
-            for adapter in (tools.Fetchloom, tools.Dvc, tools.Datalad, tools.Pooch, tools.Aria2c, tools.Curl):
-                steps.append(adapter.name)
-                tools.reset(work)
-                adapter("unused").prepare(case, work)
-                if adapter is tools.Fetchloom:
-                    steps.append(("told", (work / "project/data.toml").read_text()))
-        before, after = previous[0]["url"], files[0]["url"]
-        self.assertEqual(steps, [
-            "fetchloom", ("untimed", before, before), ("told", after),
-            "dvc", ["dvc", "config", "cache.dir", str(work / "cache/tool")], ["git", "checkout", "-q", "previous"],
-            ("untimed", before, None), ["git", "checkout", "-q", "next"],
-            "datalad", ["datalad", "clone", str(prepared / "datalad"), str(work / "project")],
-            ["git", "config", "annex.security.allowed-ip-addresses", lab.SERVER_ADDRESS], ["git", "reset", "-q", "--hard"],
-            ("untimed", before, None), ["datalad", "update", "--how", "merge"],
-            "pooch", ("untimed", before, None), "aria2c", ("untimed", before, None), "curl", ("untimed", before, None)])
-        # aria2c checks each file it has and fetches again the ones whose hash changed
-        self.assertIn("--check-integrity=true", self.lines(tools.Aria2c, "s12", files)[2].split())
-        self.assertFalse(tools.DurableCurl("unused").supports(case))
-
-    def test_curl_checks_the_files_it_has_against_the_next_list_and_fetches_only_the_stale_ones(self):
-        new = {name: f"next {name}".encode() for name in ("file-0.bin", "file-1.bin", "file-2.bin", "file-3.bin")}
-        files = [dict(name=name, sha256=hashlib.sha256(body).hexdigest(), url=f"https://lab.flb/next/{name}")
-                 for name, body in new.items()]
-        bodies = self.work / "bodies.json"
-        bodies.write_text(json.dumps({item["url"]: new[item["name"]].decode() for item in files}))
-        fetched = self.work / "fetched.log"
-        (self.work / "bin").mkdir()
-        # curl as the script calls it: a config of transfers, each written where its output says
-        stand_in(self.work / "bin/curl", (
-            "import json, sys\n"
-            f"bodies = json.load(open({str(bodies)!r}))\n"
-            "path = None\n"
-            "for line in open(sys.argv[sys.argv.index('-K') + 1]).read().splitlines():\n"
-            "    if line.startswith('output = '):\n"
-            "        path = json.loads(line[9:])\n"
-            "    if line.startswith('url = '):\n"
-            "        url = json.loads(line[6:])\n"
-            f"        open({str(fetched)!r}, 'a').write(url + '\\n')\n"
-            "        open(path, 'w').write(bodies[url])\n"))
-        env = {**os.environ, "PATH": f"{self.work / 'bin'}:{os.environ['PATH']}"}
-        data = self.work / "project/data"
-        data.mkdir(parents=True)
-        # the version before: file-0 and file-1 as the next has them, file-2 changed, file-3 missing
-        for name, body in (("file-0.bin", new["file-0.bin"]), ("file-1.bin", new["file-1.bin"]), ("file-2.bin", b"before")):
-            (data / name).write_bytes(body)
-        argv = tools.Curl("unused").command(dict(id="s12", files=files, members=[]), self.work)
-        self.assertEqual(subprocess.run(argv, env=env, capture_output=True).returncode, 0)
-        self.assertEqual(fetched.read_text().splitlines(), [files[2]["url"], files[3]["url"]])
-        self.assertEqual({path.name: path.read_bytes() for path in data.iterdir()}, {name: body for name, body in new.items()})
-        # everything in place and right: nothing is fetched, nothing is left to check
-        fetched.unlink()
-        self.assertEqual(subprocess.run(argv, env=env, capture_output=True).returncode, 0)
-        self.assertFalse(fetched.exists())
-        # a fetched file that is still wrong fails the run
-        (data / "file-1.bin").write_bytes(b"damaged")
-        bodies.write_text(json.dumps({item["url"]: "wrong" for item in files}))
-        self.assertNotEqual(subprocess.run(argv, env=env, capture_output=True).returncode, 0)
-
-    def test_one_teammate_pushes_to_the_shared_folder_and_another_gets_from_it_with_empty_caches(self):
-        prepared = self.work / "prepared"
-        (prepared / "fetchloom").mkdir(parents=True)
-        for name in ("data.toml", "data.lock"):
-            (prepared / "fetchloom" / name).write_text(name)
-        case = dict(id="s11", base="s11", files=self.FILES, members=[], prepared=str(prepared))
-        work, shared = self.work / "work", str(self.work / "work/shared")
-        steps = []
-        with mock.patch.object(tools.Tool, "untimed", lambda tool, scenario, workdir: steps.append(("untimed", scenario["id"]))), \
-             mock.patch.object(tools.subprocess, "run", side_effect=lambda argv, **kwargs: steps.append([str(x) for x in argv])), \
-             mock.patch.object(tools.shutil, "copytree", side_effect=lambda source, target, **kwargs: Path(target).mkdir(exist_ok=True)), \
-             mock.patch.object(tools.shutil, "copyfile"), \
-             mock.patch.object(lab, "run_group", side_effect=lambda argv, **kwargs: steps.append([str(x) for x in argv])):
-            for adapter in (tools.Fetchloom, tools.Dvc, tools.Datalad, tools.Rsync, tools.DurableRsync):
-                tool = adapter("unused")
-                steps.append(adapter.name)
-                tools.reset(work)
-                tool.prepare(case, work)
-                (work / "cache/tool").mkdir(parents=True, exist_ok=True)
-                (work / "home/mark").write_text("the first teammate's")
-                steps.append(("push", tool.push(case, work)))
-                tool.receive(case, work)
-                # the second teammate starts with an empty home and cache, the first's set aside
-                self.assertEqual((list((work / "home").iterdir()), list((work / "cache").iterdir())), ([], []))
-                self.assertTrue((work / "teammate-home/mark").exists())
-                steps.append(("get", tool.command(case, work)))
-        self.assertEqual([step for step in steps if isinstance(step, str) or step[0] in ("push", "get")], [
-            "fetchloom", ("push", ["unused", "-q", "--yes", "push", "--to", shared]),
-            ("get", ["unused", "-q", "--yes", "sync", "--locked", "--mirror", shared]),
-            "dvc", ("push", ["dvc", "push", "-r", "shared"]), ("get", ["dvc", "pull", "-r", "shared"]),
-            "datalad", ("push", ["datalad", "push", "--to", "shared"]), ("get", ["bash", str(work / "command.sh")]),
-            "rsync", ("push", ["rsync", "-a", "data/", shared + "/"]), ("get", ["rsync", "-a", shared + "/", "data/"]),
-            # a careful user's own switch flushes each file both ways
-            "rsync+fsync", ("push", ["rsync", "-a", "--fsync", "data/", shared + "/"]),
-            ("get", ["rsync", "-a", "--fsync", shared + "/", "data/"])])
-        # the first teammate fetched the data from the lab server, untimed, and each shared folder was set up its tool's way
-        self.assertEqual(steps.count(("untimed", "s2r")), 3)
-        self.assertEqual(steps.count(["dvc", "remote", "add", "shared", shared]), 2)
-        self.assertIn(["datalad", "create-sibling", "-s", "shared", shared], steps)
-        self.assertIn(["datalad", "clone", shared, str(work / "project")], steps)
-        self.assertEqual([tool.name for tool in tools.available("unused").values() if tool.supports(case)],
-                         ["fetchloom", "dvc", "datalad", "rsync", "rsync+fsync"])
-
-    def test_each_tool_checks_every_file_it_has_its_documented_way_after_an_untimed_download(self):
-        case = dict(id="s13", base="s13", files=self.FILES, members=[], prepared=str(self.work / "prepared"))
-        (self.work / "prepared/fetchloom").mkdir(parents=True)
-        for name in ("data.toml", "data.lock"):
-            (self.work / "prepared/fetchloom" / name).write_text(name)
-        fetched = []
-        with mock.patch.object(tools.Tool, "untimed", lambda tool, scenario, workdir: fetched.append((tool.name, scenario["id"]))), \
-             mock.patch.object(lab, "run_group"):
-            for adapter in (tools.Fetchloom, tools.Sha256sum, tools.Pooch, tools.Datalad):
-                tools.reset(self.work / "work")
-                adapter("unused").prepare(case, self.work / "work")
-        # each fetched its own copy with its plain download first, outside the clock
-        self.assertEqual(fetched, [(name, "s1") for name in ("fetchloom", "sha256sum", "pooch", "datalad")])
-        self.assertEqual(tools.Fetchloom("fl").command(case, self.work), ["fl", "status", "--verify"])
-        self.assertEqual(self.lines(tools.Sha256sum, "s13", self.FILES)[2], f"sha256sum -c {self.work / 'SHA256SUMS'}")
-        self.assertEqual(self.lines(tools.Datalad, "s13", self.FILES)[2], "git annex fsck data")
-        self.assertIn("pooch.retrieve(", (Path(tools.Pooch("unused").command(case, self.work)[1])).read_text())
-        # the plain download is curl's own, its check sha256sum's
-        self.assertEqual(self.lines(tools.Sha256sum, "s1", self.FILES)[2].split()[:2], ["curl", "-q"])
-        self.assertEqual([tool.name for tool in tools.available("unused").values() if tool.supports(case)],
-                         ["fetchloom", "pooch", "datalad", "sha256sum"])
-
-    def test_curl_follows_each_redirect_and_every_tool_fetches_the_redirected_links(self):
-        redirected = [dict(item, url=fixtures.link("key", item["name"], True)) for item in self.FILES]
-        curl = self.lines(tools.Curl, "s2r", redirected)[2].split()
-        # every transfer after --next starts without the options before it, so each gets its own
-        self.assertEqual(curl.count("-L"), len(redirected))
-        self.assertEqual([word for word in curl if word.startswith("https://")], [item["url"] for item in redirected])
-        aria2 = (self.work / "aria2.txt")
-        tools.Aria2c("unused").command(dict(id="s2r", files=redirected, members=[]), self.work)
-        self.assertIn("https://lab.flb/r/key/file-00000.bin\n", aria2.read_text())
-        tools.Pooch("unused").command(dict(id="s2r", files=redirected, members=[]), self.work)
-        self.assertIn("https://lab.flb/r/key/file-00001.bin", (self.work / "registry.json").read_text())
-
-    def test_every_tool_keeps_to_four_requests_a_host_by_its_own_flags(self):
-        self.assertEqual(tools.BUDGET, 4)
-        self.assertEqual(tools.Fetchloom("unused").env(self.work)["FETCHLOOM_HOST_JOBS"], "4")
-        curl = self.lines(tools.Curl, "s2", self.FILES)[2].split()
-        self.assertEqual(curl[curl.index("--parallel-max") + 1], "4")
-        aria2 = self.lines(tools.Aria2c, "s2", self.FILES)[2].split()
-        self.assertEqual((aria2[aria2.index("-j") + 1], aria2[aria2.index("-x") + 1]), ("4", "4"))
-        self.assertEqual(tools.Dvc("unused").command(dict(id="s2"), self.work)[-2:], ["-j", "4"])
-        tools.Datalad("unused").command(dict(id="s2"), self.work)
-        self.assertEqual((self.work / "command.sh").read_text().splitlines()[-1], "datalad get -J 4 data")
-
-    def test_pooch_times_its_calls_inside_an_interpreter_that_has_already_imported_it(self):
-        stub = self.work / "stub"
-        stub.mkdir()
-        # a stand-in for pooch that writes down when it was imported and what each call asked for
-        (stub / "pooch.py").write_text(
-            "import os\n"
-            "with open(os.environ['STEPS'], 'a') as steps:\n"
-            "    steps.write('imported\\n')\n"
-            "def retrieve(url, known_hash, fname, path, processor):\n"
-            "    with open(os.environ['STEPS'], 'a') as steps:\n"
-            "        steps.write(f'{url} {known_hash} {fname} {path} {processor}\\n')\n"
-            "    if fname == os.environ.get('STOP_AT'):\n"
-            "        raise KeyboardInterrupt\n")
-        tool = tools.Pooch("unused")
-        argv = tool.command(dict(id="s1", files=self.FILES, members=[]), self.work)
-        steps = self.work / "steps"
-        env = dict(os.environ, PYTHONPATH=str(stub), STEPS=str(steps), POOCH_CACHE=str(self.work / "cache"))
-        ran = subprocess.run([sys.executable, argv[1]], env=env, capture_output=True, text=True)
-        self.assertEqual(ran.returncode, 0, ran.stderr)
-        # the script marks when its calls began, on the clock every process shares, for faults to count from
-        began = tool.anchor(self.work)()
-        self.assertIsInstance(began, float)
-        self.assertLessEqual(began, time.monotonic())
-        self.assertIsNone(tools.Curl("unused").anchor(self.work))
-        self.assertEqual(steps.read_text().splitlines(), ["imported"] + [
-            f"{item['url']} sha256:{item['sha256']} {item['name']} {self.work / 'cache'} None" for item in self.FILES])
-        calls = json.loads((self.work / "calls.json").read_text())
-        self.assertEqual(sorted(calls), ["import_seconds", "sys_seconds", "user_seconds", "wall_seconds"])
-        result = tool.timed(dict(wall_seconds=9.0, user_seconds=2.0, sys_seconds=1.0, maxrss_bytes=5), self.work)
-        self.assertEqual({key: result[key] for key in calls}, calls)
-        self.assertEqual(result["process"], dict(wall_seconds=9.0, user_seconds=2.0, sys_seconds=1.0))
-        self.assertEqual((result["clock"], result["maxrss_bytes"]), ("call inside a warm interpreter", 5))
-        self.assertFalse((self.work / "calls.json").exists())
-        self.assertIsNone(tool.anchor(self.work)())
-        # stopped in a call, as s7's first attempt is, the script still reports how long its calls ran
-        env["STOP_AT"] = self.FILES[0]["name"]
-        stopped = subprocess.run([sys.executable, argv[1]], env=env, capture_output=True, text=True)
-        self.assertNotEqual(stopped.returncode, 0)
-        self.assertEqual(sorted(json.loads((self.work / "calls.json").read_text())), sorted(calls))
-        # without a report the process's own times stand, and the row says which clock they are
-        (self.work / "calls.json").unlink()
-        self.assertEqual(tool.timed(dict(wall_seconds=9.0), self.work), dict(wall_seconds=9.0, clock="process start to exit"))
-        self.assertEqual(tools.Curl("unused").timed(dict(wall_seconds=9.0), self.work), dict(wall_seconds=9.0, clock="process start to exit"))
-
-    def test_each_case_runs_the_tools_of_the_design(self):
-        self.assertEqual([cls.name for cls in tools.CLASSES],
-                         ["fetchloom", "curl", "curl+sync", "aria2c", "pooch", "dvc", "datalad", "rsync", "rsync+fsync", "sha256sum", "cp"])
-        six = {"fetchloom", "curl", "aria2c", "pooch", "dvc", "datalad"}
-        # the flush shows its cost only where many files are written, a second project is for the tools that can reuse
-        # local files, and cp copies the first; dvc and datalad track files, not archives
-        expected = {"s1": six, "s2r": six | {"curl+sync"}, "s3": six | {"curl+sync"}, "s5": {"fetchloom", "dvc", "datalad", "cp"},
-                    "s6": six, "s7": six, "s10": six, "s12": six, "s14": six, "s4": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"},
-                    "s8": {"fetchloom", "curl", "curl+sync", "aria2c", "pooch"}, "s11": {"fetchloom", "dvc", "datalad", "rsync", "rsync+fsync"},
-                    "s13": {"fetchloom", "sha256sum", "pooch", "datalad"}}
-        adapters = tools.available("unused")
-        self.assertEqual({scenario: {name for name, tool in adapters.items() if tool.supports(dict(id=scenario))}
-                          for scenario in fixtures.ALL_SCENARIOS}, expected)
-
-    def test_a_second_project_is_set_up_after_the_untimed_first(self):
-        populated = []
-
-        class Probe(tools.Tool):
-            name = "probe"
-
-            def populate(self, scenario, workdir):
-                populated.append(scenario["id"])
-                (workdir / "project" / scenario["id"]).write_text("")
-
-            def command(self, scenario, workdir):
-                return ["true"]
-
-        with mock.patch.object(tools.lab, "run_group") as run:
-            Probe("unused").prepare(dict(id="s5"), self.work)
-        # the cache comes from an untimed run of s2r, then a project of its own takes s5's files
-        self.assertEqual(populated, ["s2r", "s5"])
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(sorted(path.name for path in (self.work / "first-project").iterdir()), ["s2r"])
-        self.assertEqual(sorted(path.name for path in (self.work / "project").iterdir()), ["s5"])
-
-    def test_the_second_project_is_filled_by_a_copy_of_the_first(self):
-        served = self.work / "www"
-        (served / "key").mkdir(parents=True)
-        (served / "key/file-00000.bin").write_bytes(b"abc")
-        case = dict(id="s5", base="s2r", members=[], files=[dict(name="file-00000.bin", sha256=hashlib.sha256(b"abc").hexdigest(),
-                                                               size=3, url="https://lab.flb/r/key/file-00000.bin")])
-        with mock.patch.object(lab, "ROOT", self.work):
-            tools.reset(self.work / "cp")
-            tools.Cp("unused").prepare(case, self.work / "cp")
-            # the first project holds the files as the server has them; the second starts empty
-            cp = tools.Cp("unused")
-            work = self.work / "cp"
-            self.assertEqual((work / "first-project/data/file-00000.bin").read_bytes(), b"abc")
-            self.assertEqual(list((work / "project/data").iterdir()), [])
-            self.assertEqual(cp.command(case, work), ["cp", "-a", "--reflink=auto", f"{work}/first-project/data/.", f"{work}/project/data/"])
-            subprocess.run(cp.command(case, work), check=True)
-            self.assertEqual((work / "project/data/file-00000.bin").read_bytes(), b"abc")
-            self.assertEqual(cp.outputs(case, work), [(work / "project/data/file-00000.bin", hashlib.sha256(b"abc").hexdigest())])
-
-    def test_dvc_pulls_into_a_copy_of_its_prepared_project_with_its_cache_in_the_work_folder(self):
-        prepared = self.work / "prepared"
-        (prepared / "dvc" / ".dvc").mkdir(parents=True)
-        (prepared / "dvc" / "data.dvc").write_text("outs: []\n")
-        workdir = self.work / "run"
-        dvc = tools.Dvc("unused")
-        with mock.patch.object(tools.subprocess, "run") as configured:
-            dvc.prepare(dict(id="s1", prepared=str(prepared)), workdir)
-        self.assertEqual((workdir / "project/data.dvc").read_text(), "outs: []\n")
-        # the cache is in the measured folder, so its disk use counts as fetchloom's does
-        self.assertEqual(configured.call_args.args[0], ["dvc", "config", "cache.dir", str(workdir / "cache/tool")])
-        self.assertEqual((configured.call_args.kwargs["cwd"], configured.call_args.kwargs["check"]), (workdir / "project", True))
-        self.assertEqual(dvc.cwd(workdir), workdir / "project")
-        self.assertEqual(dvc.command(dict(id="s1"), workdir), ["dvc", "pull", "-j", "4"])
+    def test_every_run_writes_out_its_test_filesystems_and_then_the_disk_under_their_images(self):
+        # writing out a test filesystem dirties its image, so the images' disk goes last; a warm run
+        # needs both layers too, or a fsync it times waits on what the image holds unwritten
+        self.assertEqual(self.flushed(lambda: lab.drop_caches(())), [2, 3, 1])
+        with mock.patch.object(run, "free_bytes", return_value=7), mock.patch.object(run.time, "sleep"):
+            self.assertEqual(self.flushed(lambda: run.settled_free_bytes(Path("/lab/fs/ext4/work"))), [2, 3, 1])
 
 
 class DiskTests(unittest.TestCase):
@@ -1020,7 +403,7 @@ class DiskTests(unittest.TestCase):
         {"name": "loop2", "maj:min": "7:2", "model": None, "rota": True, "tran": None, "type": "loop", "pkname": None},
         {"name": "sdb", "maj:min": "8:16", "model": "Virtual Disk", "rota": True, "tran": None, "type": "disk", "pkname": None,
          "children": [{"name": "sdb1", "maj:min": "8:17", "model": None, "rota": True, "tran": None, "type": "part", "pkname": "sdb"}]},
-        {"name": "nvme0n1", "maj:min": "259:1", "model": "Microsoft NVMe Direct Disk", "rota": False, "tran": "nvme", "type": "disk",
+        {"name": "nvme0n1", "maj:min": "259:1", "model": "Example Local NVMe Disk", "rota": False, "tran": "nvme", "type": "disk",
          "pkname": None, "children": [{"name": "nvme0n1p1", "maj:min": "259:2", "model": None, "rota": "0", "tran": "nvme",
                                        "type": "part", "pkname": "nvme0n1"}]}]})
 
@@ -1037,7 +420,7 @@ class DiskTests(unittest.TestCase):
                 return lab.disks(["ext4", "xfs"])
 
     def test_a_run_names_the_disk_under_the_lab_and_under_each_image(self):
-        nvme = dict(disk="nvme0n1", model="Microsoft NVMe Direct Disk", rotational=False, transport="nvme")
+        nvme = dict(disk="nvme0n1", model="Example Local NVMe Disk", rotational=False, transport="nvme")
         found = self.disks(lambda *args, **kwargs: self.LSBLK,
                            {"/lab": (259, 2), "/lab/fs/ext4": (7, 2), "/lab/images/ext4.img": (259, 2)})
         self.assertEqual(found, dict(
@@ -1079,7 +462,7 @@ class DiskTests(unittest.TestCase):
                 (dict(disk="sdc", model="PersistentDisk", rotational=False, transport=None), "network-attached"),
                 (dict(disk="sdd", model="LIO-ORG", rotational=False, transport="iscsi"), "network-attached"),
                 (dict(disk="nbd0", model=None, rotational=False, transport=None), "network-attached"),
-                (dict(disk="nvme0n1", model="Microsoft NVMe Direct Disk", rotational=False, transport="nvme"), None),
+                (dict(disk="nvme0n1", model="Example Local NVMe Disk", rotational=False, transport="nvme"), None),
                 (dict(disk="sda", model="Samsung SSD 870", rotational=False, transport="sata"), None),
                 # btrfs and zfs name no block device, so lsblk cannot say
                 (dict(path="/lab", device="0:45"), None)):
@@ -1541,7 +924,3 @@ class LabLifecycleTests(unittest.TestCase):
                  mock.patch.multiple(lab, setup=stood.setup, teardown=stood.teardown, profile=stood.profile, exclusive=stood.exclusive):
                 lab.main()
             self.assertEqual(stood.mock_calls, calls)
-
-
-if __name__ == "__main__":
-    unittest.main()

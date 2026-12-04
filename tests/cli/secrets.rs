@@ -4,8 +4,8 @@
 use std::fs;
 
 use crate::support::{
-    Refusing, Result, Routes, Sandbox, Server, file, json, link_folder, reply, sha256_hex, text,
-    zip_of,
+    Refusing, Result, Routes, Sandbox, Server, cold, file, json, link_folder, reply, sha256_hex,
+    text, zip_of,
 };
 
 const PATH: &str = "/files/data.csv";
@@ -148,6 +148,7 @@ fn a_token_in_a_link_a_source_reads_is_refused_too() -> Result {
     Ok(())
 }
 
+/// a get that fails on a 404 never prints the token in its link.
 #[test]
 fn a_failing_link_never_shows_its_token() -> Result {
     let sandbox = Sandbox::new()?;
@@ -163,6 +164,7 @@ fn a_failing_link_never_shows_its_token() -> Result {
     Ok(())
 }
 
+/// the retry notice for a dropped connection never prints the token in the link.
 #[test]
 fn a_dropped_connection_never_shows_the_token() -> Result {
     let sandbox = Sandbox::new()?;
@@ -430,7 +432,7 @@ fn a_mirror_on_this_machine_trusts_its_own_origin_alone() -> Result {
     let source = pinned(&sandbox, b"a,b\n")?;
     let asked = source.requests().len();
     let mirror = Routes::start(Vec::new())?;
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     let base = format!("{}/m", mirror.url);
     let output = sandbox
         .command_in(&clone, &["--json", "sync", "--locked", "--mirror", &base])
@@ -469,7 +471,7 @@ fn a_link_typed_in_a_clone_trusts_its_own_origin_alone() -> Result {
     let source = pinned(&sandbox, b"a,b\n")?;
     let asked = source.requests().len();
     let other = Routes::start(vec![("/hello.txt".to_owned(), file(b"hello\n", "\"h1\""))])?;
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     let output = sandbox
         .command_in(
             &clone,
@@ -494,7 +496,7 @@ fn a_secret_in_a_link_data_lock_gives_stops_every_command_before_any_request() -
     let sandbox = Sandbox::new()?;
     let source = pinned(&sandbox, b"a,b\n")?;
     sandbox.allow(&source.url);
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     let lock = clone.join("data.lock");
     let link = format!("{}{PATH}", source.url);
     let written = fs::read_to_string(&lock)?;
@@ -605,6 +607,7 @@ fn a_host_in_a_list_of_links_reaches_this_machine_only_as_an_allowed_origin() ->
     Ok(())
 }
 
+/// a redirect to a private address is refused without printing the token in its link.
 #[test]
 fn a_refused_redirect_never_shows_the_token() -> Result {
     let sandbox = Sandbox::new()?;
@@ -627,6 +630,7 @@ fn a_refused_redirect_never_shows_the_token() -> Result {
     Ok(())
 }
 
+/// a usage error about patterns that leave nothing never prints the token in the link.
 #[test]
 fn patterns_that_leave_nothing_never_show_the_token() -> Result {
     let sandbox = Sandbox::new()?;
@@ -639,6 +643,7 @@ fn patterns_that_leave_nothing_never_show_the_token() -> Result {
     Ok(())
 }
 
+/// the json of a get masks the token in the link as `token=***`.
 #[test]
 fn get_json_never_shows_the_token() -> Result {
     let sandbox = Sandbox::new()?;
@@ -651,6 +656,7 @@ fn get_json_never_shows_the_token() -> Result {
     Ok(())
 }
 
+/// the debug log of a run never holds the token in the link or a key from the environment.
 #[test]
 fn debug_logs_never_show_a_token_or_a_stored_key() -> Result {
     let sandbox = Sandbox::new()?;
@@ -796,6 +802,7 @@ fn a_search_for_a_link_holding_a_secret_asks_no_site() -> Result {
     Ok(())
 }
 
+/// a link typed where a help topic goes is refused as an unknown topic, with its token masked.
 #[test]
 fn an_unknown_help_topic_never_shows_the_token() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1228,7 +1235,7 @@ fn a_mirror_that_sends_fetchloom_elsewhere_names_both_origins() -> Result {
             ),
         ),
     ])?;
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     let asked = source.requests().len();
     let output = sandbox
         .command_in(&clone, &["--json", "sync", "--locked"])

@@ -109,7 +109,7 @@ class RenderTests(Quiet):
             for name in ("s1-lan-ext4", "s1-home-ext4", "s1-lan-xfs"):
                 self.assertTrue((root / "report" / "docs" / "assets" / "bench" / f"{name}.svg").exists())
             page = (root / "report" / "docs" / "dev" / "performance" / "benchmarks.md").read_text()
-            self.assertEqual(page.count("- CPU:"), 1)
+            self.assertEqual(page.count("- seed:"), 1)
             self.assertEqual(page.count("- recorded"), 3)
             self.assertIn("xfs/lan/s1", page)
             twice = dict(kind="lab", quick=False, cases=[dict(filesystem="ext4", profile="home", id="s1"),
@@ -309,7 +309,8 @@ class PageTests(Quiet):
                      live_row("figshare", "fetchloom", number, 1),
                      live_row("figshare", "datahugger", number, 2, "failed" if number == 7 else "passed")]
         page = self.render(rows, dict(kind="live", quick=False, datasets=datasets))
-        self.assertIn("## live services, on this machine's datacenter link\n", page)
+        self.assertIn("## live services, over the internet\n", page)
+        self.assertIn("absolute times depend on the connection, so only the paired ratios are compared.\n", page)
         self.assertIn("in alternating order (ABBA)", page)
         self.assertIn("\ndataverse's full dataset is not in the real run: it holds a tabular file that dataverse ingested, which "
                       "fetchloom takes as the original TSV and datahugger as the ingested TAB, so no pair of runs could pass the shared "
@@ -333,18 +334,16 @@ class PageTests(Quiet):
         self.assertEqual(self.printed.getvalue(), f"wrote {page} and {root / 'report/docs/assets/bench'}\n")
         return page.read_text()
 
-    def test_the_conditions_name_the_machine_the_binary_and_each_network(self):
-        nvme = dict(device="/dev/nvme0n1p1", disk="nvme0n1", model="Microsoft NVMe Direct Disk", rotational=False, transport="nvme")
-        meta = dict(kind="lab", quick=False, cpu_affinity=[2, 3], nginx_cpu_affinity={"41": [4]},
-                    fetchloom_binary=dict(path="/home/fl/bin/fetchloom", sha256="a" * 64), filesystems={"ext4": "ext4 rw"},
+    def test_the_conditions_name_the_measured_conditions_the_binary_and_each_network(self):
+        meta = dict(kind="lab", quick=False, cpu_affinity=[2, 3], nginx_cpu_affinity={"41": [4], "42": [4]},
+                    fetchloom_binary=dict(sha256="a" * 64), filesystems={"ext4": "ext4 rw"},
                     network_profiles=dict(lan=shape(0, 0, None), poor=shape(300, 3, 10, 1000, 959)),
-                    disks=dict(root=dict(path="/lab", **nvme),
-                               ext4=dict(path="/lab/fs/ext4", device="/dev/loop2", backing_file="/lab/images/ext4.img",
-                                         direct_io=False, backing=dict(path="/lab/images/ext4.img", **nvme))))
+                    disks=dict(root=dict(solid_state=True), ext4=dict(solid_state=True, image_on_root_disk=True),
+                               xfs=dict(solid_state=True, image_on_root_disk=True)))
         page = self.render([lab_row(quick=False), lab_row(quick=False, round=0, warmup=True, status="failed")], meta)
-        self.assertIn("- disk: `/dev/nvme0n1p1`, Microsoft NVMe Direct Disk, solid-state, nvme; ext4 on a loop image there", page)
-        self.assertIn("- measured CPUs: `[2, 3]`; nginx threads: `{'41': [4]}`", page)
-        self.assertIn(f"- supplied executable: `/home/fl/bin/fetchloom`; SHA-256: `{'a' * 64}`", page)
+        self.assertIn("- disk: a local solid-state disk; ext4 and xfs on loop images there", page)
+        self.assertIn("- measured commands pinned to 2 CPU threads; the lab's server had 1 CPU thread\n", page)
+        self.assertIn(f"- supplied executable SHA-256: `{'a' * 64}`", page)
         self.assertIn('- recorded `unknown`: lab run on `{"ext4": "ext4 rw"}`', page)
         self.assertIn("| poor | poor connection | 300 ms | 3% | 10 Mbit/s | 1 s, 959 packets |\n"
                       "| lan | local network | 0 ms | 0% | unlimited | none |", page)

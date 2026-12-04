@@ -9,8 +9,7 @@ use std::path::Path;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::Sha256;
 
-use crate::google::kept_files;
-use crate::support::{Fetchloom, Part, Result, Routes, Sandbox, Server, reply, text};
+use crate::support::{Fetchloom, Part, Result, Routes, Sandbox, Server, kept_files, reply, text};
 
 const A_CSV: &[u8] = b"site,value\nlab,1\n";
 const A_MD5: &str = "7IgFjUFwc9UPsxF0OL2kYw==";
@@ -340,7 +339,7 @@ fn an_az_cli_a_project_holds_never_runs() -> Result {
     let server = Server::start("/", vec![unauthenticated()])?;
     let ran = sandbox.folder("az")?.join("ran");
     for planted in [sandbox.work(), sandbox.folder("work/bin")?] {
-        crate::buckets::program(&planted.join("az"), &format!(": > '{}'", ran.display()))?;
+        crate::support::program(&planted.join("az"), &format!(": > '{}'", ran.display()))?;
     }
     let path = std::env::join_paths([
         std::path::PathBuf::from("."),
@@ -380,7 +379,7 @@ fn an_az_cli_inside_the_project_never_runs_and_is_named() -> Result {
     let bin = sandbox.work().join(".venv").join("bin");
     fs::create_dir_all(&bin)?;
     let az = bin.join("az");
-    crate::buckets::program(&az, &format!(": > '{}'", ran.display()))?;
+    crate::support::program(&az, &format!(": > '{}'", ran.display()))?;
     let add = |asked: Option<&str>| -> Result<std::process::Output> {
         let mut command =
             sandbox.command(&["--json", "add", "azure:lab/raw/scans/", "--as", "scans"]);
@@ -433,7 +432,7 @@ fn a_listed_private_container_is_read_with_the_az_clis_login() -> Result {
     )?;
     let bin = sandbox.folder("bin")?;
     let asked = sandbox.folder("az")?.join("asked");
-    crate::buckets::program(
+    crate::support::program(
         &bin.join("az"),
         &format!(
             "printf '%s\\n' \"$@\" >> '{}'\nprintf '{{\"accessToken\": \"printed-token\", \"expires_on\": 4102444800, \"tokenType\": \"Bearer\"}}'",

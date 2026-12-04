@@ -324,7 +324,7 @@ fn an_import_missing_offline_is_never_offered_a_download() -> Result {
     let flowers = sandbox.folder("flowers")?;
     fs::write(flowers.join("sepals.csv"), b"length,width\n5.1,3.5\n")?;
     assert!(sandbox.run(&["add", "../flowers"])?.status.success());
-    let clone = crate::project::clone(&sandbox, "clone")?;
+    let clone = crate::support::clone(&sandbox, "clone")?;
     let cache = sandbox.folder("clone-cache")?;
     let sync = || {
         sandbox
@@ -364,7 +364,7 @@ fn offline_says_a_web_mirror_was_not_asked_and_names_a_folder_mirror() -> Result
     let server = Server::start("/iris.csv", vec![file(b"iris", "\"v1\"")])?;
     sandbox.allow(&server.url);
     assert!(sandbox.run(&["add", &server.url])?.status.success());
-    let clone = crate::project::clone(&sandbox, "clone")?;
+    let clone = crate::support::clone(&sandbox, "clone")?;
     let cache = sandbox.folder("clone-cache")?;
     let sync = |mirror: &str| {
         sandbox

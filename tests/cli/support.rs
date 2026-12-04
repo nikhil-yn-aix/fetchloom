@@ -11,28 +11,52 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 mod command;
+mod compressed;
+mod git;
 #[path = "../support/links.rs"]
 mod links;
+mod mirrors;
 #[path = "../support/paths.rs"]
 mod paths;
 #[path = "../support/ports.rs"]
 mod ports;
 mod programs;
+mod project;
 mod running;
 mod s3;
+mod s3_pages;
 mod server;
 // marked as test code, which clippy lets print
 #[cfg(test)]
 #[path = "../support/skips.rs"]
 mod skips;
 
-pub(crate) use command::Fetchloom;
+pub(crate) use command::{Fetchloom, with_stdin};
+pub(crate) use compressed::{bz2, gz, xz, zst};
+pub(crate) use git::{
+    git, git_ok, git_variables, run_without_git_settings, three_files, two_additions,
+};
 pub(crate) use links::link_folder;
+pub(crate) use mirrors::{
+    MEMBERS, MIRROR_IRIS, cold, holds_the_project, mirror_of, project, web_mirror_of,
+};
 pub(crate) use paths::workspace;
 pub(crate) use ports::Refusing;
 pub(crate) use programs::executable;
+#[cfg(unix)]
+pub(crate) use programs::program;
+#[cfg(windows)]
+pub(crate) use project::deep_clone;
+#[cfg(unix)]
+pub(crate) use project::shared_cache;
+pub(crate) use project::{
+    IRIS, PATH, added, clone, copy_tree, git_warnings, listing_in, named_folder, parts,
+};
+#[cfg(unix)]
+pub(crate) use project::{partial_bytes, told_a_stop, told_a_stop_kept_or_not, tree_writable};
 pub(crate) use running::Running;
-pub(crate) use s3::S3;
+pub(crate) use s3::{S3, escaped};
+pub(crate) use s3_pages::{s3_listing, s3_page, s3_stated};
 
 use server::{Connection, ServerTask, Shutdown};
 
@@ -527,6 +551,28 @@ pub(crate) fn look(path: &Path) -> Result<(Vec<u8>, u64, SystemTime, u64, u32)> 
     ))
 }
 
+/// every file below `folder`, with its path, for a search for secrets.
+pub(crate) fn kept_files(folder: &Path, found: &mut Vec<(String, Vec<u8>)>) -> Result {
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            kept_files(&path, found)?;
+        } else {
+            found.push((path.display().to_string(), std::fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+/// the names in the work folder, sorted.
+pub(crate) fn work_names(sandbox: &Sandbox) -> Result<Vec<String>> {
+    let mut names = std::fs::read_dir(sandbox.work())?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<String>>>()?;
+    names.sort();
+    Ok(names)
+}
+
 pub(crate) fn text(bytes: &[u8]) -> Result<String> {
     Ok(String::from_utf8(bytes.to_vec())?)
 }
@@ -686,6 +732,16 @@ pub(crate) fn warning<'a>(document: &'a serde_json::Value, kind: &str) -> &'a se
     document["warnings"]
         .as_array()
         .and_then(|warnings| warnings.iter().find(|warning| warning["kind"] == kind))
+        .unwrap_or(&serde_json::Value::Null)
+}
+
+/// the entry `fetchloom settings --json` reports for `name`.
+pub(crate) fn shown<'a>(document: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    document["result"]["settings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|setting| setting["name"] == name)
         .unwrap_or(&serde_json::Value::Null)
 }
 
@@ -1685,7 +1741,7 @@ pub(crate) fn json_reply(value: &serde_json::Value) -> Result<Vec<Part>> {
     ))
 }
 
-/// a status line and headers, ready for a body.
+/// a status line and headers alone, as a HEAD is answered, or ready for a body.
 fn head(status: &str, headers: &[(&str, &str)]) -> Vec<u8> {
     let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
     for (name, value) in headers {

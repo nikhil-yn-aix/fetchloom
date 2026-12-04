@@ -4,30 +4,14 @@
 
 use std::fs;
 
+#[cfg(windows)]
+use crate::support::deep_clone;
 use crate::support::{
-    Result, Routes, Sandbox, Server, add_ok, delete, edit, file, json, reply, sha256_hex, text,
-    zip_of,
+    IRIS, PATH, Result, Routes, Sandbox, Server, added, clone, delete, edit, file, git_warnings,
+    json, listing_in, named_folder, parts, reply, sha256_hex, text, zip_of,
 };
 #[cfg(unix)]
-use crate::support::{Running, wait_until};
-
-pub(crate) const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
-pub(crate) const PATH: &str = "/files/iris.csv";
-
-/// a project with iris added from `server`, whose first response serves it. later commands may
-/// reach the server through data.toml and data.lock.
-pub(crate) fn added(sandbox: &Sandbox, server: &Server) -> Result {
-    add_ok(sandbox, &server.url)
-}
-
-/// copies data.toml and data.lock into a new folder, as a fresh clone of the project would.
-pub(crate) fn clone(sandbox: &Sandbox, name: &str) -> Result<std::path::PathBuf> {
-    let folder = sandbox.folder(name)?;
-    for file in ["data.toml", "data.lock"] {
-        fs::copy(sandbox.work().join(file), folder.join(file))?;
-    }
-    Ok(folder)
-}
+use crate::support::{Running, told_a_stop, tree_writable, wait_until};
 
 /// list tells apart two links that differ in a harmless query value, and hides a token.
 #[test]
@@ -58,6 +42,7 @@ fn list_shows_a_harmless_query_and_hides_a_token() -> Result {
     Ok(())
 }
 
+/// list shows each dataset with its file count, size and folder.
 #[test]
 fn list_shows_each_dataset_with_its_source_and_size() -> Result {
     let sandbox = Sandbox::new()?;
@@ -184,6 +169,7 @@ fn the_next_step_is_told_only_at_a_terminal() -> Result {
     Ok(())
 }
 
+/// a clone whose cache already holds the bytes gets them with no request.
 #[test]
 fn a_fresh_clone_gets_the_same_bytes_without_downloading_them_again() -> Result {
     let sandbox = Sandbox::new()?;
@@ -217,18 +203,6 @@ fn a_fresh_clone_gets_the_same_bytes_without_downloading_them_again() -> Result 
         IRIS
     );
     Ok(())
-}
-
-/// the folder a suggested `fetchloom -C <folder> ...` names, unquoted, from the help `told`
-/// gives before `then`.
-pub(crate) fn named_folder(told: &str, then: &str) -> Option<std::path::PathBuf> {
-    let (_, after) = told.split_once("`fetchloom -C ")?;
-    let (quoted, _) = after.split_once(then)?;
-    let unquoted = quoted
-        .strip_prefix(['"', '\''])
-        .and_then(|inner| inner.strip_suffix(['"', '\'']))
-        .unwrap_or(quoted);
-    Some(std::path::PathBuf::from(unquoted))
 }
 
 /// a plain `sync --force` pasted where fetchloom ran could force another project's files.
@@ -364,7 +338,7 @@ fn git_commands_after_a_run_with_c_reach_the_project() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     sandbox.allow(&server.url);
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -376,7 +350,7 @@ fn git_commands_after_a_run_with_c_reach_the_project() -> Result {
             &[&["-C", typed.as_str(), "--json"][..], args].concat(),
         );
         command.env("FETCHLOOM_TEST_INLINE", "0");
-        for name in crate::merge::git_variables() {
+        for name in crate::support::git_variables() {
             command.env_remove(name);
         }
         let output = command.output()?;
@@ -391,7 +365,7 @@ fn git_commands_after_a_run_with_c_reach_the_project() -> Result {
             .collect();
         assert_eq!(giving.len(), 1, "{command} in {warnings:?}");
         let words: Vec<&str> = command.split(' ').skip(1).collect();
-        let output = crate::merge::git(&sandbox, &elsewhere, &words)?.ok_or("no git")?;
+        let output = crate::support::git(&sandbox, &elsewhere, &words)?.ok_or("no git")?;
         assert!(
             output.status.success(),
             "{command}: {}",
@@ -405,21 +379,21 @@ fn git_commands_after_a_run_with_c_reach_the_project() -> Result {
         git_warnings(&json(&sandbox.run(&["--json", "status"])?)?),
         Vec::<String>::new()
     );
-    crate::merge::ok(&sandbox, &["commit", "-qam", "added"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qam", "added"])?;
     let stale = "data.lock.d/iris.0123456789ab.tsv.zst";
     fs::write(work.join(stale), b"a list of another data.lock")?;
-    crate::merge::ok(&sandbox, &["add", stale])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "stale"])?;
+    crate::support::git_ok(&sandbox, &["add", stale])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "stale"])?;
     paste(&run(&["status"])?, &format!("git -C {typed} rm {stale}"))?;
     assert!(!work.join(stale).exists(), "git rm deletes it");
     fs::write(work.join("tracked.csv"), b"length\n1.4\n")?;
-    crate::merge::ok(&sandbox, &["add", "tracked.csv"])?;
+    crate::support::git_ok(&sandbox, &["add", "tracked.csv"])?;
     paste(
         &run(&["add", "./tracked.csv"])?,
         &format!("git -C {typed} rm -r --cached tracked.csv"),
     )?;
     let listed =
-        crate::merge::git(&sandbox, &work, &["ls-files", "tracked.csv"])?.ok_or("no git")?;
+        crate::support::git(&sandbox, &work, &["ls-files", "tracked.csv"])?.ok_or("no git")?;
     assert_eq!(text(&listed.stdout)?, "", "git no longer tracks it");
     Ok(())
 }
@@ -562,6 +536,7 @@ fn an_edit_in_place_through_a_shared_link_is_put_back_and_kept_beside_it() -> Re
     Ok(())
 }
 
+/// a kept copy of an edited file never replaces a file already at that name.
 #[test]
 fn a_kept_changed_copy_never_replaces_a_file_already_there() -> Result {
     let sandbox = Sandbox::new()?;
@@ -596,6 +571,7 @@ fn a_kept_changed_copy_never_replaces_a_file_already_there() -> Result {
     Ok(())
 }
 
+/// an edit to a placed file never reaches the cache or another project that shares those bytes.
 #[test]
 fn an_edit_to_a_placed_file_never_spreads_to_other_projects() -> Result {
     let sandbox = Sandbox::new()?;
@@ -622,6 +598,8 @@ fn an_edit_to_a_placed_file_never_spreads_to_other_projects() -> Result {
     Ok(())
 }
 
+/// bytes that changed at a source stating an MD5, with the same size, are caught and fixed as
+/// they are at any other source.
 #[test]
 fn changed_bytes_from_a_source_that_states_md5_get_the_same_fix() -> Result {
     let sandbox = Sandbox::new()?;
@@ -654,6 +632,7 @@ fn changed_bytes_from_a_source_that_states_md5_get_the_same_fix() -> Result {
     Ok(())
 }
 
+/// offline, a sync uses what the cache holds and says what is missing when it lacks the bytes.
 #[test]
 fn offline_uses_the_cache_or_says_what_is_missing() -> Result {
     let sandbox = Sandbox::new()?;
@@ -705,29 +684,6 @@ fn a_clone_without_data_lock_says_nothing_pins_its_files() -> Result {
     Ok(())
 }
 
-/// the parts of the lists in the work folder's data.lock.d, by path from the work folder.
-pub(crate) fn parts(sandbox: &Sandbox) -> Result<Vec<String>> {
-    let mut parts: Vec<String> = fs::read_dir(sandbox.work().join("data.lock.d"))?
-        .map(|entry| {
-            Ok(format!(
-                "data.lock.d/{}",
-                entry?.file_name().to_string_lossy()
-            ))
-        })
-        .collect::<Result<_>>()?;
-    parts.sort();
-    Ok(parts)
-}
-
-/// the warnings of the json document `value` about lists git does not have, without those a
-/// disk adds, such as fat's copies.
-pub(crate) fn git_warnings(value: &serde_json::Value) -> Vec<String> {
-    crate::support::warned(value)
-        .into_iter()
-        .filter(|warning| warning.contains("git does not have"))
-        .collect()
-}
-
 /// a script is told by a warning and a person at a terminal by the `next:` line.
 #[test]
 fn a_new_list_git_does_not_have_is_named_at_the_end() -> Result {
@@ -750,11 +706,11 @@ fn a_new_list_git_does_not_have_is_named_at_the_end() -> Result {
         Vec::<String>::new(),
         "no repository"
     );
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    crate::merge::ok(&sandbox, &["add", "."])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "first"])?;
+    crate::support::git_ok(&sandbox, &["add", "."])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "first"])?;
     let before = parts(&sandbox)?;
 
     let second = ran(&["--json", "add", &server.url, "--as", "second"])?;
@@ -776,8 +732,8 @@ fn a_new_list_git_does_not_have_is_named_at_the_end() -> Result {
     );
     #[cfg(target_os = "linux")]
     {
-        crate::merge::ok(&sandbox, &["add", "."])?;
-        crate::merge::ok(&sandbox, &["commit", "-qm", "second"])?;
+        crate::support::git_ok(&sandbox, &["add", "."])?;
+        crate::support::git_ok(&sandbox, &["commit", "-qm", "second"])?;
         let Some(told) =
             sandbox.on_a_terminal_running(&listed(&["add", &server.url, "--as", "third"]))?
         else {
@@ -800,7 +756,7 @@ fn a_removal_that_deletes_a_list_git_has_says_to_commit_data_lock_d() -> Result 
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     sandbox.allow(&server.url);
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let added = sandbox
@@ -808,8 +764,8 @@ fn a_removal_that_deletes_a_list_git_has_says_to_commit_data_lock_d() -> Result 
         .env("FETCHLOOM_TEST_INLINE", "0")
         .output()?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    crate::merge::ok(&sandbox, &["add", "."])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "first"])?;
+    crate::support::git_ok(&sandbox, &["add", "."])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "first"])?;
     let Some(told) = sandbox.on_a_terminal_running(&sandbox.command(&["remove", "first"]))? else {
         return Ok(());
     };
@@ -1040,10 +996,11 @@ fn a_project_started_outside_git_keeps_its_data_out_of_a_later_commit() -> Resul
             b"*\n",
             "{command}"
         );
-        if crate::merge::ok(&sandbox, &["init", "-q"])?.is_some() {
-            crate::merge::ok(&sandbox, &["add", "-A"])?;
-            let staged = crate::merge::git(&sandbox, &work, &["diff", "--cached", "--name-only"])?
-                .ok_or("git went away")?;
+        if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_some() {
+            crate::support::git_ok(&sandbox, &["add", "-A"])?;
+            let staged =
+                crate::support::git(&sandbox, &work, &["diff", "--cached", "--name-only"])?
+                    .ok_or("git went away")?;
             assert_eq!(text(&staged.stdout)?, "data.lock\ndata.toml\n", "{command}");
         }
     }
@@ -1225,6 +1182,7 @@ fn every_command_that_places_files_keeps_the_dataset_folder_out_of_git() -> Resu
     Ok(())
 }
 
+/// a project command outside any project says there is no data.toml and how to start a project.
 #[test]
 fn project_commands_outside_a_project_say_how_to_start_one() -> Result {
     let output = Sandbox::new()?.run(&["--json", "sync"])?;
@@ -1556,6 +1514,8 @@ fn an_unfinished_merge_says_how_to_finish_it() -> Result {
     Ok(())
 }
 
+/// a script's remove never gets the cache reminder meant for a person at a terminal, and the
+/// reminder never frees anything.
 #[test]
 fn a_script_never_gets_the_cache_reminder_and_nothing_is_freed() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1570,6 +1530,8 @@ fn a_script_never_gets_the_cache_reminder_and_nothing_is_freed() -> Result {
     Ok(())
 }
 
+/// the cache lists the projects that use it, gc frees nothing a project needs, and a project
+/// whose data.toml is gone is forgotten, its files kept for a day.
 #[test]
 fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1614,6 +1576,7 @@ fn the_cache_knows_its_projects_and_checks_its_files() -> Result {
     Ok(())
 }
 
+/// an object changed on disk fails verify and is replaced by the next placement that needs it.
 #[test]
 fn a_changed_object_fails_verify_and_waits_for_replacement() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1647,22 +1610,6 @@ fn a_changed_object_fails_verify_and_waits_for_replacement() -> Result {
     assert_eq!(fs::read(&object)?, IRIS);
     assert_eq!(fs::read(&placed)?, IRIS);
     Ok(())
-}
-
-/// a clone of the project in a folder whose path is `length` characters long.
-#[cfg(windows)]
-pub(crate) fn deep_clone(sandbox: &Sandbox, length: usize) -> Result<std::path::PathBuf> {
-    let mut deep = sandbox.folder("deep")?;
-    while length - deep.as_os_str().len() > 40 {
-        deep.push("a_project_folder_name");
-    }
-    let rest = length - deep.as_os_str().len() - 1;
-    deep.push("p".repeat(rest));
-    fs::create_dir_all(&deep)?;
-    for file in ["data.toml", "data.lock"] {
-        fs::copy(sandbox.work().join(file), deep.join(file))?;
-    }
-    Ok(deep)
 }
 
 #[cfg(windows)]
@@ -1718,6 +1665,8 @@ fn a_folder_too_long_to_work_in_is_named_with_its_length_before_anything_is_writ
     Ok(())
 }
 
+/// a data.toml that fails to parse is cited without echoing a secret in the reference it holds,
+/// however the reference is spelled.
 #[test]
 fn manifest_citations_do_not_echo_reference_secrets() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1776,8 +1725,10 @@ fn equal_untracked_read_only_files_get_the_requested_writable_copy() -> Result {
     Ok(())
 }
 
+/// two files of a dataset that pin the same bytes cost one download after the cache lost that
+/// object, and both are placed.
 #[test]
-fn prepared_downloads_keep_pins_and_shared_object_claims() -> Result {
+fn two_files_pinning_the_same_bytes_download_them_once_and_are_both_placed() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
@@ -1814,8 +1765,10 @@ fn prepared_downloads_keep_pins_and_shared_object_claims() -> Result {
     Ok(())
 }
 
+/// a link in data.lock that is no link stops a sync as an invalid project before anything is
+/// asked or written, though the other pins are good.
 #[test]
-fn prepared_downloads_validate_late_links_before_any_transfer() -> Result {
+fn a_pin_with_a_bad_link_stops_a_sync_before_any_download() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
@@ -2146,55 +2099,6 @@ fn json_names_the_datasets_whose_pins_changed() -> Result {
     Ok(())
 }
 
-/// how many bytes the partial downloads in `cache` hold.
-#[cfg(unix)]
-pub(crate) fn partial_bytes(cache: &std::path::Path) -> u64 {
-    crate::support::partial_files(cache)
-        .iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "part")
-        })
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .sum()
-}
-
-/// the line under `stopped` in `stderr`, which says what a stopped download kept, once stderr
-/// shows a stop as a person asked for it: a note that a second ctrl-c quits at once, then
-/// `stopped` and that line last, and no `error:`.
-#[cfg(unix)]
-pub(crate) fn told_a_stop<'s>(stderr: &'s str, stopped: &str) -> Result<&'s str> {
-    told_a_stop_kept_or_not(stderr, stopped)?
-        .ok_or_else(|| format!("stderr says nothing was kept: {stderr}").into())
-}
-
-/// [`told_a_stop`] for a stop that may land before a download's first write reaches the disk,
-/// when there is nothing kept to tell, so `stopped` may be the last line.
-#[cfg(unix)]
-pub(crate) fn told_a_stop_kept_or_not<'s>(
-    stderr: &'s str,
-    stopped: &str,
-) -> Result<Option<&'s str>> {
-    let told: Vec<&str> = stderr.lines().collect();
-    assert!(
-        told.contains(&"   Stopping (press ctrl-c again to quit at once)"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("error:"), "{stderr}");
-    match told.as_slice() {
-        [.., last] if *last == stopped => Ok(None),
-        [.., last, kept] if *last == stopped => {
-            assert!(
-                kept.ends_with(" downloaded so far is kept, and the next run continues from there"),
-                "{stderr}"
-            );
-            Ok(Some(*kept))
-        }
-        _ => Err(format!("stderr does not end with the stop's lines: {stderr}").into()),
-    }
-}
-
 /// the next sync goes on from all of them, so the stop names their total.
 #[cfg(unix)]
 #[test]
@@ -2296,33 +2200,6 @@ fn a_cancel_at_a_question_stops_the_other_downloads() -> Result {
     Ok(())
 }
 
-/// sets every folder and file under `root` read-only, or writable again, as a checkout on a
-/// read-only mount or owned by another user is.
-#[cfg(unix)]
-pub(crate) fn writable(root: &std::path::Path, yes: bool) -> Result {
-    use std::os::unix::fs::PermissionsExt;
-    let mut paths = vec![root.to_path_buf()];
-    let mut at = 0;
-    while at < paths.len() {
-        if paths[at].is_dir() {
-            for entry in fs::read_dir(&paths[at])? {
-                paths.push(entry?.path());
-            }
-        }
-        at += 1;
-    }
-    for path in &paths {
-        let mode = match (path.is_dir(), yes) {
-            (true, true) => 0o755,
-            (true, false) => 0o555,
-            (false, true) => 0o644,
-            (false, false) => 0o444,
-        };
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
-}
-
 /// a folder where fetchloom keeps a file of its own, the cache's lock or the project's list of
 /// placed files, is named with what to do about it.
 #[test]
@@ -2377,9 +2254,9 @@ fn an_add_leaves_a_settled_project_settled() -> Result {
     sandbox.allow(&tips.url);
     let output = sandbox.run(&["add", &tips.url])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    writable(&sandbox.work(), false)?;
+    tree_writable(&sandbox.work(), false)?;
     let settled = sandbox.run(&["sync"]);
-    writable(&sandbox.work(), true)?;
+    tree_writable(&sandbox.work(), true)?;
     let settled = settled?;
     assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
     Ok(())
@@ -2707,9 +2584,9 @@ fn a_pinned_file_fat32_cannot_hold_is_refused_before_anything_downloads() -> Res
 #[cfg(debug_assertions)]
 #[test]
 fn an_exclude_that_left_out_a_listed_file_is_never_called_one_that_missed() -> Result {
-    use crate::buckets::{s3_listing, s3_page};
     use crate::support::Routes;
     use crate::support::md5_hex;
+    use crate::support::{s3_listing, s3_page};
 
     let sandbox = Sandbox::new()?;
     let zipped = zip_of(&[("train.csv", b"id,y\n1,0\n")])?;
@@ -2834,7 +2711,7 @@ fn a_folder_named_data_toml_is_told_as_such() -> Result {
 fn the_commit_a_git_project_is_told_leaves_nothing_untracked() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     sandbox.allow(&server.url);
@@ -2848,8 +2725,8 @@ fn the_commit_a_git_project_is_told_leaves_nothing_untracked() -> Result {
         )),
         "{screen}"
     );
-    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock"])?;
-    let left = crate::merge::git(&sandbox, &sandbox.work(), &["status", "--porcelain"])?
+    crate::support::git_ok(&sandbox, &["add", "data.toml", "data.lock"])?;
+    let left = crate::support::git(&sandbox, &sandbox.work(), &["status", "--porcelain"])?
         .ok_or("no git")?;
     assert_eq!(text(&left.stdout)?, "A  data.lock\nA  data.toml\n");
     Ok(())
@@ -2898,18 +2775,6 @@ fn a_title_stays_as_written_when_data_lock_is_written_again() -> Result {
         }
     }
     Ok(())
-}
-
-/// fetchloom with `args` in `folder`, writing every source's list beside data.lock.
-pub(crate) fn listing_in(
-    sandbox: &Sandbox,
-    folder: &std::path::Path,
-    args: &[&str],
-) -> Result<std::process::Output> {
-    Ok(sandbox
-        .command_in(folder, args)
-        .env("FETCHLOOM_TEST_INLINE", "0")
-        .output()?)
 }
 
 /// [`clone`] with every list of data.lock.d but `left_out`'s, as `git commit -a` leaves a new list
@@ -3526,7 +3391,7 @@ fn adding_as_a_waiting_dataset_asks_no_source() -> Result {
         ),
         (
             "/zenodo.org/api/records/101/files/iris.csv/content".to_owned(),
-            file(crate::mirrors::IRIS, "\"z1\""),
+            file(crate::support::MIRROR_IRIS, "\"z1\""),
         ),
     ])?;
     sandbox.allow(&routes.url);

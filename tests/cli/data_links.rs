@@ -4,9 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::support::{Result, Routes, Sandbox, delete, file, link_folder, ok, text};
-
-const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
+use crate::support::{IRIS, Result, Routes, Sandbox, delete, file, link_folder, ok, text};
 
 /// `path` as fetchloom names a folder it followed a link to: resolved, and on windows without the
 /// `\\?\` a resolved path starts with.
@@ -357,7 +355,7 @@ fn listing(root: &Path) -> Result<Vec<PathBuf>> {
 #[test]
 fn a_cloned_link_into_another_projects_data_folder_is_refused() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let root = sandbox.folder("scratch-root")?;
@@ -532,7 +530,7 @@ fn a_link_to_another_users_file_in_ones_own_folder_is_followed() -> Result {
 #[test]
 fn a_refused_link_git_tracks_says_it_came_with_the_clone() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let routes = Routes::start(vec![("/iris.csv".to_owned(), file(IRIS, "\"1\""))])?;
@@ -541,8 +539,8 @@ fn a_refused_link_git_tracks_says_it_came_with_the_clone() -> Result {
     let data = sandbox.work().join("data");
     let came = "the link came with the clone, as git tracks it: deleting it with `git rm -- data`, and committing that, gives this project a plain data folder";
     let commit = |message: &str| -> Result {
-        crate::merge::ok(&sandbox, &["add", "-A"])?;
-        crate::merge::ok(&sandbox, &["commit", "-qm", message])?;
+        crate::support::git_ok(&sandbox, &["add", "-A"])?;
+        crate::support::git_ok(&sandbox, &["commit", "-qm", message])?;
         Ok(())
     };
     let refused = |args: &[&str], euid: Option<&str>, why: &str| -> Result<String> {
@@ -595,8 +593,8 @@ fn a_refused_link_git_tracks_says_it_came_with_the_clone() -> Result {
         "other bytes than data.lock pins, which `sync --force` would replace",
     )?;
     assert!(said.contains(came), "{said}");
-    crate::merge::ok(&sandbox, &["rm", "-q", "--", "data"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "a plain data folder"])?;
+    crate::support::git_ok(&sandbox, &["rm", "-q", "--", "data"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "a plain data folder"])?;
     let synced = sandbox.run(&["sync"])?;
     assert_eq!(synced.status.code(), Some(0), "{}", text(&synced.stderr)?);
     assert!(fs::symlink_metadata(&data)?.is_dir());
@@ -612,7 +610,7 @@ fn copied_with_link(sandbox: &Sandbox, from: &Path, name: &str, target: &Path) -
     for file in ["data.toml", "data.lock"] {
         fs::copy(from.join(file), to.join(file))?;
     }
-    crate::copied::copy_tree(&from.join(".fetchloom"), &to.join(".fetchloom"))?;
+    crate::support::copy_tree(&from.join(".fetchloom"), &to.join(".fetchloom"))?;
     link_folder(target, &to.join("data"))?;
     Ok(to)
 }
@@ -798,7 +796,7 @@ fn a_link_repointed_at_another_projects_folder_is_refused() -> Result {
 #[test]
 fn a_data_folder_moved_to_scratch_with_its_state_is_followed() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let scratch = sandbox.folder("scratch")?;
@@ -983,7 +981,7 @@ fn a_data_folder_on_another_disk_than_the_cache_moves_the_cache() -> Result {
 #[test]
 fn a_committed_data_link_is_told_how_to_leave_git() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let scratch = sandbox.folder("scratch")?;
@@ -996,8 +994,8 @@ fn a_committed_data_link_is_told_how_to_leave_git() -> Result {
     if link_folder(&target, &sandbox.work().join("my data")).is_err() {
         return crate::support::skipped("symlinks", "no symbolic link can be made here");
     }
-    crate::merge::ok(&sandbox, &["add", "-A"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "linked"])?;
+    crate::support::git_ok(&sandbox, &["add", "-A"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "linked"])?;
     ok(&sandbox.run(&[
         "settings",
         "set",
@@ -1674,7 +1672,7 @@ fn a_data_folder_another_clone_filled_is_taken_once_its_markers_go() -> Result {
         fs::copy(laptop.join(name), sandbox.work().join(name))?;
     }
     let target = scratch.join("data");
-    crate::copied::copy_tree(&laptop.join("data"), &target)?;
+    crate::support::copy_tree(&laptop.join("data"), &target)?;
     if link_folder(&target, &sandbox.work().join("data")).is_err() {
         return crate::support::skipped("symlinks", "no symbolic link can be made here");
     }
@@ -1800,7 +1798,7 @@ fn a_capture_claims_a_marker_in_the_folder_it_pins() -> Result {
 fn a_followed_link_git_sees_is_told_once() -> Result {
     for (rules, json) in [("/data/\n", false), ("/data/\n", true), ("/data\n", false)] {
         let sandbox = Sandbox::new()?;
-        if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
             return Ok(());
         }
         fs::write(sandbox.work().join(".gitignore"), rules)?;

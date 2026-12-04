@@ -714,12 +714,12 @@ fn the_home_page_shows_what_fetchloom_prints() -> Result {
     let read = |name: &str| fs::read_to_string(recorded.join(name));
     let sandbox = Sandbox::new()?;
     let mine = sandbox.folder("home/iris-study")?;
-    if crate::merge::git(&sandbox, &mine, &["init", "-q"])?.is_none() {
+    if crate::support::git(&sandbox, &mine, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     replays(&sandbox, &iris, &mine, &read("add.txt")?, &sandbox.cache())?;
     let theirs = sandbox.folder("teammate/iris-study")?;
-    crate::merge::git(&sandbox, &theirs, &["init", "-q"])?;
+    crate::support::git(&sandbox, &theirs, &["init", "-q"])?;
     for name in ["data.toml", "data.lock"] {
         fs::copy(mine.join(name), theirs.join(name))?;
     }

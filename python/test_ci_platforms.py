@@ -144,7 +144,7 @@ class PlatformScripts(unittest.TestCase):
     def test_a_real_hung_update_is_cut_off_and_tried_again(self):
         # the hung attempt ends at the limit; the retry that follows must finish inside it, so the
         # limit leaves room for a busy machine to start its programs
-        code, output, calls, _ = self.run_script('apt-install.sh', attempt='5s', guard=30, apt='hang_once')
+        code, output, calls, _ = self.run_script('apt-install.sh', attempt='2s', guard=30, apt='hang_once')
         self.assertEqual(code, 0, output)
         self.assertIn('timed out', output)
         self.assertEqual(len([call for call in calls if call[0] == 'timeout']), 2)

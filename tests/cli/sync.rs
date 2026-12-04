@@ -2,18 +2,19 @@
 
 use std::fs;
 
+use crate::project::{Change, clone_without_big};
 #[cfg(windows)]
-use crate::project::deep_clone;
-use crate::project::{Change, IRIS, PATH, added, clone, clone_without_big, listing_in};
-#[cfg(unix)]
-use crate::project::{partial_bytes, told_a_stop, told_a_stop_kept_or_not, writable};
+use crate::support::deep_clone;
 use crate::support::{
-    Result, Sandbox, Server, delete, delete_folder, file, json, ok, sha256_hex, text, ways_left_out,
+    IRIS, PATH, Result, Sandbox, Server, added, clone, delete, delete_folder, file, json,
+    listing_in, ok, sha256_hex, text, ways_left_out,
 };
 #[cfg(target_os = "linux")]
 use crate::support::{Routes, add_ok};
 #[cfg(unix)]
-use crate::support::{Running, wait_until};
+use crate::support::{
+    Running, partial_bytes, told_a_stop, told_a_stop_kept_or_not, tree_writable, wait_until,
+};
 
 #[test]
 fn a_second_sync_does_nothing_at_all() -> Result {
@@ -481,17 +482,17 @@ fn a_read_only_project_with_nothing_to_do_syncs() -> Result {
         .open(sandbox.work().join(".fetchloom/state"))?
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_hours(24))?;
     let fresh = clone(&sandbox, "fresh")?;
-    writable(&sandbox.work(), false)?;
-    writable(&fresh, false)?;
+    tree_writable(&sandbox.work(), false)?;
+    tree_writable(&fresh, false)?;
     let settled = sandbox.run(&["--json", "sync"]);
     let locked = sandbox.run(&["sync", "--locked"]);
     let unsynced = sandbox.command_in(&fresh, &["--json", "sync"]).output();
     // a container's image may hold the cache read-only as well
-    writable(&sandbox.cache(), false)?;
+    tree_writable(&sandbox.cache(), false)?;
     let sealed = sandbox.run(&["sync"]);
-    writable(&sandbox.cache(), true)?;
-    writable(&sandbox.work(), true)?;
-    writable(&fresh, true)?;
+    tree_writable(&sandbox.cache(), true)?;
+    tree_writable(&sandbox.work(), true)?;
+    tree_writable(&fresh, true)?;
     let settled = settled?;
     assert_eq!(settled.status.code(), Some(0), "{}", text(&settled.stderr)?);
     let sealed = sealed?;
@@ -538,9 +539,9 @@ fn a_read_only_synced_project_that_must_write_names_its_folder() -> Result {
     added(&sandbox, &server)?;
     let work = sandbox.work();
     delete(&work.join("data").join("iris").join("iris.csv"))?;
-    writable(&work, false)?;
+    tree_writable(&work, false)?;
     let output = sandbox.run(&["--json", "sync"]);
-    writable(&work, true)?;
+    tree_writable(&work, true)?;
     let output = output?;
     assert_eq!(output.status.code(), Some(50), "{}", text(&output.stderr)?);
     let error = &json(&output)?["errors"][0];
@@ -1240,7 +1241,7 @@ fn a_sync_whose_data_folder_is_gone_weighs_the_state_before_reading_it() -> Resu
 #[test]
 fn a_named_sync_names_the_entries_it_left_behind_before_a_commit() -> Result {
     let sandbox = Sandbox::new()?;
-    let routes = crate::merge::three_files()?;
+    let routes = crate::support::three_files()?;
     for name in ["alpha", "beta"] {
         add_ok(&sandbox, &format!("{}/{name}.csv", routes.url))?;
     }

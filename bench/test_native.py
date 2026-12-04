@@ -185,7 +185,7 @@ class RoundTests(unittest.TestCase):
         report = json.loads((self.root / "bench/results/native.json").read_text())
         self.assertEqual(sorted(report["summary"]), ["large/cold", "large/path", "large/settled", "large/warm"])
         self.assertTrue(all(len(sides["baseline"]) == len(sides["candidate"]) == 3 for sides in report["seconds"].values()))
-        self.assertEqual(report["binaries"]["candidate"], dict(path=str(candidate), sha256=hashlib.sha256(candidate.read_bytes()).hexdigest()))
+        self.assertEqual(report["binaries"]["candidate"], dict(sha256=hashlib.sha256(candidate.read_bytes()).hexdigest()))
         self.assertEqual(report["settings"], dict(scenarios=["large"], rounds=3, seed=1729,
                                                   sizes={"large": dict(count=1, size=1 << 20, archive=False)}))
         self.assertEqual((self.root / "bench/www/large/file-00000.bin").stat().st_size, 1 << 20)

@@ -92,6 +92,8 @@ fn run(sandbox: &Sandbox, routes: &crate::support::Routes, args: &[&str]) -> Res
         .output()?)
 }
 
+/// a dataset that is one zip lands unpacked, data.lock pins the tree it unpacks to, and the zip
+/// itself is not kept in the cache once its files are in.
 #[test]
 fn a_dataset_that_is_one_zip_lands_unpacked_and_leaves_the_cache() -> Result {
     let sandbox = Sandbox::new()?;
@@ -122,6 +124,7 @@ fn a_dataset_that_is_one_zip_lands_unpacked_and_leaves_the_cache() -> Result {
     Ok(())
 }
 
+/// a clone with a cold cache unpacks the zip into the files data.lock pins.
 #[test]
 fn a_fresh_clone_unpacks_what_the_lock_pins() -> Result {
     let sandbox = Sandbox::new()?;
@@ -145,6 +148,7 @@ fn a_fresh_clone_unpacks_what_the_lock_pins() -> Result {
     Ok(())
 }
 
+/// `extract = false` in data.toml keeps the zip as it is on the next sync.
 #[test]
 fn extract_false_keeps_the_zip_as_it_is() -> Result {
     let sandbox = Sandbox::new()?;
@@ -248,6 +252,8 @@ fn a_clash_beside_a_zip_names_the_options_of_the_add() -> Result {
     Ok(())
 }
 
+/// a zip with a member that climbs out of its folder is refused whole, with exit code 10 and the
+/// setting that keeps it packed, and the add leaves no trace.
 #[test]
 fn an_unsafe_archive_is_refused_whole() -> Result {
     let sandbox = Sandbox::new()?;
@@ -330,6 +336,8 @@ fn several_archives_land(told: &str) -> Result {
     Ok(())
 }
 
+/// a get unpacks a zip into its folder, and a second get asks whether it changed and moves
+/// nothing.
 #[test]
 fn get_unpacks_a_zip_into_its_folder_and_a_second_run_moves_nothing() -> Result {
     let sandbox = Sandbox::new()?;
@@ -366,6 +374,7 @@ fn get_unpacks_a_zip_into_its_folder_and_a_second_run_moves_nothing() -> Result 
     Ok(())
 }
 
+/// the cache counts an archive by the files it unpacked to, and the zip alongside them.
 #[test]
 fn the_cache_counts_an_archive_by_the_files_it_unpacked_to() -> Result {
     let sandbox = Sandbox::new()?;
@@ -383,6 +392,7 @@ fn the_cache_counts_an_archive_by_the_files_it_unpacked_to() -> Result {
     Ok(())
 }
 
+/// a get of a tar.gz unpacks it into a folder named without the tar ending.
 #[test]
 fn get_unpacks_a_tar_gz_into_a_folder_named_without_tar() -> Result {
     let sandbox = Sandbox::new()?;
@@ -444,6 +454,7 @@ fn a_select_on_the_links_own_name_holds_when_the_server_names_the_file() -> Resu
     Ok(())
 }
 
+/// `get --no-extract` keeps the zip packed in its folder, as the only file there.
 #[test]
 fn get_with_no_extract_keeps_the_zip_packed() -> Result {
     let sandbox = Sandbox::new()?;
@@ -456,6 +467,7 @@ fn get_with_no_extract_keeps_the_zip_packed() -> Result {
     Ok(())
 }
 
+/// `add --no-extract` writes `extract = false` to data.toml and places the zip packed.
 #[test]
 fn add_with_no_extract_writes_extract_false() -> Result {
     let sandbox = Sandbox::new()?;
@@ -622,6 +634,7 @@ fn a_file_the_server_never_named_an_archive_needs_its_own_bytes() -> Result {
     Ok(())
 }
 
+/// an archive that holds nothing still leaves its folder, which a get prints.
 #[test]
 fn an_archive_that_holds_nothing_still_leaves_its_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -642,6 +655,8 @@ fn directory_only_archive() -> Result<Vec<u8>> {
     Ok(archive.finish()?.into_inner())
 }
 
+/// an archive of folders only is added with a note that it holds no regular files, and no path
+/// is offered for it.
 #[test]
 fn add_of_an_empty_archive_does_not_offer_a_path() -> Result {
     let sandbox = Sandbox::new()?;
@@ -667,6 +682,7 @@ fn add_of_an_empty_archive_does_not_offer_a_path() -> Result {
     Ok(())
 }
 
+/// `path` of an empty archive, or of a file in it, says why there is no folder to print.
 #[test]
 fn path_of_an_empty_archive_explains_why_it_has_no_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -870,6 +886,7 @@ fn sync_drops_an_archive_extracted_by_a_failed_get() -> Result {
     Ok(())
 }
 
+/// an archive past a limit says which setting lifts that limit.
 #[test]
 fn an_archive_past_a_limit_names_the_setting_that_lifts_it() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1006,7 +1023,7 @@ fn a_sync_that_places_a_rar_says_once_how_to_unpack_it() -> Result {
     )?;
     sandbox.allow(&server.url);
     ok(&sandbox.run(&["add", &server.url])?)?;
-    let clone = crate::project::clone(&sandbox, "clone")?;
+    let clone = crate::support::clone(&sandbox, "clone")?;
     let cold = sandbox.folder("cold")?;
     let sync = || {
         sandbox
@@ -1057,7 +1074,7 @@ fn a_rar_under_a_zip_name_says_how_to_unpack_it() -> Result {
     let stderr = text(&added.stderr)?;
     assert!(stderr.contains(&warned), "{stderr}");
     assert_eq!(stderr.matches(warned.as_str()).count(), 1, "{stderr}");
-    let clone = crate::project::clone(&sandbox, "clone")?;
+    let clone = crate::support::clone(&sandbox, "clone")?;
     let synced = sandbox
         .command_in(&clone, &["sync"])
         .env("FETCHLOOM_CACHE", sandbox.folder("cold")?)
@@ -1085,6 +1102,7 @@ fn inner_step(path: &str, folder: &str) -> String {
     }
 }
 
+/// an add of a zip that holds a zip says once how to unpack the inner one.
 #[test]
 fn a_zip_inside_a_zip_says_once_how_to_unpack_it() -> Result {
     let bytes = zip_of(&[
@@ -1112,6 +1130,8 @@ fn a_zip_inside_a_zip_says_once_how_to_unpack_it() -> Result {
     Ok(())
 }
 
+/// a get of a rar leaves it packed, since fetchloom does not unpack rar, and warns with the next
+/// step.
 #[test]
 fn get_says_how_to_unpack_a_rar_it_keeps_packed() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1164,9 +1184,9 @@ fn a_folder_of_shards_hints_keeping_them_packed() -> Result {
 #[cfg(debug_assertions)]
 mod shards {
     use super::{Result, Sandbox, file, files_in, fs, ok, run, text};
-    use crate::buckets::{s3_listing, s3_page};
     use crate::support::Routes;
     use crate::support::{md5_hex, tar_of};
+    use crate::support::{s3_listing, s3_page};
 
     const LINK: &str = "s3://shard-bucket/shards/";
 
@@ -1723,9 +1743,9 @@ mod split {
     mod bucket {
         use super::super::{ok, run, text};
         use super::{SCANS, Sandbox, cut, files_in, fs, scans_zip};
-        use crate::buckets::{s3_listing, s3_page, s3_stated};
         use crate::support::md5_hex;
         use crate::support::{Result, Routes, file};
+        use crate::support::{s3_listing, s3_page, s3_stated};
 
         const LINK: &str = "s3://split-bucket/scans/";
 

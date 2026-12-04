@@ -2,8 +2,7 @@
 
 use std::fs;
 
-use crate::project::{IRIS, PATH, added, clone};
-use crate::support::{Result, Sandbox, Server, file, json, text};
+use crate::support::{IRIS, PATH, Result, Sandbox, Server, added, clone, file, json, text};
 
 /// the example names one dataset, but `--json` gives no fix, since only a person knows which.
 #[test]

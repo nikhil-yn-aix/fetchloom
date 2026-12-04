@@ -672,18 +672,18 @@ fn a_path_a_dataset_holds_already_is_not_added_again() -> Result {
 #[test]
 fn an_import_from_inside_the_work_tree_says_git_takes_it() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
     fs::write(work.join("sepals.csv"), b"length\n5.1\n")?;
     fs::write(work.join("petals.csv"), b"length\n1.4\n")?;
-    crate::merge::ok(&sandbox, &["add", "petals.csv"])?;
+    crate::support::git_ok(&sandbox, &["add", "petals.csv"])?;
     fs::create_dir_all(work.join("flowers"))?;
     fs::write(work.join("flowers/red.csv"), b"length\n1.6\n")?;
     let run = |args: &[&str]| -> Result<serde_json::Value> {
         let mut command = sandbox.command(args);
-        for name in crate::merge::git_variables() {
+        for name in crate::support::git_variables() {
             command.env_remove(name);
         }
         let output = command.output()?;
@@ -723,7 +723,7 @@ fn an_import_from_inside_the_work_tree_says_git_takes_it() -> Result {
 #[test]
 fn an_import_in_a_subfolder_tells_git_to_untrack_its_own_file() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -733,10 +733,10 @@ fn an_import_in_a_subfolder_tells_git_to_untrack_its_own_file() -> Result {
     for folder in [&work, &sub] {
         fs::write(folder.join("petals.csv"), b"length\n1.4\n")?;
     }
-    crate::merge::ok(&sandbox, &["add", "petals.csv", "sub/petals.csv"])?;
+    crate::support::git_ok(&sandbox, &["add", "petals.csv", "sub/petals.csv"])?;
     ok(&sandbox.run(&["add", "./sepals.csv"])?)?;
     let mut command = sandbox.command_in(&sub, &["--json", "add", "./petals.csv"]);
-    for name in crate::merge::git_variables() {
+    for name in crate::support::git_variables() {
         command.env_remove(name);
     }
     let added = command.output()?;
@@ -750,9 +750,9 @@ fn an_import_in_a_subfolder_tells_git_to_untrack_its_own_file() -> Result {
         "{warnings:?}"
     );
     let words: Vec<&str> = told.split(' ').skip(1).collect();
-    let ran = crate::merge::git(&sandbox, &sub, &words)?.ok_or("git runs")?;
+    let ran = crate::support::git(&sandbox, &sub, &words)?.ok_or("git runs")?;
     assert!(ran.status.success(), "{}", text(&ran.stderr)?);
-    let listed = crate::merge::git(&sandbox, &work, &["ls-files"])?.ok_or("git runs")?;
+    let listed = crate::support::git(&sandbox, &work, &["ls-files"])?.ok_or("git runs")?;
     assert_eq!(text(&listed.stdout)?, "petals.csv\n");
     Ok(())
 }

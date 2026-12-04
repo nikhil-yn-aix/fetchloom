@@ -321,9 +321,9 @@ def main(argv=None):
         server.server_close()
     summary = {key: summarize(sides["baseline"], sides["candidate"], f"{args.seed}/{key}")
                for key, sides in raw.items()}
-    report = dict(machine=dict(platform=platform.platform(), python=sys.version.split()[0],
-                               cpus=os.cpu_count(), filesystem=filesystem(root), defender=defender()),
-                  binaries={label: dict(path=str(path), sha256=digest(path)) for label, path in binaries.items()},
+    report = dict(machine=dict(platform=f"{platform.system()} {platform.machine()}", python=sys.version.split()[0],
+                               filesystem=filesystem(root), defender=defender()),
+                  binaries={label: dict(sha256=digest(path)) for label, path in binaries.items()},
                   settings=dict(scenarios=args.scenarios, rounds=args.rounds, seed=args.seed,
                                 sizes={name: specs[name] for name in args.scenarios}),
                   seconds=raw, summary=summary)

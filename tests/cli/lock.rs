@@ -2,8 +2,9 @@
 
 use std::fs;
 
-use crate::project::{IRIS, PATH, added};
-use crate::support::{Result, Sandbox, Server, file, json, ok, reply, text, zip_of};
+use crate::support::{
+    IRIS, PATH, Result, Sandbox, Server, added, file, json, ok, reply, text, zip_of,
+};
 
 /// an upgrade of a link whose bytes changed names the link once, since the ref did not move.
 #[test]

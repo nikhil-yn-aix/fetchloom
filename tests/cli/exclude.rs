@@ -666,8 +666,8 @@ fn a_folder_of_listed_files_leaves_as_one_pattern() -> Result {
 #[cfg(debug_assertions)]
 #[test]
 fn a_folder_of_a_downloaded_dataset_leaves_as_one_pattern() -> Result {
-    use crate::buckets::{s3_listing, s3_page};
     use crate::support::md5_hex;
+    use crate::support::{s3_listing, s3_page};
     let sandbox = Sandbox::new()?;
     let base = "/s3.amazonaws.com/openneuro.org/";
     let objects: [(&str, &[u8]); 4] = [
@@ -722,8 +722,8 @@ fn a_folder_of_a_downloaded_dataset_leaves_as_one_pattern() -> Result {
 #[cfg(debug_assertions)]
 #[test]
 fn a_folder_left_out_takes_the_select_patterns_inside_it_along() -> Result {
-    use crate::buckets::{s3_listing, s3_page};
     use crate::support::md5_hex;
+    use crate::support::{s3_listing, s3_page};
     let sandbox = Sandbox::new()?;
     let base = "/s3.amazonaws.com/openneuro.org/";
     let objects: [(&str, &[u8]); 4] = [

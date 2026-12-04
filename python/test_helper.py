@@ -343,24 +343,6 @@ class GetOptions(unittest.TestCase):
                     )
         run.assert_not_called()
 
-    def test_a_refused_file_raises_the_kind_fetchloom_gave(self):
-        answer = {
-            "status": "error",
-            "errors": [{
-                "kind": "local.not_empty",
-                "message": "data.csv already exists and holds other bytes than the link serves now",
-                "details": [],
-                "help": "add --force to replace it, or choose another name with -o",
-            }],
-            "warnings": [],
-        }
-        response = subprocess.CompletedProcess([], 50, json.dumps(answer), "")
-        with patch.object(fetchloom, "_program", return_value="fetchloom"):
-            with patch.object(fetchloom, "_call", return_value=response):
-                with self.assertRaises(fetchloom.Error) as raised:
-                    fetchloom.get("https://example.org/iris.csv", "data.csv")
-        self.assertEqual((raised.exception.kind, raised.exception.code), ("local.not_empty", 50))
-
 
 class Errors(unittest.TestCase):
     def test_a_traceback_shows_the_details_and_the_help(self):
@@ -788,6 +770,7 @@ class Errors(unittest.TestCase):
             "  the sha256 argument names 000000000000, data.csv holds d144ff83495e\n"
             "  help: check the hash first, or pass force=True to replace the file",
         )
+        self.assertEqual((raised.exception.kind, raised.exception.code), ("local.not_empty", 50))
 
     def test_control_and_bidi_characters_are_written_as_escapes_as_the_cli_writes_them(self):
         # a name in a cloned project's data.toml or a server's error text, which json gives back raw

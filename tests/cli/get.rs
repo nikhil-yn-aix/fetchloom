@@ -5,13 +5,14 @@ use std::process::{Child, Stdio};
 
 use crate::support::{
     Part, Result, Running, Sandbox, Server, delete_folder, file, held_mark, json, link_folder,
-    partial_files, reply, text, wait_until, zip_of,
+    partial_files, reply, text, wait_until, work_names, zip_of,
 };
 
 const IRIS: &[u8] =
     b"sepal_length,sepal_width,petal_length,petal_width,species\n5.1,3.5,1.4,0.2,setosa\n";
 const PATH: &str = "/records/3608990/files/iris.csv";
 
+/// a get puts the file in a folder named for it, prints that folder on stdout and says so on stderr.
 #[test]
 fn a_link_lands_in_a_folder_named_after_its_file() -> Result {
     let sandbox = Sandbox::new()?;
@@ -153,6 +154,8 @@ fn a_file_selected_from_a_dataset_lands_in_the_datasets_folder() -> Result {
     Ok(())
 }
 
+/// a placed file swapped for other bytes of the same size and time is not taken for the original,
+/// so size and time alone never vouch for it.
 #[test]
 fn a_file_with_the_same_size_and_time_but_other_bytes_is_not_taken_for_it() -> Result {
     let sandbox = Sandbox::new()?;
@@ -184,6 +187,7 @@ fn a_file_with_the_same_size_and_time_but_other_bytes_is_not_taken_for_it() -> R
     Ok(())
 }
 
+/// `--json` prints one document on one line, with nothing on stderr.
 #[test]
 fn json_describes_the_run_and_nothing_else() -> Result {
     let sandbox = Sandbox::new()?;
@@ -233,6 +237,8 @@ fn json_describes_the_run_and_nothing_else() -> Result {
     Ok(())
 }
 
+/// a second get asks the server whether the file changed, by its etag, and moves no bytes when it
+/// did not.
 #[test]
 fn a_second_run_moves_zero_bytes() -> Result {
     let sandbox = Sandbox::new()?;
@@ -252,6 +258,8 @@ fn a_second_run_moves_zero_bytes() -> Result {
     Ok(())
 }
 
+/// a file placed from bytes the cache already held is counted as placed from the cache and
+/// downloads nothing.
 #[test]
 fn files_placed_from_bytes_the_cache_held_are_counted() -> Result {
     let sandbox = Sandbox::new()?;
@@ -265,6 +273,8 @@ fn files_placed_from_bytes_the_cache_held_are_counted() -> Result {
     Ok(())
 }
 
+/// a download cut off partway goes on with a range request and keeps the bytes it had, even in a
+/// debug build told it runs as another user.
 #[test]
 fn a_dropped_connection_resumes_where_it_stopped() -> Result {
     let body: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
@@ -654,15 +664,8 @@ fn objects(sandbox: &Sandbox) -> usize {
         .count()
 }
 
-/// the names in the work folder, sorted.
-fn names(sandbox: &Sandbox) -> Result<Vec<String>> {
-    let mut names = fs::read_dir(sandbox.work())?
-        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<Vec<String>>>()?;
-    names.sort();
-    Ok(names)
-}
-
+/// `-o` writes that one file, writable, with no other name for its bytes, and keeps nothing in the
+/// cache.
 #[test]
 fn output_writes_exactly_that_file_writable_and_alone() -> Result {
     let sandbox = Sandbox::new()?;
@@ -684,7 +687,7 @@ fn output_writes_exactly_that_file_writable_and_alone() -> Result {
         1,
         "no other name shares its bytes"
     );
-    assert_eq!(names(&sandbox)?, ["data.csv"]);
+    assert_eq!(work_names(&sandbox)?, ["data.csv"]);
     assert_eq!(objects(&sandbox), 0, "a one-off keeps no copy in the cache");
     sandbox.filters().bind(|| insta::assert_snapshot!(stderr));
     Ok(())
@@ -770,11 +773,12 @@ fn bytes_another_run_took_from_the_cache_meanwhile_are_downloaded_again() -> Res
     Ok(())
 }
 
+/// `-o` copies bytes a project needs out of the cache instead of moving them, so they stay cached.
 #[test]
 fn output_copies_bytes_a_project_needs_and_keeps_them_cached() -> Result {
     let sandbox = Sandbox::new()?;
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\""), file(IRIS, "\"v1\"")])?;
-    crate::project::added(&sandbox, &server)?;
+    crate::support::added(&sandbox, &server)?;
     // the project's pin stays while the cache loses the bytes, so get downloads them again
     for shard in fs::read_dir(sandbox.cache().join("objects"))? {
         let shard = shard?.path();
@@ -844,11 +848,12 @@ fn output_beneath_a_file_names_the_file_in_the_way() -> Result {
     );
     assert!(server.requests().is_empty(), "nothing is downloaded");
     assert_eq!(fs::read(data.join("py.csv"))?, b"mine");
-    assert_eq!(names(&sandbox)?, ["data"]);
+    assert_eq!(work_names(&sandbox)?, ["data"]);
     assert_eq!(objects(&sandbox), 0);
     Ok(())
 }
 
+/// `-o` leaves an archive packed, and makes the folders its path names.
 #[test]
 fn output_keeps_an_archive_packed() -> Result {
     let sandbox = Sandbox::new()?;
@@ -861,7 +866,7 @@ fn output_keeps_an_archive_packed() -> Result {
         bytes
     );
     assert_eq!(
-        names(&sandbox)?,
+        work_names(&sandbox)?,
         ["packed"],
         "-o makes the folders it names"
     );
@@ -934,6 +939,8 @@ fn output_with_another_sha256_than_its_file_says_either_may_be_wrong() -> Result
     Ok(())
 }
 
+/// a second `-o` get of a file that already holds the same bytes leaves it as it is, with the same
+/// file and time.
 #[test]
 fn output_leaves_a_file_holding_the_same_bytes_as_it_is() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1365,6 +1372,7 @@ fn output_says_it_downloads_to_compare_a_file_in_its_way() -> Result {
     Ok(())
 }
 
+/// `-o` never replaces a file that holds other bytes, until `--force` says so.
 #[test]
 fn output_refuses_a_file_holding_other_bytes_until_force() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1404,7 +1412,11 @@ fn output_refuses_a_file_holding_other_bytes_until_force() -> Result {
     );
     assert_eq!(fs::read(&placed)?, IRIS);
     assert!(!fs::metadata(&placed)?.permissions().readonly());
-    assert_eq!(names(&sandbox)?, ["data.csv"], "nothing is left beside it");
+    assert_eq!(
+        work_names(&sandbox)?,
+        ["data.csv"],
+        "nothing is left beside it"
+    );
     Ok(())
 }
 
@@ -1708,6 +1720,8 @@ fn bytes_saved(sandbox: &Sandbox) -> u64 {
         .unwrap_or_default()
 }
 
+/// a server that answers 503 and says to retry at once is asked again, and the second answer is
+/// placed.
 #[test]
 fn a_busy_server_is_tried_again() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1750,6 +1764,8 @@ fn a_connection_that_breaks_partway_through_a_file_says_so() -> Result {
     Ok(())
 }
 
+/// `FETCHLOOM_RETRIES` sets how many times a request is tried again, and the failure counts the
+/// tries it made.
 #[test]
 fn fetchloom_retries_sets_how_often_a_request_is_tried_again() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1874,6 +1890,7 @@ fn a_rate_limit_is_waited_out_without_spending_tries() -> Result {
     Ok(())
 }
 
+/// a 404 fails the get with exit code 10 and leaves no folder behind.
 #[test]
 fn a_missing_file_fails_with_the_reference_code() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1945,6 +1962,8 @@ fn get_errors_speak_of_no_project() -> Result {
     Ok(())
 }
 
+/// offline, a get fails with exit code 20 and asks nothing while the cache lacks the bytes, and
+/// places from the cache once it holds them.
 #[test]
 fn offline_uses_only_what_the_cache_holds() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1974,6 +1993,7 @@ fn offline_uses_only_what_the_cache_holds() -> Result {
     Ok(())
 }
 
+/// a folder that already holds other files is refused before anything downloads.
 #[test]
 fn a_folder_holding_other_files_is_refused_before_downloading() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1988,6 +2008,7 @@ fn a_folder_holding_other_files_is_refused_before_downloading() -> Result {
     Ok(())
 }
 
+/// a file the person edited in the target folder is never overwritten.
 #[test]
 fn a_file_of_your_own_is_never_overwritten() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2005,6 +2026,7 @@ fn a_file_of_your_own_is_never_overwritten() -> Result {
     Ok(())
 }
 
+/// a get of a link whose file changed replaces the copy an earlier get placed.
 #[test]
 fn a_changed_file_replaces_the_copy_fetched_before() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2024,6 +2046,7 @@ fn a_changed_file_replaces_the_copy_fetched_before() -> Result {
     Ok(())
 }
 
+/// a redirect to this machine is refused, so a server cannot aim a get at a local service.
 #[test]
 fn a_redirect_into_this_machine_is_refused() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2042,6 +2065,8 @@ fn a_redirect_into_this_machine_is_refused() -> Result {
     Ok(())
 }
 
+/// a download above the size that needs a yes is stopped before its body is read when nobody can
+/// answer, leaving nothing downloaded or kept.
 #[test]
 fn a_large_download_needs_a_yes_when_nobody_can_answer() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2162,6 +2187,7 @@ fn an_accessible_terminal_asks_on_plain_lines_and_ci_never_does() -> Result {
     Ok(())
 }
 
+/// a server that names the file in Content-Disposition decides the file's name, not the link.
 #[test]
 fn the_server_can_name_the_file() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2186,6 +2212,8 @@ fn the_server_can_name_the_file() -> Result {
     Ok(())
 }
 
+/// in a folder a sync client watches, a get places a reflink, or a copy with the reason said where
+/// the disk has no reflinks, since such a client breaks a hardlink.
 #[test]
 fn a_synced_folder_gets_a_reflink_or_a_copy() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2209,6 +2237,7 @@ fn a_synced_folder_gets_a_reflink_or_a_copy() -> Result {
     Ok(())
 }
 
+/// two gets of one link, the second started while the first downloads, download it once.
 #[test]
 fn two_runs_of_one_link_download_it_once() -> Result {
     two_runs_download_once(&Sandbox::new()?)
@@ -2219,7 +2248,7 @@ fn two_runs_of_one_link_download_it_once() -> Result {
 #[test]
 fn two_runs_of_one_link_in_a_shared_cache_download_it_once() -> Result {
     let sandbox = Sandbox::new()?;
-    if !crate::folders::shared_cache(&sandbox)? {
+    if !crate::support::shared_cache(&sandbox)? {
         return crate::support::skipped("permissions", "this disk keeps no setgid folder");
     }
     two_runs_download_once(&sandbox)
@@ -2613,6 +2642,8 @@ fn verbose_counters_name_new_files_in_the_cache() -> Result {
     Ok(())
 }
 
+/// an empty file in a synced folder is still reported as a clone or a copy of 0 bytes, with the
+/// reason.
 #[test]
 fn get_reports_zero_byte_copies_in_a_synced_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2725,6 +2756,8 @@ fn data_file_links_that_answer_with_html_are_refused() -> Result {
     Ok(())
 }
 
+/// a link that answers with a web page is refused as an invalid source before the cache sees it,
+/// by `get` and by `add` alike.
 #[test]
 fn a_link_that_answers_with_a_web_page_is_refused_before_the_cache() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2922,6 +2955,8 @@ fn what_a_shares_refusal_offers_gets_its_file() -> Result {
     Ok(())
 }
 
+/// the page of a file in a repository is turned into the raw link of the file, which is said before
+/// anything downloads.
 #[test]
 fn repository_file_pages_report_the_raw_link_before_downloading() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2940,6 +2975,8 @@ fn repository_file_pages_report_the_raw_link_before_downloading() -> Result {
     Ok(())
 }
 
+/// a link with no file name takes the name of its redirect, unless the final answer names the
+/// file, which wins.
 #[test]
 fn extensionless_links_use_redirect_names_and_prefer_final_names() -> Result {
     for final_name in [None, Some("final.mat")] {
@@ -2980,6 +3017,8 @@ fn extensionless_links_use_redirect_names_and_prefer_final_names() -> Result {
     Ok(())
 }
 
+/// a link that is only a number keeps the number as its name and suggests a link to the article or
+/// its DOI instead.
 #[test]
 fn unnamed_numeric_links_keep_the_number_and_suggest_an_article_or_doi() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2995,6 +3034,7 @@ fn unnamed_numeric_links_keep_the_number_and_suggest_an_article_or_doi() -> Resu
     Ok(())
 }
 
+/// offline, an identifier that needs a lookup says the lookup needs the internet.
 #[test]
 fn offline_identifiers_explain_why_lookup_needs_the_internet() -> Result {
     for reference in [
@@ -3033,6 +3073,7 @@ fn two_files() -> Result<(Server, Server)> {
     ))
 }
 
+/// several links with `--dir` each get a folder of their own inside it, and stdout names them.
 #[test]
 fn several_links_land_in_folders_of_their_own_inside_the_output() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3056,6 +3097,8 @@ fn several_links_land_in_folders_of_their_own_inside_the_output() -> Result {
     Ok(())
 }
 
+/// an input file lists one link a line, and blank lines, comments and padding around a link are
+/// skipped.
 #[test]
 fn an_input_file_lists_links_and_skips_blank_lines_and_comments() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3090,6 +3133,7 @@ fn an_input_file_lists_links_and_skips_blank_lines_and_comments() -> Result {
     Ok(())
 }
 
+/// a line of an input file may end in a sha256, and a wrong one fails that link alone.
 #[test]
 fn get_reads_an_optional_sha256_per_line() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3121,6 +3165,7 @@ fn get_reads_an_optional_sha256_per_line() -> Result {
     Ok(())
 }
 
+/// `--input-file -` reads the links from stdin.
 #[test]
 fn a_dash_reads_the_links_from_stdin() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3155,6 +3200,7 @@ fn a_dash_reads_the_links_from_stdin() -> Result {
     Ok(())
 }
 
+/// one link that fails leaves the others placed, and the run fails with that link's exit code.
 #[test]
 fn one_failed_link_leaves_the_others_and_fails_the_run() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3254,6 +3300,7 @@ fn links_that_fail_alike_are_told_once() -> Result {
     Ok(())
 }
 
+/// a sha256 that matches lets the file in, whatever the case it is written in.
 #[test]
 fn a_matching_sha256_lets_the_file_in() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3312,6 +3359,7 @@ fn another_sha256_stops_the_file_before_it_is_placed() -> Result {
     Ok(())
 }
 
+/// search words go with no other link, and one `--sha256` goes with one link, each said plainly.
 #[test]
 fn several_links_take_no_search_words_and_one_sha256_takes_one_link() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3402,6 +3450,7 @@ fn a_listed_line_of_shell_words_suggests_a_search_that_runs_nothing() -> Result 
     Ok(())
 }
 
+/// two links that would take one folder name get a folder each, the second numbered.
 #[test]
 fn links_named_alike_each_get_their_own_folder() -> Result {
     let sandbox = Sandbox::new()?;
@@ -3464,6 +3513,8 @@ fn a_folder_reached_through_a_link_is_not_filled_twice() -> Result {
     Ok(())
 }
 
+/// a rerun of links that took numbered folders finds the same folders again, whether the links
+/// came on the command line or in a list.
 #[test]
 fn duplicate_stems_reuse_their_folders_on_a_rerun() -> Result {
     for listed in [false, true] {

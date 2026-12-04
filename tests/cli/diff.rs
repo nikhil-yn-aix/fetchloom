@@ -7,8 +7,9 @@ use std::process::Output;
 
 use serde_json::json;
 
-use crate::merge::{git_variables, ok};
-use crate::support::{Fetchloom, Result, Routes, Sandbox, file, json, sha256_hex, text};
+use crate::support::{
+    Fetchloom, Result, Routes, Sandbox, file, git_ok, git_variables, json, sha256_hex, text,
+};
 
 /// the draws a source holds first, and those a later version of it holds.
 const FIRST: &[u8] = b"278\n231\n753\n673\n545\n";
@@ -67,11 +68,11 @@ fn an_ascii_locale_keeps_the_arrow_a_file_name_holds() -> Result {
     let routes = source(&sandbox, &[(named, FIRST)])?;
     let url = format!("{}/files/{named}", routes.url);
     done(&sandbox, &study, &["add", &url, "--as", "sim"])?;
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "first"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "first"])?;
     routes.change(vec![(format!("/files/{named}"), served(SECOND))]);
     done(&sandbox, &study, &["lock", "--upgrade", "sim"])?;
     let ascii = command(&sandbox, &study, &["diff"]).in_ascii().output()?;
@@ -106,11 +107,11 @@ fn diff_names_each_dataset_and_file_a_change_pins() -> Result {
         &study,
         &["add", &url("notes.txt"), "--as", "notes"],
     )?;
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "first"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "first"])?;
     let same = run(&sandbox, &study, &["diff"])?;
     assert_eq!(same.status.code(), Some(0), "{}", text(&same.stderr)?);
     assert_eq!(text(&same.stdout)?, "");
@@ -157,8 +158,8 @@ fn diff_names_each_dataset_and_file_a_change_pins() -> Result {
     let ascii = text(&ascii.stdout)?;
     assert!(ascii.ends_with("20 B -> 19 B\n"), "{ascii}");
 
-    ok(&sandbox, &["add", "-A"])?;
-    ok(&sandbox, &["commit", "-qm", "second"])?;
+    git_ok(&sandbox, &["add", "-A"])?;
+    git_ok(&sandbox, &["commit", "-qm", "second"])?;
     let output = run(&sandbox, &study, &["--json", "diff", "HEAD~1", "HEAD"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
     let document = json(&output)?;
@@ -203,11 +204,11 @@ fn diff_names_a_link_a_hand_edit_moved() -> Result {
     let routes = source(&sandbox, &[("draws.csv", FIRST)])?;
     let link = format!("{}/files/draws.csv", routes.url);
     done(&sandbox, &work, &["add", &link, "--as", "sim"])?;
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "first"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "first"])?;
     let lock = work.join("data.lock");
     let pinned = fs::read_to_string(&lock)?;
     let moved = "https://example.org/mirror/draws.csv";
@@ -263,17 +264,17 @@ fn diff_names_the_patterns_a_dataset_changed() -> Result {
     let work = sandbox.work();
     let folder = format!("{}/files/", routes.url);
     done(&sandbox, &work, &["add", &folder, "--as", "draws"])?;
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "both draws"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "both draws"])?;
     done(&sandbox, &work, &["exclude", "data/draws/b.csv"])?;
     let told =
         "draws changed: exclude none \u{2192} [\"b.csv\"]; 1 file removed\nD  draws/b.csv  2 B\n";
     let output = run(&sandbox, &work, &["diff"])?;
     assert_eq!(text(&output.stdout)?, told, "{}", text(&output.stderr)?);
-    ok(&sandbox, &["commit", "-qam", "leave b out"])?;
+    git_ok(&sandbox, &["commit", "-qam", "leave b out"])?;
     let output = run(&sandbox, &work, &["diff", "HEAD~1", "HEAD"])?;
     assert_eq!(text(&output.stdout)?, told, "{}", text(&output.stderr)?);
     let document = json(&run(
@@ -295,11 +296,11 @@ fn diff_reads_a_revision_as_one_and_needs_a_repository() -> Result {
     let routes = source(&sandbox, &[("draws.csv", FIRST)])?;
     let url = format!("{}/files/draws.csv", routes.url);
     done(&sandbox, &sandbox.work(), &["add", &url, "--as", "sim"])?;
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "first"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "first"])?;
     let output = run(
         &sandbox,
         &sandbox.work(),
@@ -355,14 +356,14 @@ fn diff_says_what_a_commit_lacks_and_goes_on() -> Result {
     };
     let url = format!("{}/files/draws.csv", routes.url);
     listed(&["add", &url, "--as", "sim"])?;
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "first"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "first"])?;
     routes.change(vec![("/files/draws.csv".to_owned(), served(SECOND))]);
     listed(&["lock", "--upgrade", "sim"])?;
-    ok(
+    git_ok(
         &sandbox,
         &["commit", "-qam", "second, its new list left out"],
     )?;
@@ -429,11 +430,11 @@ fn diff_tells_a_revision_it_cannot_compare() -> Result {
     let routes = source(&sandbox, &[("draws.csv", FIRST)])?;
     let url = format!("{}/files/draws.csv", routes.url);
     done(&sandbox, &study, &["add", &url, "--as", "sim"])?;
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "first"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "first"])?;
     for (revision, said, help) in [
         (
             "HEAD~1..HEAD",
@@ -457,7 +458,7 @@ fn diff_tells_a_revision_it_cannot_compare() -> Result {
 
     let kept = fs::read_to_string(study.join("data.lock"))?;
     fs::write(study.join("data.lock"), "version = \"one\"\n")?;
-    ok(&sandbox, &["commit", "-qam", "a broken data.lock"])?;
+    git_ok(&sandbox, &["commit", "-qam", "a broken data.lock"])?;
     fs::write(study.join("data.lock"), &kept)?;
     let document = json(&run(&sandbox, &study, &["--json", "diff", "HEAD"])?)?;
     let error = &document["errors"][0];
@@ -474,7 +475,7 @@ fn diff_tells_a_revision_it_cannot_compare() -> Result {
     let origin = sandbox.work().display().to_string().replace('\\', "/");
     let shallow = sandbox.folder("shallow")?;
     let into = shallow.join("clone").display().to_string();
-    ok(
+    git_ok(
         &sandbox,
         &[
             "clone",

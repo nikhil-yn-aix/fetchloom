@@ -1,10 +1,9 @@
 //! `audit`: whether a mirror or its source still serves each file data.lock pins, asked for each
 //! file's first byte, so nothing is downloaded, and whether a source moved on since the pin.
 
-use crate::mirrors::{IRIS, cold, mirror_of, project, web_mirror_of};
 use crate::support::{
-    Part, Ranged, Result, Routes, Sandbox, file, hang_up, json, md5_hex, ok, reply, sha256_hex,
-    text, workspace,
+    MIRROR_IRIS as IRIS, Part, Ranged, Result, Routes, Sandbox, cold, file, hang_up, json, md5_hex,
+    mirror_of, ok, project, reply, sha256_hex, text, web_mirror_of, workspace,
 };
 
 /// each of `targets` on `source` added as a dataset of its own, named for its file.

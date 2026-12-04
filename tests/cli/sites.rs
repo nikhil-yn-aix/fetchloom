@@ -3,9 +3,8 @@
 //! person asks for as the data.
 #![cfg(debug_assertions)]
 
-use crate::auth::with_stdin;
 use crate::support::{
-    Part, Proxy, Result, Routes, Running, Sandbox, Server, file, json, reply, text,
+    Part, Proxy, Result, Routes, Running, Sandbox, Server, file, json, reply, text, with_stdin,
 };
 
 /// the host and port of a server on this machine, as `auth login` takes it.

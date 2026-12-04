@@ -225,5 +225,51 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse(self.prepare("dvc").called)
 
 
+class DesignTests(unittest.TestCase):
+    def test_seed_controls_entropy(self):
+        a = fixtures.content(17, "a", 4096)
+        self.assertEqual(len(a), 4096)
+        self.assertEqual(a, fixtures.content(17, "a", 4096))
+        self.assertNotEqual(a, fixtures.content(18, "a", 4096))
+        self.assertNotEqual(a, fixtures.content(17, "b", 4096))
+        self.assertGreater(len(set(a)), 240)
+
+    def test_each_scenario_runs_on_the_links_of_the_design(self):
+        cases = fixtures.case_specs(list(lab.PROFILES), fixtures.ALL_SCENARIOS, False)
+        self.assertEqual(sorted((c["id"], c["profile"]) for c in cases),
+                         sorted([("s1", "home"), ("s1", "poor"), ("s2r", "home"), ("s2r", "poor"), ("s3", "lan"),
+                                 ("s4", "home"), ("s5", "lan"), ("s6", "lan"), ("s7", "home"), ("s8", "home"),
+                                 ("s10", "home"), ("s11", "lan"), ("s12", "home"), ("s13", "local"), ("s14", "poor")]))
+        sized = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in cases}
+        self.assertEqual(sized["s1", "home"], (1, 256 * 1024 * 1024))
+        # the poor link's sizes come from the runs measured on its loss
+        self.assertEqual(sized["s1", "poor"], (1, 4 * 1024 * 1024))
+        self.assertEqual(sized["s7", "home"], sized["s1", "home"])
+        self.assertEqual(sized["s10", "home"], sized["s1", "home"])
+        self.assertEqual(sized["s14", "poor"], sized["s1", "poor"])
+        self.assertEqual(sized["s2r", "home"], (1000, 102400))
+        self.assertEqual(sized["s2r", "poor"], (50, 102400))
+        self.assertEqual(sized["s3", "lan"], (10000, 4096))
+        self.assertEqual(sized["s12", "home"], (1000, 102400))
+        self.assertEqual(sized["s11", "lan"], (1000, 102400))
+        # 2 GiB in 1,000 files
+        self.assertEqual(sized["s13", "local"], (1000, 2 * 1024 * 1024))
+        # a pilot over its hours shrinks the poor link alone, the same for every tool
+        shrunk = {(c["id"], c["profile"]): (c["count"], c["size"]) for c in fixtures.case_specs(["poor", "home"], ["s1", "s2r"], False, .5)}
+        self.assertEqual(shrunk, {("s1", "poor"): (1, 2 * 1024 * 1024), ("s2r", "poor"): (25, 102400),
+                                  ("s1", "home"): sized["s1", "home"], ("s2r", "home"): sized["s2r", "home"]})
+        # a broken download keeps its whole file in a smoke run
+        quick = {(c["id"], c["profile"]): c["size"] for c in fixtures.case_specs(list(lab.PROFILES), ["s1", "s7", "s10", "s14"], True)}
+        self.assertEqual(quick, {("s1", "home"): 2 * 1024 * 1024, ("s1", "poor"): 2 * 1024 * 1024,
+                                 ("s7", "home"): 256 * 1024 * 1024, ("s10", "home"): 256 * 1024 * 1024,
+                                 ("s14", "poor"): 4 * 1024 * 1024})
+
+    def test_the_second_project_and_the_no_op_run_over_the_files_of_the_many_files_job(self):
+        cases = fixtures.case_specs(["lan", "home"], ["s2r", "s5", "s6"], False)
+        self.assertEqual([(c["profile"], c["id"], c["base"]) for c in cases],
+                         [("lan", "s5", "s2r"), ("lan", "s6", "s2r"), ("home", "s2r", "s2r")])
+        self.assertEqual({(c["count"], c["size"]) for c in cases}, {(1000, 102400)})
+
+
 if __name__ == "__main__":
     unittest.main()

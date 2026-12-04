@@ -1,13 +1,13 @@
-//! what fetchloom owns in a project: its datasets' folders, and nothing beside them. a file
+//! the marker beside a dataset's files, and what fetchloom owns in a project: its datasets' folders,
+//! and nothing beside them. a file
 //! outside every dataset's folder is the person's alone, which git sees, never counted, listed or
 //! touched, and one a person puts inside a dataset's own folder, which its .gitignore hides from
 //! git, is theirs too, kept, and listed as extra.
 
 use std::fs;
 
-use crate::project::{IRIS, PATH};
 use crate::support::{
-    Result, Routes, Sandbox, add_ok, file, json, ok, text, without_copy_warning, zip_of,
+    IRIS, PATH, Result, Routes, Sandbox, add_ok, file, json, ok, text, without_copy_warning, zip_of,
 };
 
 /// a marker whose record went with a lost state is fetchloom's still, in a data folder no link
@@ -171,7 +171,7 @@ fn untracked(sandbox: &Sandbox) -> Result<Option<Vec<String>>> {
 
 /// git with `args` in the project of `sandbox`, none without git.
 fn git(sandbox: &Sandbox, args: &[&str]) -> Result<Option<std::process::Output>> {
-    crate::merge::git(sandbox, &sandbox.work(), args)
+    crate::support::git(sandbox, &sandbox.work(), args)
 }
 
 /// the rule git says ignores `path`, as `git check-ignore -v` prints it.
@@ -193,7 +193,7 @@ fn ignored_line(folder: &str) -> String {
 #[test]
 fn a_clean_root_leaves_git_all_but_the_dataset_folders() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = iris_server()?;
@@ -244,7 +244,7 @@ fn a_clean_root_leaves_git_all_but_the_dataset_folders() -> Result {
 #[test]
 fn a_root_rule_hiding_the_data_folder_is_explained_once() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let rules = "# exclude data from source control by default\n/data/\n";
@@ -326,7 +326,7 @@ fn a_root_rule_hiding_the_data_folder_is_explained_once() -> Result {
 #[test]
 fn an_upgraded_project_gets_its_folders_marked_and_the_line_explained() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = iris_server()?;
@@ -363,11 +363,11 @@ fn an_upgraded_project_gets_its_folders_marked_and_the_line_explained() -> Resul
 fn files_git_tracks_beside_the_datasets_raise_no_warning() -> Result {
     let sandbox = Sandbox::new()?;
     write_all(&sandbox, &[("data/processed/s.csv", "1\n")])?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    crate::merge::ok(&sandbox, &["add", "-A"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "init"])?;
+    crate::support::git_ok(&sandbox, &["add", "-A"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "init"])?;
     let server = iris_server()?;
     let link = format!("{}{PATH}", server.url);
     sandbox.allow(&link);
@@ -400,7 +400,7 @@ fn files_git_tracks_beside_the_datasets_raise_no_warning() -> Result {
 #[test]
 fn a_persons_rules_for_the_data_folder_stay_as_written() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = iris_server()?;
@@ -433,7 +433,7 @@ fn a_persons_rules_for_the_data_folder_stay_as_written() -> Result {
 #[test]
 fn a_marker_goes_with_its_dataset() -> Result {
     let sandbox = Sandbox::new()?;
-    let in_git = crate::merge::ok(&sandbox, &["init", "-q"])?.is_some();
+    let in_git = crate::support::git_ok(&sandbox, &["init", "-q"])?.is_some();
     let server = iris_server()?;
     with_iris(&sandbox, &server)?;
     let data = sandbox.work().join("data");
@@ -492,7 +492,7 @@ fn a_marker_goes_with_its_dataset() -> Result {
 #[test]
 fn a_marker_comes_back_but_never_over_a_persons_file() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = Routes::start(vec![
@@ -570,7 +570,7 @@ fn a_gitignore_like_fetchlooms_is_taken_as_its_marker() -> Result {
 #[test]
 fn a_dataset_with_its_own_gitignore_gets_the_line_to_add() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let bytes = zip_of(&[(".gitignore", &b"*.tmp\n"[..]), ("a.csv", b"1\n")])?;
@@ -650,7 +650,7 @@ fn the_marker_is_readable_as_a_persons_own_files_are() -> Result {
 #[test]
 fn a_marker_in_a_folder_shared_with_the_person_names_the_datasets_entries() -> Result {
     let sandbox = Sandbox::new()?;
-    let in_git = crate::merge::ok(&sandbox, &["init", "-q"])?.is_some();
+    let in_git = crate::support::git_ok(&sandbox, &["init", "-q"])?.is_some();
     let zip = zip_of(&[
         ("images/a.png", &b"png-a"[..]),
         ("images/b.png", b"png-b"),
@@ -817,7 +817,7 @@ pub(crate) fn synced(sandbox: &Sandbox) -> Result<String> {
 #[test]
 fn a_drop_keeps_the_marker_while_the_folder_holds_a_persons_file() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = iris_server()?;
@@ -944,11 +944,11 @@ fn an_output_the_person_keeps_in_git_gets_no_marker() -> Result {
             ("models/sub/.gitignore", "*.tmp\n"),
         ],
     )?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    crate::merge::ok(&sandbox, &["add", "-A"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "tables"])?;
+    crate::support::git_ok(&sandbox, &["add", "-A"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "tables"])?;
     write_all(
         &sandbox,
         &[
@@ -991,7 +991,7 @@ fn an_output_the_person_keeps_in_git_gets_no_marker() -> Result {
 
     // once git lets go of the folder, its next first pin gives it a .gitignore
     ok(&sandbox.run(&["remove", "results", "--yes"])?)?;
-    crate::merge::ok(&sandbox, &["rm", "-r", "-q", "--cached", "results"])?;
+    crate::support::git_ok(&sandbox, &["rm", "-r", "-q", "--cached", "results"])?;
     let added = sandbox.run(&["add", "results", "--as", "results"])?;
     let stderr = text(&added.stderr)?;
     assert!(stderr.contains(&ignored_line("results")), "{stderr}");
@@ -1009,7 +1009,7 @@ fn an_output_the_person_keeps_in_git_gets_no_marker() -> Result {
 #[test]
 fn a_clone_asks_git_before_it_marks_an_outputs_folder() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     write_all(
@@ -1019,17 +1019,17 @@ fn a_clone_asks_git_before_it_marks_an_outputs_folder() -> Result {
             ("features/README.md", "made by make features\n"),
         ],
     )?;
-    crate::merge::ok(&sandbox, &["add", "-A"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "tables"])?;
+    crate::support::git_ok(&sandbox, &["add", "-A"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "tables"])?;
     write_all(&sandbox, &[("features/train.csv", "x,y\n0,1\n")])?;
     for output in ["results", "features"] {
         ok(&sandbox.run(&["add", output, "--as", output])?)?;
     }
-    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "pinned"])?;
+    crate::support::git_ok(&sandbox, &["add", "data.toml", "data.lock"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "pinned"])?;
     let teammate = sandbox.folder("teammate")?;
     let into = teammate.display().to_string();
-    let cloned = crate::merge::git(&sandbox, &sandbox.work(), &["clone", "-q", ".", &into])?
+    let cloned = crate::support::git(&sandbox, &sandbox.work(), &["clone", "-q", ".", &into])?
         .ok_or("git went away")?;
     assert!(cloned.status.success(), "{}", text(&cloned.stderr)?);
     let cache = sandbox.folder("teammate-cache")?;
@@ -1058,7 +1058,7 @@ fn a_clone_asks_git_before_it_marks_an_outputs_folder() -> Result {
     let again = text(&sync()?.stderr)?;
     assert!(!again.contains("in git"), "{again}");
     fs::write(teammate.join("results/table2.csv"), "c,d\n3,4\n")?;
-    let status = crate::merge::git(&sandbox, &teammate, &["status", "--porcelain", "-uall"])?
+    let status = crate::support::git(&sandbox, &teammate, &["status", "--porcelain", "-uall"])?
         .ok_or("git went away")?;
     let seen = text(&status.stdout)?;
     assert!(seen.contains("?? results/table2.csv\n"), "{seen}");
@@ -1070,20 +1070,20 @@ fn a_clone_asks_git_before_it_marks_an_outputs_folder() -> Result {
 #[test]
 fn status_names_gits_copy_of_an_outputs_file() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     write_all(&sandbox, &[("results/table1.csv", "a,b\n1,2\n")])?;
-    crate::merge::ok(&sandbox, &["add", "-A"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "tables"])?;
+    crate::support::git_ok(&sandbox, &["add", "-A"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "tables"])?;
     ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
     write_all(&sandbox, &[("results/table1.csv", "a,b\n1,2\n3,4\n")])?;
     ok(&sandbox.run(&["add", "results", "--as", "results", "--yes"])?)?;
-    crate::merge::ok(&sandbox, &["add", "data.toml", "data.lock"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "pinned"])?;
+    crate::support::git_ok(&sandbox, &["add", "data.toml", "data.lock"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "pinned"])?;
     let teammate = sandbox.folder("teammate")?;
     let into = teammate.display().to_string();
-    let cloned = crate::merge::git(&sandbox, &sandbox.work(), &["clone", "-q", ".", &into])?
+    let cloned = crate::support::git(&sandbox, &sandbox.work(), &["clone", "-q", ".", &into])?
         .ok_or("git went away")?;
     assert!(cloned.status.success(), "{}", text(&cloned.stderr)?);
     let status = sandbox.command_in(&teammate, &["status"]).output()?;
@@ -1095,7 +1095,7 @@ fn status_names_gits_copy_of_an_outputs_file() -> Result {
     );
     // once git lets go of it, it is a file nothing tracks
     let args = ["rm", "-q", "--cached", "results/table1.csv"];
-    let untracked = crate::merge::git(&sandbox, &teammate, &args)?.ok_or("git went away")?;
+    let untracked = crate::support::git(&sandbox, &teammate, &args)?.ok_or("git went away")?;
     assert!(untracked.status.success(), "{}", text(&untracked.stderr)?);
     let status = sandbox.command_in(&teammate, &["status"]).output()?;
     assert_eq!(
@@ -1111,7 +1111,7 @@ fn status_names_gits_copy_of_an_outputs_file() -> Result {
 #[test]
 fn the_marker_line_is_said_once_per_folder() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     write_all(&sandbox, &[("results/table.csv", "a,b\n1,2\n")])?;
@@ -1142,7 +1142,7 @@ fn the_marker_line_is_said_once_per_folder() -> Result {
 #[test]
 fn a_marker_that_changes_kind_is_told_again() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = Routes::start(vec![
@@ -1195,11 +1195,11 @@ fn every_pin_reads_whether_git_keeps_an_outputs_folder() -> Result {
         &sandbox,
         &[("figures/.gitkeep", ""), ("figures/fig1.png", "png 1\n")],
     )?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    crate::merge::ok(&sandbox, &["add", "figures/.gitkeep"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "folders"])?;
+    crate::support::git_ok(&sandbox, &["add", "figures/.gitkeep"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "folders"])?;
     let marker = sandbox.work().join("figures/.gitignore");
     // each pin says one of the two lines, as git keeps the folder or not
     let pin = |kept: bool| -> Result {
@@ -1213,8 +1213,8 @@ fn every_pin_reads_whether_git_keeps_an_outputs_folder() -> Result {
     pin(false)?;
     assert_eq!(crate::support::marker(&marker)?, b"*\n");
     fs::remove_file(&marker)?;
-    crate::merge::ok(&sandbox, &["add", "figures/fig1.png"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "a figure"])?;
+    crate::support::git_ok(&sandbox, &["add", "figures/fig1.png"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "a figure"])?;
     write_all(&sandbox, &[("figures/fig2.png", "png 2\n")])?;
     pin(true)?;
     assert!(!marker.exists());
@@ -1226,7 +1226,7 @@ fn every_pin_reads_whether_git_keeps_an_outputs_folder() -> Result {
     let stderr = text(&again.stderr)?;
     assert_eq!(again.status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("in git"), "said once: {stderr}");
-    crate::merge::ok(&sandbox, &["rm", "-q", "--cached", "figures/fig1.png"])?;
+    crate::support::git_ok(&sandbox, &["rm", "-q", "--cached", "figures/fig1.png"])?;
     pin(false)?;
     assert_eq!(crate::support::marker(&marker)?, b"*\n");
     // a marker that goes comes back while git tracks none of the person's files there
@@ -1235,8 +1235,8 @@ fn every_pin_reads_whether_git_keeps_an_outputs_folder() -> Result {
     let back = crate::support::marker(&marker).ok();
     assert_eq!(back.as_deref(), Some(&b"*\n"[..]));
     // one that stands is the pin's to change, though a sync reads the folder's files again
-    crate::merge::ok(&sandbox, &["add", "-f", "figures/fig2.png"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "a forced figure"])?;
+    crate::support::git_ok(&sandbox, &["add", "-f", "figures/fig2.png"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "a forced figure"])?;
     write_all(&sandbox, &[("figures/fig2.png", "png 2\n")])?;
     synced(&sandbox)?;
     assert_eq!(crate::support::marker(&marker)?, b"*\n");
@@ -1250,7 +1250,7 @@ fn every_pin_reads_whether_git_keeps_an_outputs_folder() -> Result {
 #[test]
 fn a_remove_says_no_marker_line_the_person_heard() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = Routes::start(vec![
@@ -1275,7 +1275,7 @@ fn a_remove_says_no_marker_line_the_person_heard() -> Result {
         ),
     )?;
     synced(&sandbox)?;
-    crate::merge::ok(&sandbox, &["init", "-q"])?;
+    crate::support::git_ok(&sandbox, &["init", "-q"])?;
     let removed = sandbox.run(&["remove", "inner"])?;
     let stderr = text(&removed.stderr)?;
     assert_eq!(removed.status.code(), Some(0), "{stderr}");
@@ -1289,7 +1289,7 @@ fn a_remove_says_no_marker_line_the_person_heard() -> Result {
 /// tells data/iris's marker line again, since the folder had no dataset meanwhile.
 fn told_again_after(leave: impl Fn(&Sandbox) -> Result) -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let server = iris_server()?;

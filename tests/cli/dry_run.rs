@@ -4,11 +4,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::project::added;
-use crate::support::{Refusing, Result, Routes, Sandbox, Server, file, json, reply, text, warning};
-
-const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
-const PATH: &str = "/files/iris.csv";
+use crate::support::{
+    IRIS, PATH, Refusing, Result, Routes, Sandbox, Server, added, cold, file, json, reply, text,
+    warning,
+};
 
 /// every file and folder under `root` with its bytes, or nothing when `root` does not exist.
 fn tree(root: &Path) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>> {
@@ -1076,7 +1075,7 @@ fn only_a_log_keeps_the_line_a_download_starts_with() -> Result {
     sandbox.allow(&server.url);
     crate::support::ok(&sandbox.run(&["add", &format!("{}/a.bin", server.url)])?)?;
     crate::support::delete(&sandbox.speeds())?;
-    let (piped, cache) = crate::mirrors::cold(&sandbox, "piped")?;
+    let (piped, cache) = cold(&sandbox, "piped")?;
     let mut sync = sandbox.command_in(&piped, &["sync"]);
     sync.env("FETCHLOOM_CACHE", &cache);
     let stderr = text(&sync.output()?.stderr)?;
@@ -1085,7 +1084,7 @@ fn only_a_log_keeps_the_line_a_download_starts_with() -> Result {
         "{stderr}"
     );
     crate::support::delete(&sandbox.speeds())?;
-    let (shown, cache) = crate::mirrors::cold(&sandbox, "shown")?;
+    let (shown, cache) = cold(&sandbox, "shown")?;
     let shown = shown.to_string_lossy();
     let mut sync = sandbox.command(&["-C", &shown, "sync"]);
     sync.env("FETCHLOOM_CACHE", &cache);
@@ -1118,7 +1117,7 @@ fn a_link_a_sync_refuses_is_never_announced_as_a_download() -> Result {
         &speeds,
         r#"{"hosts":{"127.0.0.1":{"rate":1048576.0,"overhead":0.1,"heard":1}}}"#,
     )?;
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     let run = |args: &[&str]| {
         sandbox
             .command_in(&clone, args)

@@ -105,7 +105,7 @@ the home page shows a real run, kept in `docs-site/home`: `add.txt`, the stderr 
 
 [artifact CI](ci.md#installed-artifacts) tests the packages rather than borrowing a source-tree executable. `python/ci_journey.py --binary /absolute/path/to/fetchloom --version 0.1.0` runs the deterministic loopback journey locally; `--commit` also checks the build identity. `--work-root` chooses an existing scratch parent outside the checkout. the wheel and installer checks call that same journey after installing into isolated locations. their command-line help lists the required candidate archive and proof paths.
 
-`cargo package --locked` verifies the source distribution; CI then unpacks its `.crate`, runs `cargo install --path` on that unpacked tree, and checks the installed program. `python3 -m unittest discover -s python -p test_artifacts.py` tests the package-inventory and assertion logic without building Rust. no external dataset service is needed.
+`cargo package --locked` verifies the source distribution; CI then unpacks its `.crate`, runs `cargo install --path` on that unpacked tree, and checks the installed program. `python3 -m unittest discover -s python -p 'test_check_*.py'` tests the package-inventory and assertion logic without building Rust. no external dataset service is needed.
 
 ### coverage and mutation pilots
 

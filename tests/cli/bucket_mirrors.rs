@@ -2,9 +2,9 @@
 //! and a sync reads it back, from a server on this machine that keeps objects as S3 does.
 #![cfg(debug_assertions)]
 
-use crate::mirrors::{IRIS, MEMBERS, cold, holds_the_project, project};
 use crate::support::{
-    Fetchloom, Result, Routes, S3, Sandbox, file, json, ok, reply, sha256_hex, text,
+    Fetchloom, MEMBERS, MIRROR_IRIS as IRIS, Result, Routes, S3, Sandbox, cold, file,
+    holds_the_project, json, ok, project, reply, sha256_hex, text,
 };
 
 const SECRET: &str = "secret-that-never-leaves-this-machine";

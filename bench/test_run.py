@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,9 +17,10 @@ from unittest import mock
 
 import fixtures
 import lab
-import stubs
+import render
 import live
 import run
+import stubs
 import tools
 
 
@@ -307,12 +309,53 @@ class ProvenanceTests(unittest.TestCase):
                     meta = run.metadata(args, {"fetchloom": adapter})
                     self.assertIn("fetchloom_binary", meta)
                     identity = meta["fetchloom_binary"]
-                    self.assertEqual(identity["path"], str(binary.resolve()))
+                    self.assertNotIn("path", identity)
                     self.assertEqual(identity["sha256"], hashlib.sha256(data).hexdigest())
                     self.assertEqual(identity["size"], len(data))
                     self.assertEqual(meta["repo_head"], "harness-head")
                     records.append(identity)
             self.assertNotEqual(records[0]["sha256"], records[1]["sha256"])
+
+    def test_neither_metadata_nor_the_page_names_the_machine(self):
+        secrets = ("Zorblax 9000 Quantum", "7777777 kB", "9.99.1-zorblax", "/dev/zorblaxp1", "Zorblax Disk 3000", "zorblaxtran",
+                   "ZORBLAXVARIANT")
+        files = {"/proc/cpuinfo": "processor\t: 0\nmodel name\t: Zorblax 9000 Quantum\n",
+                 "/proc/meminfo": "MemTotal:       7777777 kB\n"}
+        real = Path.read_text
+        full = dict(path="/lab", device="/dev/zorblaxp1", disk="zorblax", model="Zorblax Disk 3000", rotational=False, transport="zorblaxtran")
+        found = dict(root=full, ext4=dict(path="/lab/fs/ext4", device="/dev/loop2", disk="loop2", rotational=True, transport=None,
+                                          backing_file="/lab/images/ext4.img", direct_io=False, backing=dict(full, path="/lab/images/ext4.img")))
+        release = dict(NAME="Ubuntu", VERSION_ID="24.04", VARIANT_ID="ZORBLAXVARIANT", HOME_URL="https://zorblax.example")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "secret-bin-folder"
+            (root / "results").mkdir(parents=True)
+            (root / "owned.json").write_text("{}")
+            binary = root / "client"
+            binary.write_bytes(b"build")
+            args = SimpleNamespace(fs=["ext4"], seed=1729, quick=True, profiles=["lan"], fetchloom=binary)
+            with mock.patch.object(lab, "ROOT", root), mock.patch.object(lab, "disks", return_value=found), \
+                 mock.patch.object(run, "native_versions", return_value=[]), mock.patch.object(run, "python_packages", return_value=[]), \
+                 mock.patch.object(run, "repo_head", return_value="head"), mock.patch.object(run.subprocess, "check_output", return_value="ext4 rw"), \
+                 mock.patch.object(run.platform, "release", return_value="9.99.1-zorblax"), \
+                 mock.patch.object(run.platform, "freedesktop_os_release", return_value=release), \
+                 mock.patch.object(Path, "read_text", lambda path, *a, **k: files.get(str(path)) or real(path, *a, **k)):
+                meta = run.metadata(args, {"fetchloom": SimpleNamespace(version=lambda: "1.0")})
+            self.assertEqual((meta["machine"], meta["distro"]), (dict(architecture=run.platform.machine()), dict(NAME="Ubuntu", VERSION_ID="24.04")))
+            self.assertEqual(meta["disks"], dict(root=dict(solid_state=True), ext4=dict(solid_state=True, image_on_root_disk=True)))
+            meta.update(cpu_affinity=[10, 11], nginx_cpu_affinity={"1": [12]})
+            (root / "results" / "meta.json").write_text(json.dumps(meta))
+            (root / "results" / "runs.jsonl").write_text(json.dumps(dict(
+                kind="lab", scenario="s1", profile="lan", filesystem="ext4", tool="fetchloom", quick=True, count=1, file_size=4,
+                status="passed", wall_seconds=1, round=1)) + "\n")
+            (root / "report" / "docs" / "dev" / "performance").mkdir(parents=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                render.render(root / "results", root / "report")
+            page = (root / "report" / "docs" / "dev" / "performance" / "benchmarks.md").read_text()
+            for text in (json.dumps(meta), page):
+                for secret in (*secrets, "secret-bin-folder", "model name"):
+                    self.assertNotIn(secret, text)
+            self.assertIn("- measured commands pinned to 2 CPU threads; the lab's server had 1 CPU thread", page)
+            self.assertNotIn("10, 11", page)
 
 
 class MetadataWriteTests(unittest.TestCase):
@@ -771,7 +814,7 @@ class HelperTests(unittest.TestCase):
                 return found if not stat.seen else os.stat_result((*found[:6], found[6] + 1, *found[7:]))
 
             stat.seen = False
-            self.assertEqual(run.binary_identity(binary), dict(path=str(binary.resolve()), sha256=run.fixtures.sha256(binary), size=5))
+            self.assertEqual(run.binary_identity(binary), dict(sha256=run.fixtures.sha256(binary), size=5))
 
             def changing(path, **options):
                 result = stat(path, **options)
@@ -1372,6 +1415,119 @@ class MainRefusalTests(unittest.TestCase):
             self.assertEqual(self.refused(), "run.py: error: cannot make the cgroup v2 each run is measured in")
         (self.root / "owned.json").unlink()
         self.assertEqual(self.refused(), "run.py: error: run lab.py setup first")
+
+
+class MeasureTests(unittest.TestCase):
+    def test_checker_rejects_missing_and_wrong_files(self):
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        try:
+            path = root / "value"
+            path.write_bytes(b"abc")
+            self.assertEqual(run.verify([(path, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")]), [])
+            self.assertEqual(len(run.verify([(path, "0" * 64)])), 1)
+            self.assertEqual(len(run.verify([(root / "missing", "0" * 64)])), 1)
+        finally:
+            shutil.rmtree(root)
+
+    def test_a_run_reports_how_its_command_ended_and_leaves_only_its_log(self):
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        try:
+            # a signal reads as its negative number, as in subprocess, and a missing tool as 127
+            for argv, code in [(["/bin/true"], 0), (["/bin/false"], 1), (["bash", "-c", "exit 3"], 3),
+                               (["bash", "-c", "kill -INT $$"], -2), (["no-such-benchmark-tool"], 127)]:
+                with self.subTest(argv=argv):
+                    result = run.measure(argv, root, os.environ, root / "log", 5)
+                    self.assertEqual(result["exit_code"], code)
+                    self.assertFalse(result["timeout"])
+                    self.assertFalse(result["interruption_sent"])
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["log"])
+        finally:
+            shutil.rmtree(root)
+
+    def test_peak_memory_excludes_the_harness(self):
+        root = Path(tempfile.mkdtemp(prefix="fl-bench-"))
+        # touching one byte per page makes the whole ballast resident
+        ballast = bytearray(64 * 1024 * 1024)
+        ballast[::4096] = b"x" * len(ballast[::4096])
+        try:
+            small = run.measure(["/bin/true"], root, os.environ, root / "log", 5)
+            self.assertLess(small["maxrss_bytes"], 32 * 1024 * 1024)
+            large = run.measure(["python3", "-c", "b = bytearray(64 * 1024 * 1024); b[::4096] = b'x' * len(b[::4096])"],
+                                root, os.environ, root / "log", 30)
+            self.assertGreater(large["maxrss_bytes"], 64 * 1024 * 1024)
+            self.assertLess(large["maxrss_bytes"], 100 * 1024 * 1024)
+        finally:
+            del ballast
+            shutil.rmtree(root)
+
+    def test_free_space_is_read_once_it_stops_changing(self):
+        readings = iter([100, 150, 180, 180, 999])
+        with mock.patch.object(run, "free_bytes", lambda _: next(readings)), \
+             mock.patch.object(run.lab, "flush"), \
+             mock.patch.object(run.time, "sleep", lambda _: None):
+            self.assertEqual(run.settled_free_bytes("/"), 180)
+
+    def test_each_case_draws_its_own_reproducible_orders(self):
+        tools = ["a", "b", "c", "d", "e", "f", "g"]
+        def orders(fs, profile, scenario):
+            rng = run.case_rng(1729, fs, dict(profile=profile, id=scenario))
+            drawn = []
+            for _ in range(6):
+                order = list(tools)
+                rng.shuffle(order)
+                drawn.append(order)
+            return drawn
+        self.assertEqual(orders("ext4", "lan", "s1"), orders("ext4", "lan", "s1"))
+        self.assertNotEqual(orders("ext4", "lan", "s1"), orders("ext4", "lan", "s3"))
+        self.assertNotEqual(orders("ext4", "lan", "s1"), orders("ext4", "home", "s1"))
+
+    def test_access_counts_request_bytes_and_file_only_bytes(self):
+        result = run.parse_access([
+            '{"request":"HEAD /a HTTP/2.0","status":200,"bytes":0}',
+            '{"request":"GET /a HTTP/2.0","status":206,"bytes":13}',
+            '{"request":"GET /other HTTP/1.1","status":200,"bytes":7}',
+        ], {"/a"})
+        self.assertEqual({key: result[key] for key in ("requests", "bytes_served", "file_bytes_served")},
+                         {"requests": 3, "bytes_served": 20, "file_bytes_served": 13})
+
+
+class MetadataTests(unittest.TestCase):
+    def test_native_inventory_keeps_installed_and_missing_packages(self):
+        versions = run.native_versions(("python3", "fl-bench-package-missing"))
+        self.assertRegex(versions[0], r"^python3\t3\.\d+\.")
+        self.assertEqual(versions[1], "fl-bench-package-missing\tnot installed")
+
+    def test_native_inventory_does_not_count_removed_packages_as_installed(self):
+        answer = subprocess.CompletedProcess([], 0, "nginx\tconfig-files\t1.24.0\n", "")
+        with mock.patch.object(run.subprocess, "run", return_value=answer):
+            self.assertEqual(run.native_versions(("nginx",)), ["nginx\tnot installed"])
+
+    def test_a_missing_python_environment_is_a_recorded_fact(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             mock.patch.object(lab, "VENV", Path(folder) / "absent"):
+            self.assertEqual(run.python_packages(), ["no python env"])
+
+    def test_metadata_does_not_require_a_python_environment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "owned.json").write_text('{"image_gib": 12}')
+            args = SimpleNamespace(fs=[], seed=1729, quick=True, profiles=["lan"])
+            with mock.patch.object(lab, "ROOT", root), \
+                 mock.patch.object(lab, "VENV", root / "absent"):
+                meta = run.metadata(args, {})
+            self.assertEqual(meta["installed_packages"], ["no python env"])
+            self.assertEqual(meta["tool_versions"], {})
+            self.assertEqual(meta["lab_layout"], {"image_gib": 12})
+
+    def test_a_broken_python_environment_keeps_its_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "bin").mkdir()
+            (root / "bin" / "python").symlink_to("/bin/false")
+            with mock.patch.object(lab, "VENV", root):
+                [error] = run.python_packages()
+            self.assertIn("python env unavailable", error)
+            self.assertIn("exit status 1", error)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ cache-lock tests keep conflicting guards alive while checking wait and stop beha
 | `src/cache.rs`, `src/cache/link_tests.rs`, `src/cache/changed.rs`, `src/cache/keyed.rs`, `src/cache/upkeep.rs`, `src/cache/usage.rs` | `cargo test --locked --lib cache::` |
 | `src/cache/partial/tests.rs`, `src/cache/partial/hashing/tests.rs` | `cargo test --locked --lib cache::partial::` |
 | `src/cli/cache.rs`, the needs walk | `cargo test --locked --lib cli::cache::` |
-| `tests/cli/cache.rs`, `tests/cli/concurrent.rs`, `tests/cli/inputs.rs` | `cargo test --locked --test cli cache::`; `cargo test --locked --test cli concurrent::`; `cargo test --locked --test cli inputs::` |
+| `tests/cli/cache.rs`, `tests/cli/concurrent.rs`, `tests/cli/names.rs` | `cargo test --locked --test cli cache::`; `cargo test --locked --test cli concurrent::`; `cargo test --locked --test cli names::` |
 | `tests/cli/placing.rs`, `tests/cli/recovery.rs` | `cargo test --locked --test cli placing::`; `cargo test --locked --test cli recovery::` |
 
 ## how it works

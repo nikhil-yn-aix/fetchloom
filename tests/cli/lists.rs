@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use crate::support::{Result, Routes, Sandbox, file, json, md5_hex, sha256_hex, text};
+use crate::support::{Result, Routes, Sandbox, cold, file, json, md5_hex, sha256_hex, text};
 
 const IRIS: &[u8] = b"sepal,petal\n5.1,1.4\n";
 const TIPS: &[u8] = b"bill,tip\n16.99,1.01\n";
@@ -86,7 +86,7 @@ fn a_checksum_list_at_a_link_pins_every_file_it_lists() -> Result {
     assert_eq!(fs::read(work.join("data/data/iris.csv"))?, IRIS);
     assert_eq!(fs::read(work.join("data/data/sub/tips.csv"))?, TIPS);
 
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     sandbox.allow(&server.url);
     let asked = server.targets().len();
     let synced = sandbox

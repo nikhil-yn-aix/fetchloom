@@ -4,10 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::project::{IRIS, PATH};
 use crate::support::{
-    Result, Routes, Running, Sandbox, delete_folder, file, json, link_folder, look, ok, skipped,
-    text, wait_until, warned, warning,
+    IRIS, PATH, Result, Routes, Running, Sandbox, delete_folder, file, json, link_folder, look, ok,
+    skipped, text, wait_until, warned, warning,
 };
 
 const CLEAN: &[u8] = b"sepal,petal\n5.1,1.4\n";
@@ -1769,7 +1768,7 @@ fn a_changed_output_is_never_partly_healed() -> Result {
 #[test]
 fn a_branch_switch_between_two_pinned_runs_mixes_no_runs() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -1779,7 +1778,7 @@ fn a_branch_switch_between_two_pinned_runs_mixes_no_runs() -> Result {
     fs::write(folder.join("summary.txt"), b"v1\n")?;
     ok(&sandbox.run(&["add", "data/processed", "--as", "processed"])?)?;
     let git = |args: &[&str]| -> Result {
-        crate::merge::ok(&sandbox, args)?;
+        crate::support::git_ok(&sandbox, args)?;
         Ok(())
     };
     git(&["add", "-A"])?;
@@ -2976,7 +2975,7 @@ fn a_folder_that_changes_while_it_is_read_is_not_pinned() -> Result {
 #[test]
 fn audit_and_diff_say_what_an_output_is() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -2992,8 +2991,8 @@ fn audit_and_diff_say_what_an_output_is() -> Result {
     let audited = sandbox.run(&["audit"])?;
     let told = text(&audited.stdout)?;
     assert!(told.contains("Local processed · 2 of 2 files"), "{told}");
-    crate::merge::ok(&sandbox, &["add", "-A"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "pinned"])?;
+    crate::support::git_ok(&sandbox, &["add", "-A"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "pinned"])?;
     fs::rename(work.join("data/processed"), work.join("data/clean"))?;
     let moved = fs::read_to_string(work.join("data.toml"))?.replace("data/processed", "data/clean");
     fs::write(work.join("data.toml"), moved)?;
@@ -3018,15 +3017,15 @@ fn audit_and_diff_say_what_an_output_is() -> Result {
 #[test]
 fn force_never_deletes_what_git_tracks_in_an_outputs_folder() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
     fs::create_dir_all(work.join("src"))?;
     fs::write(work.join("src/main.py"), b"print(1)\n")?;
     fs::write(work.join("src/iris.csv"), b"mine\n")?;
-    crate::merge::ok(&sandbox, &["add", "src"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "code"])?;
+    crate::support::git_ok(&sandbox, &["add", "src"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "code"])?;
     fs::write(work.join("src/iris.csv"), b"mine, edited\n")?;
     fs::create_dir_all(work.join("tmpout"))?;
     fs::write(work.join("tmpout/iris.csv"), CLEAN)?;
@@ -3086,14 +3085,14 @@ fn force_never_deletes_what_git_tracks_in_an_outputs_folder() -> Result {
 #[test]
 fn a_file_git_tracks_that_force_keeps_leaves_the_data_not_ready() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
     fs::create_dir_all(work.join("results"))?;
     fs::write(work.join("results/a.csv"), b"v1\n")?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
     let clone = sandbox.folder("clone")?;
     for file in ["data.toml", "data.lock"] {
@@ -3148,14 +3147,14 @@ fn a_file_git_tracks_that_force_keeps_leaves_the_data_not_ready() -> Result {
 #[test]
 fn a_tracked_output_file_a_rerun_changed_is_never_offered_to_force() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
     fs::create_dir_all(work.join("results"))?;
     fs::write(work.join("results/table.csv"), b"v1\n")?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
     fs::write(work.join("results/table.csv"), b"rerun\n")?;
     let stays = "results/table.csv stays, as git tracks it, and `sync --force` never deletes or overwrites a file git tracks that a plain sync keeps";
@@ -3218,17 +3217,17 @@ fn a_tracked_output_file_a_rerun_changed_is_never_offered_to_force() -> Result {
 #[test]
 fn a_tracked_file_an_outputs_pin_lacks_stays_named() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
     fs::create_dir_all(work.join("results"))?;
     fs::write(work.join("results/table.csv"), b"v1\n")?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     ok(&sandbox.run(&["add", "results", "--as", "results"])?)?;
     fs::write(work.join("results/notes.md"), b"mine\n")?;
-    crate::merge::ok(&sandbox, &["add", "results/notes.md"])?;
+    crate::support::git_ok(&sandbox, &["add", "results/notes.md"])?;
     let stays = "results/notes.md stays, as git tracks it, and `sync --force` never deletes or overwrites a file git tracks that a plain sync keeps";
     let ways = "`fetchloom add ./results --as results` pins what it holds now, or make git's copy match data.lock";
     for (args, closing) in [
@@ -3257,7 +3256,7 @@ fn a_tracked_file_an_outputs_pin_lacks_stays_named() -> Result {
     assert_eq!(checked.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains(&format!("{stays}; {ways}")), "{stderr}");
     assert!(!stderr.contains("fetchloom sync --force"), "{stderr}");
-    crate::merge::ok(&sandbox, &["rm", "-qf", "results/notes.md"])?;
+    crate::support::git_ok(&sandbox, &["rm", "-qf", "results/notes.md"])?;
     ok(&sandbox.run(&["status", "--check"])?)?;
     Ok(())
 }
@@ -3269,7 +3268,7 @@ fn a_tracked_file_an_outputs_pin_lacks_stays_named() -> Result {
 #[test]
 fn force_updates_a_tracked_copy_sync_placed_as_a_plain_sync_does() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3282,8 +3281,8 @@ fn force_updates_a_tracked_copy_sync_placed_as_a_plain_sync_does() -> Result {
         fs::copy(author.join(file), work.join(file))?;
     }
     ok(&sandbox.run(&["sync"])?)?;
-    crate::merge::ok(&sandbox, &["add", "-f", "results/a.csv"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "track the output"])?;
+    crate::support::git_ok(&sandbox, &["add", "-f", "results/a.csv"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "track the output"])?;
     fs::write(author.join("results/a.csv"), b"v2\n")?;
     pin(&["add", "./results", "--as", "results", "--yes"])?;
     fs::copy(author.join("data.lock"), work.join("data.lock"))?;
@@ -3325,7 +3324,7 @@ fn force_updates_a_tracked_copy_sync_placed_as_a_plain_sync_does() -> Result {
 #[test]
 fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3339,12 +3338,12 @@ fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
         fs::copy(author.join(file), work.join(file))?;
     }
     // as a clone where git converts line ends has it: LF committed, CRLF checked out
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     fs::create_dir_all(work.join("results"))?;
     fs::write(work.join("results/a.csv"), b"a,b\r\n1,2\r\n")?;
     aged(&work.join("results/a.csv"))?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     let told = "results/a.csv differs from the pin only in its line ends, made CRLF by git's checkout; add `results/** -text` to the .gitattributes beside data.toml and commit it, then `git rm --cached -q -- results/a.csv` and `git checkout HEAD -- results/a.csv` write the bytes git keeps, which the pin holds";
     for (args, code) in [
         (&["status"][..], 0),
@@ -3377,10 +3376,10 @@ fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
     assert!(!mixed.contains("`at`"), "{mixed}");
     fs::remove_file(work.join("results/extra.csv"))?;
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
-    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
-    crate::merge::ok(&sandbox, &["rm", "--cached", "-q", "--", "results/a.csv"])?;
-    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/a.csv"])?;
+    crate::support::git_ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::support::git_ok(&sandbox, &["rm", "--cached", "-q", "--", "results/a.csv"])?;
+    crate::support::git_ok(&sandbox, &["checkout", "HEAD", "--", "results/a.csv"])?;
     assert_eq!(fs::read(work.join("results/a.csv"))?, b"a,b\n1,2\n");
     ok(&sandbox.run(&["status", "--check"])?)?;
     Ok(())
@@ -3393,7 +3392,7 @@ fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
 #[test]
 fn a_tracked_link_in_an_outputs_folder_is_never_read_for_its_line_ends() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3411,8 +3410,8 @@ fn a_tracked_link_in_an_outputs_folder_is_never_read_for_its_line_ends() -> Resu
     fs::write(&named, b"a,b\r\n1,2\r\n")?;
     fs::create_dir_all(work.join("results"))?;
     std::os::unix::fs::symlink(&named, work.join("results/a.csv"))?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     let output = sandbox.run(&["status"])?;
     let said = format!("{}{}", text(&output.stdout)?, text(&output.stderr)?);
     assert_eq!(output.status.code(), Some(0), "{said}");
@@ -3428,7 +3427,7 @@ fn a_tracked_link_in_an_outputs_folder_is_never_read_for_its_line_ends() -> Resu
 #[test]
 fn line_ends_are_told_with_one_git_run() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3446,15 +3445,15 @@ fn line_ends_are_told_with_one_git_run() -> Result {
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     fs::create_dir_all(work.join("results"))?;
     for name in ["a", "b", "c"] {
         let path = work.join(format!("results/{name}.csv"));
         fs::write(&path, format!("{name},b\r\n1,2\r\n"))?;
         aged(&path)?;
     }
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     let marks = sandbox.folder("marks")?;
     crate::untrusted::hostile_git_config(&work, &marks)?;
     let output = sandbox.command(&["-vv", "status"]).output()?;
@@ -3494,7 +3493,7 @@ fn line_ends_are_told_with_one_git_run() -> Result {
 fn line_ends_with_no_blob_to_read_run_no_git_batch() -> Result {
     for restaged in [false, true] {
         let sandbox = Sandbox::new()?;
-        if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+        if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
             return Ok(());
         }
         let work = sandbox.work();
@@ -3507,17 +3506,17 @@ fn line_ends_with_no_blob_to_read_run_no_git_batch() -> Result {
         for file in ["data.toml", "data.lock"] {
             fs::copy(author.join(file), work.join(file))?;
         }
-        crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+        crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
         let file = work.join("results/a.csv");
         fs::create_dir_all(work.join("results"))?;
         fs::write(&file, b"a,b\r\n1,2\r\n")?;
         aged(&file)?;
-        crate::merge::ok(&sandbox, &["add", "results"])?;
-        crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+        crate::support::git_ok(&sandbox, &["add", "results"])?;
+        crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
         if restaged {
             // another blob staged, then the pinned bytes back with CRLF, unstaged
             fs::write(&file, b"a,b\r\n9,9\r\n")?;
-            crate::merge::ok(&sandbox, &["add", "results"])?;
+            crate::support::git_ok(&sandbox, &["add", "results"])?;
             fs::write(&file, b"a,b\r\n1,2\r\n")?;
         } else {
             fs::write(&file, b"a,b\r\n7,7\r\n")?;
@@ -3560,7 +3559,7 @@ fn line_ends_with_no_blob_to_read_run_no_git_batch() -> Result {
 #[test]
 fn line_ends_are_told_file_by_file_beside_a_rerun() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3575,14 +3574,14 @@ fn line_ends_are_told_file_by_file_beside_a_rerun() -> Result {
         fs::copy(author.join(file), work.join(file))?;
     }
     // a clone where git converts line ends, and a rerun of b.csv
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     let results = work.join("results");
     fs::create_dir_all(&results)?;
     fs::write(results.join("a.csv"), b"a\r\n1\r\n")?;
     fs::write(results.join("b.csv"), b"b\r\n1\r\n")?;
     aged(&results.join("a.csv"))?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     fs::write(results.join("b.csv"), b"b\n2\n")?;
     let fix = "results/a.csv differs from the pin only in its line ends, made CRLF by git's checkout; add `results/** -text` to the .gitattributes beside data.toml and commit it, then `git rm --cached -q -- results/a.csv` and `git checkout HEAD -- results/a.csv` write the bytes git keeps, which the pin holds; after that, ";
     for (args, code, pin) in [
@@ -3626,10 +3625,10 @@ fn line_ends_are_told_file_by_file_beside_a_rerun() -> Result {
         assert!(rows.contains(row), "{rows}");
     }
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
-    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
-    crate::merge::ok(&sandbox, &["rm", "--cached", "-q", "--", "results/a.csv"])?;
-    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/a.csv"])?;
+    crate::support::git_ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::support::git_ok(&sandbox, &["rm", "--cached", "-q", "--", "results/a.csv"])?;
+    crate::support::git_ok(&sandbox, &["checkout", "HEAD", "--", "results/a.csv"])?;
     assert_eq!(fs::read(results.join("a.csv"))?, b"a\n1\n");
     ok(&sandbox.run(&["add", "./results", "--as", "results", "--yes"])?)?;
     let lock = fs::read_to_string(work.join("data.lock"))?;
@@ -3647,7 +3646,7 @@ fn line_ends_are_told_file_by_file_beside_a_rerun() -> Result {
 #[test]
 fn the_line_ends_fix_told_in_a_subfolder_starts_git_in_the_project() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3660,7 +3659,7 @@ fn the_line_ends_fix_told_in_a_subfolder_starts_git_in_the_project() -> Result {
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     let paper = work.join("paper");
     let (pinned, shadow) = (
         work.join("results/table1.csv"),
@@ -3671,13 +3670,13 @@ fn the_line_ends_fix_told_in_a_subfolder_starts_git_in_the_project() -> Result {
     fs::write(&pinned, b"a,b\r\n1,2\r\n")?;
     aged(&pinned)?;
     fs::write(&shadow, b"paper copy\n")?;
-    crate::merge::ok(&sandbox, &["add", "results", "paper"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results and paper"])?;
+    crate::support::git_ok(&sandbox, &["add", "results", "paper"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results and paper"])?;
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
-    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::support::git_ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
     fs::write(&shadow, b"staged edit\n")?;
-    crate::merge::ok(&sandbox, &["add", "paper/results/table1.csv"])?;
+    crate::support::git_ok(&sandbox, &["add", "paper/results/table1.csv"])?;
     fs::write(&shadow, b"edit not staged\n")?;
     let at_root = text(&sandbox.run(&["status"])?.stderr)?;
     assert!(
@@ -3698,13 +3697,13 @@ fn the_line_ends_fix_told_in_a_subfolder_starts_git_in_the_project() -> Result {
             continue;
         };
         let words: Vec<&str> = words.split(' ').collect();
-        let ran = crate::merge::git(&sandbox, &paper, &words)?.ok_or("git runs")?;
+        let ran = crate::support::git(&sandbox, &paper, &words)?.ok_or("git runs")?;
         if !ran.status.success() {
             failed.push(format!("{command}: {}", text(&ran.stderr)?));
         }
     }
     assert_eq!(fs::read(&shadow)?, b"edit not staged\n", "{failed:?}");
-    let staged = crate::merge::git(&sandbox, &work, &["show", ":paper/results/table1.csv"])?
+    let staged = crate::support::git(&sandbox, &work, &["show", ":paper/results/table1.csv"])?
         .ok_or("git runs")?;
     assert_eq!(text(&staged.stdout)?, "staged edit\n", "{failed:?}");
     assert_eq!(fs::read(&pinned)?, b"a,b\n1,2\n", "{failed:?}");
@@ -3732,7 +3731,7 @@ fn aged(path: &Path) -> Result {
 #[test]
 fn an_outputs_line_ends_git_kept_as_lf_are_told_with_their_fix() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3745,11 +3744,11 @@ fn an_outputs_line_ends_git_kept_as_lf_are_told_with_their_fix() -> Result {
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "false"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "false"])?;
     fs::create_dir_all(work.join("results"))?;
     fs::write(work.join("results/a.csv"), b"a,b\n1,2\n")?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     let checked = sandbox.run(&["status", "--check"])?;
     let stderr = text(&checked.stderr)?;
     assert_eq!(checked.status.code(), Some(1), "{stderr}");
@@ -3761,11 +3760,11 @@ fn an_outputs_line_ends_git_kept_as_lf_are_told_with_their_fix() -> Result {
     // the commit the fix names, made where the pinned bytes are, then the checkout a pull makes
     fs::write(work.join("results/a.csv"), b"a,b\r\n1,2\r\n")?;
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
-    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["add", "--renormalize", "--", "results/a.csv"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the pinned bytes"])?;
+    crate::support::git_ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::support::git_ok(&sandbox, &["add", "--renormalize", "--", "results/a.csv"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "keep the pinned bytes"])?;
     fs::remove_file(work.join("results/a.csv"))?;
-    crate::merge::ok(&sandbox, &["checkout", "--", "results"])?;
+    crate::support::git_ok(&sandbox, &["checkout", "--", "results"])?;
     assert_eq!(fs::read(work.join("results/a.csv"))?, b"a,b\r\n1,2\r\n");
     ok(&sandbox.run(&["status", "--check"])?)?;
     Ok(())
@@ -3778,7 +3777,7 @@ fn an_outputs_line_ends_git_kept_as_lf_are_told_with_their_fix() -> Result {
 #[test]
 fn line_ends_over_a_rerun_git_has_not_staged_offer_no_checkout() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3791,11 +3790,11 @@ fn line_ends_over_a_rerun_git_has_not_staged_offer_no_checkout() -> Result {
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     fs::create_dir_all(work.join("results"))?;
     fs::write(work.join("results/table1.csv"), b"a,b\r\n1,2\r\n")?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "the first run"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "the first run"])?;
     let rerun = b"a,b\r\n3,4\r\n";
     fs::write(work.join("results/table1.csv"), rerun)?;
     let told = "results/table1.csv differs from the pin only in its line ends, made CRLF by git's checkout, but git's staged or committed copy is not the pinned one, so no checkout brings the pin back; add `results/** -text` to the .gitattributes beside data.toml and commit it, then give it LF line ends";
@@ -3823,7 +3822,7 @@ fn line_ends_over_a_rerun_git_has_not_staged_offer_no_checkout() -> Result {
 #[test]
 fn a_rerun_staged_but_not_committed_is_never_checked_out_from_the_last_commit() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3836,14 +3835,14 @@ fn a_rerun_staged_but_not_committed_is_never_checked_out_from_the_last_commit() 
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     let table = work.join("results/table1.csv");
     fs::create_dir_all(work.join("results"))?;
     fs::write(&table, b"a,b\r\n1,2\r\n")?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "the first run"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "the first run"])?;
     fs::write(&table, b"a,b\r\n3,4\r\n")?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
     let stderr = text(&sandbox.run(&["status"])?.stderr)?;
     assert!(
         stderr.contains("results/table1.csv differs from the pin only in its line ends, made CRLF by git's checkout, but git's staged or committed copy is not the pinned one, so no checkout brings the pin back"),
@@ -3860,7 +3859,7 @@ fn a_rerun_staged_but_not_committed_is_never_checked_out_from_the_last_commit() 
 #[test]
 fn the_line_ends_checkout_leaves_out_a_file_git_staged_otherwise() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3874,14 +3873,14 @@ fn the_line_ends_checkout_leaves_out_a_file_git_staged_otherwise() -> Result {
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     let results = work.join("results");
     fs::create_dir_all(&results)?;
     fs::write(results.join("b.csv"), b"x\r\n")?;
     fs::write(results.join("table1.csv"), b"a,b\r\n1,2\r\n")?;
     aged(&results.join("b.csv"))?;
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "the first run"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "the first run"])?;
     let rerun = b"a,b\r\n3,4\r\n";
     fs::write(results.join("table1.csv"), rerun)?;
     let checked = sandbox.run(&["status", "--check"])?;
@@ -3892,10 +3891,10 @@ fn the_line_ends_checkout_leaves_out_a_file_git_staged_otherwise() -> Result {
         "{stderr}"
     );
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
-    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
-    crate::merge::ok(&sandbox, &["rm", "--cached", "-q", "--", "results/b.csv"])?;
-    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/b.csv"])?;
+    crate::support::git_ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::support::git_ok(&sandbox, &["rm", "--cached", "-q", "--", "results/b.csv"])?;
+    crate::support::git_ok(&sandbox, &["checkout", "HEAD", "--", "results/b.csv"])?;
     assert_eq!(fs::read(results.join("b.csv"))?, b"x\n");
     assert_eq!(fs::read(results.join("table1.csv"))?, rerun);
     let checked = sandbox.run(&["status", "--check"])?;
@@ -3909,7 +3908,7 @@ fn the_line_ends_checkout_leaves_out_a_file_git_staged_otherwise() -> Result {
 #[test]
 fn the_line_ends_checkout_names_only_the_pinned_files() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3922,7 +3921,7 @@ fn the_line_ends_checkout_names_only_the_pinned_files() -> Result {
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     let results = work.join("results");
     fs::create_dir_all(&results)?;
     fs::write(results.join("table1.csv"), b"a,b\r\n1,2\r\n")?;
@@ -3930,8 +3929,8 @@ fn the_line_ends_checkout_names_only_the_pinned_files() -> Result {
     fs::write(results.join(".DS_Store"), b"first")?;
     #[cfg(unix)]
     std::os::unix::fs::symlink("table1.csv", results.join("latest"))?;
-    crate::merge::ok(&sandbox, &["add", "-f", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "-f", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     fs::write(results.join(".DS_Store"), b"edited")?;
     #[cfg(unix)]
     {
@@ -3945,13 +3944,13 @@ fn the_line_ends_checkout_names_only_the_pinned_files() -> Result {
         "{stderr}"
     );
     fs::write(work.join(".gitattributes"), b"results/** -text\n")?;
-    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
-    crate::merge::ok(
+    crate::support::git_ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "keep the results' bytes"])?;
+    crate::support::git_ok(
         &sandbox,
         &["rm", "--cached", "-q", "--", "results/table1.csv"],
     )?;
-    crate::merge::ok(&sandbox, &["checkout", "HEAD", "--", "results/table1.csv"])?;
+    crate::support::git_ok(&sandbox, &["checkout", "HEAD", "--", "results/table1.csv"])?;
     assert_eq!(fs::read(results.join("table1.csv"))?, b"a,b\n1,2\n");
     assert_eq!(fs::read(results.join(".DS_Store"))?, b"edited");
     #[cfg(unix)]
@@ -3969,7 +3968,7 @@ fn the_line_ends_checkout_names_only_the_pinned_files() -> Result {
 #[test]
 fn the_told_attributes_line_keeps_just_the_outputs_folder() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -3983,14 +3982,14 @@ fn the_told_attributes_line_keeps_just_the_outputs_folder() -> Result {
     for file in ["data.toml", "data.lock"] {
         fs::copy(author.join(file), work.join(file))?;
     }
-    crate::merge::ok(&sandbox, &["config", "core.autocrlf", "true"])?;
+    crate::support::git_ok(&sandbox, &["config", "core.autocrlf", "true"])?;
     for folder in [at, "results/r 1"] {
         fs::create_dir_all(work.join(folder))?;
         fs::write(work.join(folder).join("a.csv"), b"a,b\r\n1,2\r\n")?;
         aged(&work.join(folder).join("a.csv"))?;
     }
-    crate::merge::ok(&sandbox, &["add", "results"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "results"])?;
+    crate::support::git_ok(&sandbox, &["add", "results"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "results"])?;
     let stderr = text(&sandbox.run(&["status"])?.stderr)?;
     assert!(
         stderr.contains("add `\"results/\\\\[run\\\\] 1/**\" -text` to the .gitattributes beside data.toml and commit it"),
@@ -4005,7 +4004,7 @@ fn the_told_attributes_line_keeps_just_the_outputs_folder() -> Result {
     let files = ["results/[run] 1/a.csv", "results/r 1/a.csv"];
     let mut args = vec!["check-attr", "text", "--"];
     args.extend(files);
-    let checked = crate::merge::git(&sandbox, &work, &args)?.ok_or("git runs")?;
+    let checked = crate::support::git(&sandbox, &work, &args)?.ok_or("git runs")?;
     assert_eq!(
         text(&checked.stdout)?,
         "results/[run] 1/a.csv: text: unset\nresults/r 1/a.csv: text: unspecified\n"
@@ -4017,14 +4016,14 @@ fn the_told_attributes_line_keeps_just_the_outputs_folder() -> Result {
     ] {
         assert!(stderr.contains(told), "{stderr}");
     }
-    crate::merge::ok(&sandbox, &["add", ".gitattributes"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "keep the run's bytes"])?;
+    crate::support::git_ok(&sandbox, &["add", ".gitattributes"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "keep the run's bytes"])?;
     let file = "results/[run] 1/a.csv";
-    crate::merge::ok(
+    crate::support::git_ok(
         &sandbox,
         &["--literal-pathspecs", "rm", "--cached", "-q", "--", file],
     )?;
-    crate::merge::ok(
+    crate::support::git_ok(
         &sandbox,
         &["--literal-pathspecs", "checkout", "HEAD", "--", file],
     )?;

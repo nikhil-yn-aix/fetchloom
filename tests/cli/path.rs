@@ -3,8 +3,10 @@
 
 use std::fs;
 
-use crate::project::{IRIS, PATH, added, clone};
-use crate::support::{Result, Sandbox, Server, delete, file, json, text, ways_left_out, zip_of};
+use crate::support::{
+    IRIS, PATH, Result, Sandbox, Server, added, clone, delete, file, json, text, ways_left_out,
+    zip_of,
+};
 
 #[test]
 fn path_prints_where_a_dataset_or_file_is() -> Result {

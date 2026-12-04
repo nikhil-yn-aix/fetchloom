@@ -51,7 +51,7 @@ UV_PROJECT_ENVIRONMENT="$FL_BENCH_VENV" UV_PYTHON_DOWNLOADS=never uv sync --proj
 python3 -m unittest discover -s bench -p 'test_*.py'
 ```
 
-Put `FL_BENCH_ROOT` on a local SSD, as a researcher's laptop or workstation has. The test filesystems are image files in it, so every fsync a tool makes inside them ends in an fsync of the image file, which waits on whatever else that disk has unwritten. On a cloud machine's network-attached OS disk, which also takes the machine's logs, caches and temporary files, fetchloom's cold sync of s3's 10,000 files took 228 s; with the lab on the same machine's local NVMe it takes 1.6 to 1.9 s. Setup refuses a disk that lsblk reports as rotational, or that its model or transport marks as network-attached, and says so when it cannot tell which disk holds the folder. `meta.json` records the disk under the lab and under each image, with its model, transport and whether it is rotational.
+Put `FL_BENCH_ROOT` on a local SSD, as a researcher's laptop or workstation has. The test filesystems are image files in it, so every fsync a tool makes inside them ends in an fsync of the image file, which waits on whatever else that disk has unwritten. On a network-attached disk that also takes the machine's logs, caches and temporary files, fetchloom's cold sync of s3's 10,000 files took 228 s; on a local SSD it takes 1.6 to 1.9 s. Setup refuses a disk that lsblk reports as rotational, or that its model or transport marks as network-attached, and says so when it cannot tell which disk holds the folder. `meta.json` records only whether the disk under the lab and under each image is solid-state, and whether the images sit on the lab's disk; no device name, model or transport. Setup keeps the full lsblk data in memory for its own check.
 
 Set `FL_BENCH_LAB_CHECKS=1` on the test command, as root inside a set-up lab, to check that switching network profiles leaves no earlier rate cap behind, that each capped link holds its queue limit, and that a run's cgroup counts every process it starts. Set `FL_BENCH_LIVE_CHECKS=1` on the test command, inside a set-up lab, to also check that the hugging face and kaggle wrappers reject deliberately wrong expected hashes, using tiny public files. `FL_BENCH_FETCHLOOM` names the binary they use, `/home/fl/bin/fetchloom` by default. CI runs the other checks on every pull request.
 
@@ -84,10 +84,10 @@ One full-size round of every case and tool, with no warmup round, and one live r
 
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --rounds 1 --no-warmup --control \
-  --profiles lan,home,poor,local --fs ext4 --cpus 12-23 --server-cpus 6-11 \
+  --profiles lan,home,poor,local --fs ext4 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/pilot/lab-ext4"
 python3 bench/run.py --fetchloom "$benchmark_binary" --rounds 1 --no-warmup --control \
-  --profiles lan --scenarios s5 --fs xfs --cpus 12-23 --server-cpus 6-11 \
+  --profiles lan --scenarios s5 --fs xfs --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/pilot/lab-xfs"
 python3 bench/live.py --fetchloom "$benchmark_binary" --rounds 1 \
   --out "$FL_BENCH_ROOT/results/pilot/live"
@@ -104,15 +104,15 @@ Give every run the pilot's comparators and `headline_rounds`, and the scale from
 
 ```sh
 python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators comparators.json --headline-rounds "$headline_rounds" \
-  --profiles lan,home,poor,local --fs ext4 --seed 1729 --cpus 12-23 --server-cpus 6-11 \
+  --profiles lan,home,poor,local --fs ext4 --seed 1729 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/full/lab-ext4"
 python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators comparators.json --headline-rounds "$headline_rounds" \
-  --profiles lan --scenarios s5 --fs xfs --seed 1729 --cpus 12-23 --server-cpus 6-11 \
+  --profiles lan --scenarios s5 --fs xfs --seed 1729 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/full/lab-xfs"
 python3 bench/live.py --fetchloom "$benchmark_binary" --services zenodo,huggingface,kaggle,awsopendata \
   --seed 1729 --out "$FL_BENCH_ROOT/results/full/live"
 python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators comparators.json --headline-rounds "$headline_rounds" \
-  --profiles lan --scenarios s3 --fs ext4 --seed 1729 --cpus 12-23 --server-cpus 6-11 \
+  --profiles lan --scenarios s3 --fs ext4 --seed 1729 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/full/lab-apart"
 ```
 
@@ -195,7 +195,7 @@ Then, as root, after sourcing the Rust toolchain environment:
 sudo env PATH="$PATH" \
   FL_BENCH_ROOT="$FL_BENCH_ROOT" FL_BENCH_VENV="$FL_BENCH_VENV" \
   python3 -B bench/island.py check --fetchloom "$benchmark_binary" \
-  --cpus 0-7 --build-cpus 8-23 --noise "$FL_BENCH_ROOT/results/noise.json" \
+  --cpus 0-7 --build-cpus 8-15 --noise "$FL_BENCH_ROOT/results/noise.json" \
   --worktree "$PWD" --target "$FL_BENCH_ROOT/island-target" \
   --out "$FL_BENCH_ROOT/results/island-check"
 ```
@@ -214,7 +214,7 @@ Rendering requires a matching `meta.json` beside every `runs.jsonl`; the offline
 
 Each case's table gives absolute seconds first, then sets every other tool's time over fetchloom's, round by round, with `ab.py`'s exact distribution-free interval for the median, the sign test's, from the ordered round-by-round ratios: for a comparator frozen in one of the nine headline cases (s1 and s2r at home and on the poor link, s5 on ext4, s7, s10 and s12 at home, and s14 on the poor link) a 99.444% interval, marked in its row, since those comparisons split a 5% error by bonferroni, or a higher level still when a case froze two comparators and the family grows to their real number. With 10 pairs that interval runs from the smallest ratio to the largest, so a verdict needs every round to agree, and with 15 from the second smallest to the second largest, so one round on the wrong side does not stop it; with too few pairs for its level (9 at 99.444%) there is none, never a narrower one. The control arm has a 95% interval from the same number of pairs. Every other row, a headline case's other tools included, describes and claims nothing, and shows a paired percentile bootstrap spread of its 5 rounds, marked as a spread, since 5 pairs fit no 95% interval; it is paired with fetchloom's first 5 rounds in a headline case. Only a headline case's frozen comparators get a verdict, never a tool chosen from the same data, and a headline case with none frozen gets none at all; every other row is marked descriptive, and a case outside the headline set only describes its fastest other tool that passed every run. A verdict needs at least 10 paired rounds: fetchloom faster when the interval's lower end is above 1.05, the other tool faster when its upper end is below 0.95, even when the whole interval sits inside 0.95 to 1.05, and inconclusive otherwise. The control arm is never a rival; on every link without loss it must pass every run, in the same rounds as fetchloom, with at least 10 pairs, and its 95% interval must sit inside 0.97 to 1.03, or the case gets no verdict, and the table withholds every tool's verdict in it. A case where fetchloom failed a run gets none either, nor does one where fetchloom did not run exactly the rounds its run's `meta.json` planned, so a run cut short publishes no verdicts, and a tool with a failed run shows `failed n of m` instead of a ratio. The verdict line gives the seconds first, then the ratio. A `hero-*` card repeats a headline verdict that is not inconclusive, its seconds above the ratio and its rival's flush policy beneath it; no other case has one. Quick output is marked as smoke data; do not publish it. The ignored `bench/results/` copy is an archive, never a measured workspace.
 
-`meta.json` records the machine, versions, seed, random orders, exact commands and package versions. Its `cases` list each case with its planned rounds, fetchloom's under `rounds` and every arm's under `arm_rounds`, before the case starts: the renderer reads a case's plan there and refuses a lab row of a case its own run does not list. `fetchloom_binary` records the supplied executable's resolved path, size and SHA-256; `repo_head` identifies the harness checkout, not a separately built product. Keep the supplied executable unchanged throughout a run. For a dispatcher executable the digest identifies the dispatcher; preserve the selected product binaries and their build provenance separately. Its inventories record missing native packages as `not installed` and a missing Python environment as `no python env`; neither stops a run that does not use them. `runs.jsonl` contains metrics, checker failures and exit statuses. Command logs retain errors; each row's `log` names its own, by a run id of one length. Every arm and tool runs in the same work folder, from its `project` folder, with its own cache at `cache/tool` there, so no arm's paths are longer than another's: past about 165 bytes, each path lookup costs more kernel time. s7 records both attempts and the second attempt's wall time. s7, s10, s12 and s14 record `body_bytes_ratio`, server body bytes / dataset size: the body bytes of the server's 200 and 206 answers for the dataset's files, across every attempt, over its size. It says what a tool asked for again; nginx cannot see packets the network sent twice.
+`meta.json` records the measured conditions: the pinned CPU threads, the link profiles, the disk kind, the architecture and the distribution's name and version. It never records the machine's CPU model, core count, memory, kernel release or device names, and the rendered page repeats none of them. It also records versions, seed, random orders, exact commands and package versions. Its `cases` list each case with its planned rounds, fetchloom's under `rounds` and every arm's under `arm_rounds`, before the case starts: the renderer reads a case's plan there and refuses a lab row of a case its own run does not list. `fetchloom_binary` records the supplied executable's size and SHA-256, not its path; `repo_head` identifies the harness checkout, not a separately built product. Keep the supplied executable unchanged throughout a run. For a dispatcher executable the digest identifies the dispatcher; preserve the selected product binaries and their build provenance separately. Its inventories record missing native packages as `not installed` and a missing Python environment as `no python env`; neither stops a run that does not use them. `runs.jsonl` contains metrics, checker failures and exit statuses. Command logs retain errors; each row's `log` names its own, by a run id of one length. Every arm and tool runs in the same work folder, from its `project` folder, with its own cache at `cache/tool` there, so no arm's paths are longer than another's: past about 165 bytes, each path lookup costs more kernel time. s7 records both attempts and the second attempt's wall time. s7, s10, s12 and s14 record `body_bytes_ratio`, server body bytes / dataset size: the body bytes of the server's 200 and 206 answers for the dataset's files, across every attempt, over its size. It says what a tool asked for again; nginx cannot see packets the network sent twice.
 
 ## What the lab changes on the machine
 
@@ -241,4 +241,4 @@ The second setup checks the lifecycle is repeatable. The package environment at 
 
 ## Add a client
 
-Add one class in `tools.py`, register it in `CLASSES`, and implement `version`, `supports`, `prepare`, `command` and `outputs`, and `offline` when the tool restores from a cache with no network. Put one-time native preparation in `fixtures.py`. Keep caches on the measured filesystem, do not time preparation, and return every required output with its expected SHA-256. Record all flags and use the client's documented workflow. Add focused tests in `test_bench.py`, then run the matching quick cases and render them before changing the design's comparison table.
+Add one class in `tools.py`, register it in `CLASSES`, and implement `version`, `supports`, `prepare`, `command` and `outputs`, and `offline` when the tool restores from a cache with no network. Put one-time native preparation in `fixtures.py`. Keep caches on the measured filesystem, do not time preparation, and return every required output with its expected SHA-256. Record all flags and use the client's documented workflow. Add focused tests in `test_tools.py`, then run the matching quick cases and render them before changing the design's comparison table.

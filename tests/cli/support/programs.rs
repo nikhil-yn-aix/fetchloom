@@ -1,9 +1,18 @@
-//! the program the tests run: the fetchloom binary.
+//! the programs the tests run: the fetchloom binary, and stand-ins for the tools it may find.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::paths::relocated;
+use super::{Result, paths::relocated};
+
+/// writes a program at `path` that runs `script` in sh, as a `credential_process` or the AWS CLI.
+#[cfg(unix)]
+pub(crate) fn program(path: &Path, script: &str) -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{script}\n"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
 
 /// the fetchloom binary cargo built for these tests.
 pub(crate) fn executable() -> &'static Path {

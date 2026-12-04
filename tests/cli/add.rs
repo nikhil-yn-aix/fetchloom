@@ -3,15 +3,12 @@
 
 use std::fs;
 
-use crate::project::{IRIS, PATH, added};
-#[cfg(unix)]
-use crate::project::{partial_bytes, told_a_stop};
-#[cfg(unix)]
-use crate::support::wait_until;
 use crate::support::{
-    Part, Result, Routes, Running, Sandbox, Server, delete_folder, file, json, ok, reply,
-    sha256_hex, text, warned, without_copy_warning,
+    IRIS, PATH, Part, Result, Routes, Running, Sandbox, Server, added, cold, delete_folder, file,
+    json, ok, reply, sha256_hex, text, warned, without_copy_warning,
 };
+#[cfg(unix)]
+use crate::support::{partial_bytes, told_a_stop, wait_until};
 
 /// an add in a fresh clone downloads and places only what it adds, as its help says: another
 /// dataset waits for a sync, and its link, which answers no more, never cancels the add.
@@ -20,7 +17,7 @@ fn an_add_in_a_fresh_clone_touches_only_what_it_adds() -> Result {
     let sandbox = Sandbox::new()?;
     let first = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &first)?;
-    let fresh = crate::project::clone(&sandbox, "fresh")?;
+    let fresh = crate::support::clone(&sandbox, "fresh")?;
     let second = Server::start("/files/tips.csv", vec![file(b"tip\n1\n", "\"t1\"")])?;
     sandbox.allow(&second.url);
     let output = sandbox
@@ -42,7 +39,7 @@ fn a_pin_data_toml_lost_waits_through_an_add_for_a_sync() -> Result {
     let sandbox = Sandbox::new()?;
     let first = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &first)?;
-    let fresh = crate::project::clone(&sandbox, "fresh")?;
+    let fresh = crate::support::clone(&sandbox, "fresh")?;
     fs::write(fresh.join("data.toml"), "")?;
     let second = Server::start("/files/tips.csv", vec![file(b"tip\n1\n", "\"t1\"")])?;
     sandbox.allow(&second.url);
@@ -1623,7 +1620,7 @@ fn a_private_link_typed_for_add_says_how_a_later_run_reaches_it() -> Result {
             "warning: a later run downloads from {origin}, a private address, only once allowed_origins lists it\n  help: {line}\n"
         )
     );
-    let (clone, cache) = crate::mirrors::cold(&sandbox, "clone")?;
+    let (clone, cache) = cold(&sandbox, "clone")?;
     let sync = |allowed: Option<&str>| {
         let mut command = sandbox.command_in(&clone, &["--json", "sync"]);
         command

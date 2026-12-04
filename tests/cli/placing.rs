@@ -105,6 +105,7 @@ fn clean_alias(sandbox: &Sandbox, server: &Server) -> Result {
     Ok(())
 }
 
+/// a file renamed in another case still matches its pin on a disk that treats the names as one.
 #[test]
 fn a_file_renamed_in_another_case_still_matches_its_pin() -> Result {
     let sandbox = Sandbox::new()?;
@@ -127,6 +128,7 @@ fn a_file_renamed_in_another_case_still_matches_its_pin() -> Result {
     Ok(())
 }
 
+/// `--force` restores the pinned bytes in a file renamed in another case.
 #[test]
 fn force_restores_pinned_bytes_in_a_file_renamed_in_another_case() -> Result {
     let sandbox = Sandbox::new()?;
@@ -172,6 +174,7 @@ fn a_name_in_another_unicode_form_still_matches_its_pin() -> Result {
     clean_alias(&sandbox, &server)
 }
 
+/// a data folder renamed in another case still matches, and `data_dir` takes the new spelling.
 #[test]
 fn a_data_folder_in_another_case_matches_and_data_dir_takes_its_spelling() -> Result {
     let sandbox = Sandbox::new()?;
@@ -329,6 +332,8 @@ fn a_respelled_file_is_yours_where_the_disk_tells_names_apart() -> Result {
     Ok(())
 }
 
+/// on a disk that keeps `Data` apart from `data`, two folders are two folders, never one aliased
+/// by name.
 #[cfg(unix)]
 #[test]
 fn distinct_inodes_do_not_alias() -> Result {
@@ -372,6 +377,8 @@ fn distinct_inodes_do_not_alias() -> Result {
     Ok(())
 }
 
+/// where case matters, the file with the exact name may be adopted and its case twin is the
+/// person's own.
 #[test]
 fn where_case_matters_the_exact_name_is_adoptable_and_its_case_twin_yours() -> Result {
     let sandbox = Sandbox::new()?;
@@ -638,6 +645,8 @@ fn a_sync_from_the_cache_looks_at_what_the_cache_lacks_once() -> Result {
     Ok(())
 }
 
+/// a remove keeps an edit made in the same clock tick as the placement, which the file's time
+/// alone would hide.
 #[test]
 fn removing_a_dataset_keeps_an_edit_a_coarse_clock_hides() -> Result {
     let sandbox = Sandbox::new()?;
@@ -663,6 +672,7 @@ fn removing_a_dataset_keeps_an_edit_a_coarse_clock_hides() -> Result {
     Ok(())
 }
 
+/// files a person edits while a download runs are kept, not replaced when it ends.
 #[test]
 fn files_edited_while_a_download_runs_are_kept() -> Result {
     let sandbox = Sandbox::new()?;
@@ -731,6 +741,8 @@ fn files_edited_while_a_download_runs_are_kept() -> Result {
     Ok(())
 }
 
+/// a sync with nothing to do writes no file, though a coarse clock may need one more sync to
+/// settle the state.
 #[test]
 fn a_sync_with_nothing_to_do_writes_nothing() -> Result {
     let sandbox = Sandbox::new()?;
@@ -936,6 +948,7 @@ fn add_settles_the_project_and_a_syncing_path_does_not() -> Result {
     Ok(())
 }
 
+/// a trace file records each step of a sync that has a file to put back.
 #[test]
 fn a_trace_shows_each_step_of_a_sync() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2860,6 +2873,8 @@ fn a_new_project_reseals_an_object_made_writable_through_a_link() -> Result {
     Ok(())
 }
 
+/// a later get whose archive would overwrite a file of the person's keeps the files an earlier
+/// get placed.
 #[test]
 fn a_later_get_conflict_preserves_earlier_files() -> Result {
     let sandbox = Sandbox::new()?;

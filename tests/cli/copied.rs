@@ -2,12 +2,13 @@
 //! folder's bytes, once checked, go back into the cache, so push and sync need no request.
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::project::{IRIS, PATH, added};
-use crate::support::{Result, Sandbox, Server, delete, edit, file, json, sha256_hex, text};
+use crate::support::{
+    IRIS, PATH, Result, Sandbox, Server, added, copy_tree, delete, edit, file, json, sha256_hex,
+    text,
+};
 
 /// iris with one byte changed: the size data.lock pins, other bytes.
 const EDITED: &[u8] = b"sepal_length,species\n5.2,setosa\n";
@@ -37,28 +38,6 @@ fn copied(sandbox: &Sandbox, name: &str) -> Result<(PathBuf, PathBuf)> {
     let folder = sandbox.folder(name)?;
     copy_tree(&sandbox.work(), &folder)?;
     Ok((folder, sandbox.folder(&format!("{name} cache"))?))
-}
-
-/// copies every file below `from` into `to`, keeping each file's modification time and
-/// read-only flag.
-pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-            continue;
-        }
-        let found = fs::metadata(entry.path())?;
-        fs::File::create(&target)?.write_all(&fs::read(entry.path())?)?;
-        fs::File::options()
-            .write(true)
-            .open(&target)?
-            .set_modified(found.modified()?)?;
-        fs::set_permissions(&target, found.permissions())?;
-    }
-    Ok(())
 }
 
 /// the bytes and modification time of the file at `path`.
@@ -480,7 +459,7 @@ fn status_of_a_copy_whose_cache_never_held_the_zip_calls_none_of_its_files_extra
 fn status_counts_a_zip_this_cache_lacks_among_the_downloads() -> Result {
     let sandbox = Sandbox::new()?;
     let _server = zipped(&sandbox, 1)?;
-    let fresh = crate::project::clone(&sandbox, "fresh")?;
+    let fresh = crate::support::clone(&sandbox, "fresh")?;
     let cache = sandbox.folder("fresh cache")?;
     let run = |args: &[&str]| {
         sandbox
@@ -1023,7 +1002,7 @@ fn a_copied_zip_beside_other_files_is_checked_in_place() -> Result {
 #[test]
 fn a_copied_decompressed_file_is_checked_in_place() -> Result {
     let sandbox = Sandbox::new()?;
-    let packed = crate::decompress::gz(b"read,1\n")?;
+    let packed = crate::support::gz(b"read,1\n")?;
     let server = Server::start("/files/reads.csv.gz", vec![file(&packed, "\"r1\"")])?;
     sandbox.allow(&server.url);
     let added = sandbox.run(&["add", &server.url, "--decompress"])?;

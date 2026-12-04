@@ -1,8 +1,6 @@
 //! fetchloom as a script or an agent runs it: no terminal anywhere.
 
-use crate::support::{Result, Running, Sandbox, Server, file, reply, text};
-
-const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
+use crate::support::{IRIS, Result, Running, Sandbox, Server, file, reply, text};
 
 #[test]
 fn no_command_waits_for_input_when_stdin_is_not_a_terminal() -> Result {
@@ -44,9 +42,11 @@ fn no_command_waits_for_input_when_stdin_is_not_a_terminal() -> Result {
     Ok(())
 }
 
+/// one ctrl-c ends `get -i -` while its link list is still open, as a stop at the person's
+/// request, with exit code 130 and no cache opened.
 #[cfg(target_os = "linux")]
 #[test]
-fn cli_output_ctrl_c_cancels_an_open_link_list() -> Result {
+fn ctrl_c_cancels_an_open_link_list() -> Result {
     use rustix::process::{Pid, Signal, kill_process};
     use std::io::Write as _;
     use std::process::Stdio;

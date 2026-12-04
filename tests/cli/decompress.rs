@@ -3,39 +3,16 @@
 //! archive limits the settings give, before a bomb fills a disk.
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use crate::support::{
-    Part, Result, Routes, Running, Sandbox, Server, file, held_mark, json, ok, reply, sha256_hex,
-    tar_of, text, tree_of, wait_until,
+    Part, Result, Routes, Running, Sandbox, Server, bz2, file, gz, held_mark, json, ok, reply,
+    sha256_hex, tar_of, text, tree_of, wait_until, work_names, xz, zst,
 };
 
 const CSV: &[u8] = b"sepal,petal\n5.1,1.4\n4.9,1.4\n";
 
 const KEEP_PACKED: &str = "keep the file packed with decompress = false on its dataset in data.toml, or add it without --decompress";
-
-pub(crate) fn gz(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(bytes)?;
-    Ok(encoder.finish()?)
-}
-
-pub(crate) fn bz2(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
-    encoder.write_all(bytes)?;
-    Ok(encoder.finish()?)
-}
-
-fn xz(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut encoder = liblzma::write::XzEncoder::new(Vec::new(), 6);
-    encoder.write_all(bytes)?;
-    Ok(encoder.finish()?)
-}
-
-fn zst(bytes: &[u8]) -> Result<Vec<u8>> {
-    Ok(zstd::encode_all(bytes, 3)?)
-}
 
 /// 1 GiB of zeros, through `bzip2 -9`: 785 bytes.
 fn bomb() -> Result<Vec<u8>> {
@@ -104,38 +81,6 @@ fn add_with_decompress_places_the_unpacked_file_and_pins_both() -> Result {
         "         Ok all pinned files are in place by size and time, nothing to do\n"
     );
     assert_eq!(server.requests().len(), 1);
-    Ok(())
-}
-
-/// each of gzip, bzip2, xz and zstd decompresses to the name without its ending.
-#[test]
-fn every_single_file_compression_decompresses() -> Result {
-    let sandbox = Sandbox::new()?;
-    let made = [
-        ("a.csv.gz", gz(CSV)?),
-        ("b.csv.bz2", bz2(CSV)?),
-        ("c.csv.xz", xz(CSV)?),
-        ("d.csv.zst", zst(CSV)?),
-    ];
-    let routes = Routes::start(
-        made.iter()
-            .map(|(name, bytes)| (format!("/files/{name}"), file(bytes, "\"c1\"")))
-            .collect(),
-    )?;
-    sandbox.allow(&routes.url);
-    let links: Vec<String> = made
-        .iter()
-        .map(|(name, _)| format!("{}/files/{name}", routes.url))
-        .collect();
-    let mut args = vec!["add", "--decompress"];
-    args.extend(links.iter().map(String::as_str));
-    ok(&sandbox.run(&args)?)?;
-    for (name, _) in &made {
-        let stem = &name[..1];
-        let folder = sandbox.work().join("data").join(stem);
-        assert_eq!(fs::read(folder.join(format!("{stem}.csv")))?, CSV, "{name}");
-        assert!(!folder.join(name).exists(), "{name}");
-    }
     Ok(())
 }
 
@@ -241,7 +186,7 @@ fn decompress_in_data_toml_switches_without_a_new_pin() -> Result {
 #[test]
 fn diff_names_a_change_of_decompress() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let packed = gz(CSV)?;
@@ -251,8 +196,8 @@ fn diff_names_a_change_of_decompress() -> Result {
     )?;
     sandbox.allow(&server.url);
     ok(&sandbox.run(&["add", &server.url])?)?;
-    crate::merge::ok(&sandbox, &["add", "-A"])?;
-    crate::merge::ok(&sandbox, &["commit", "-qm", "packed"])?;
+    crate::support::git_ok(&sandbox, &["add", "-A"])?;
+    crate::support::git_ok(&sandbox, &["commit", "-qm", "packed"])?;
     let manifest = sandbox.work().join("data.toml");
     let plain = fs::read_to_string(&manifest)?;
     fs::write(&manifest, format!("{plain}decompress = true\n"))?;
@@ -710,15 +655,6 @@ fn a_stopped_decompression_leaves_nothing_and_the_next_run_finishes() -> Result 
     Ok(())
 }
 
-/// the names in the work folder, sorted.
-fn work_names(sandbox: &Sandbox) -> Result<Vec<String>> {
-    let mut names = fs::read_dir(sandbox.work())?
-        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<Vec<String>>>()?;
-    names.sort();
-    Ok(names)
-}
-
 /// `get --decompress` puts what a single compressed file holds in the folder, under its name
 /// without the ending; the hint to pin it keeps `--decompress`, and a second run only asks whether
 /// the file changed.
@@ -760,16 +696,12 @@ fn get_decompresses_into_its_folder_and_a_rerun_moves_nothing() -> Result {
     Ok(())
 }
 
-/// several links get a folder each, each file decompressed by the decoder its bytes name.
+/// several links get a folder each, each file decompressed by the decoder its bytes name. the
+/// decoders themselves are covered beside the code.
 #[test]
-fn get_decompresses_every_single_file_compression() -> Result {
+fn get_decompresses_several_links_into_a_folder_each() -> Result {
     let sandbox = Sandbox::new()?;
-    let made = [
-        ("a.csv.gz", gz(CSV)?),
-        ("b.csv.bz2", bz2(CSV)?),
-        ("c.csv.xz", xz(CSV)?),
-        ("d.csv.zst", zst(CSV)?),
-    ];
+    let made = [("a.csv.bz2", bz2(CSV)?), ("b.csv.zst", zst(CSV)?)];
     let routes = Routes::start(
         made.iter()
             .map(|(name, bytes)| (format!("/files/{name}"), file(bytes, "\"c1\"")))

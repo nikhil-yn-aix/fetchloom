@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::support::{Result, Sandbox, command_help, text};
 
+/// `--version` prints the package version.
 #[test]
 fn version_prints_the_package_version() -> Result {
     let output = Sandbox::new()?.run(&["--version"])?;
@@ -208,6 +209,7 @@ fn short_help_shows_the_common_part_and_points_to_the_rest() -> Result {
     Ok(())
 }
 
+/// `--color` works in any place of the command line, for help as for any other output.
 #[test]
 fn help_follows_color_flags_anywhere() -> Result {
     let sandbox = Sandbox::new()?;
@@ -243,6 +245,7 @@ fn help_follows_color_flags_anywhere() -> Result {
     Ok(())
 }
 
+/// help is colored when `CLICOLOR_FORCE` asks for it, even into a pipe, and `NO_COLOR` still wins.
 #[test]
 fn help_follows_color_environment() -> Result {
     let sandbox = Sandbox::new()?;
@@ -317,6 +320,7 @@ fn welcome_and_concepts_follow_color_flags() -> Result {
     Ok(())
 }
 
+/// a palette recolors the output, and an entry that makes no sense only warns.
 #[test]
 fn a_palette_recolors_output_and_a_typo_only_warns() -> Result {
     let sandbox = Sandbox::new()?;
@@ -348,6 +352,7 @@ fn a_palette_recolors_output_and_a_typo_only_warns() -> Result {
     Ok(())
 }
 
+/// `help --json` describes every command in one call, for a script or an agent to read.
 #[test]
 fn help_json_teaches_every_command_in_one_call() -> Result {
     let sandbox = Sandbox::new()?;
@@ -391,6 +396,7 @@ fn help_json_teaches_every_command_in_one_call() -> Result {
     Ok(())
 }
 
+/// a mistyped command is guessed at in help, and the guess is never handed to a script as a fix.
 #[test]
 fn json_errors_carry_the_command_that_fixes_them() -> Result {
     let sandbox = Sandbox::new()?;
@@ -485,6 +491,7 @@ fn a_bare_run_prints_a_short_welcome_with_a_first_command() -> Result {
     Ok(())
 }
 
+/// the quick start in the readme matches what the welcome shows, bar its version line.
 #[test]
 fn the_readme_quick_start_is_the_first_run() -> Result {
     let readme = std::fs::read_to_string(crate::support::workspace().join("README.md"))?
@@ -660,6 +667,7 @@ fn usage_errors_say_what_is_wrong_and_where_help_is() -> Result {
     Ok(())
 }
 
+/// `-v` makes a usage error name its kind.
 #[test]
 fn a_usage_error_names_its_kind_with_verbose() -> Result {
     let verbose = Sandbox::new()?.run(&["-v", "sycn"])?;
@@ -698,6 +706,8 @@ fn color_marks_meaning_with_labels_and_stays_off_when_asked() -> Result {
     Ok(())
 }
 
+/// `--json` gives one document whatever the command line is, wrong or right, and wherever the
+/// flag stands.
 #[test]
 fn json_gets_one_document_whatever_the_command_line() -> Result {
     let sandbox = Sandbox::new()?;
@@ -874,9 +884,10 @@ fn a_typo_suggests_the_line_typed_with_one_word_fixed() -> Result {
     Ok(())
 }
 
+/// a path that is not unicode, as unix allows, still gets an error document and never a crash.
 #[cfg(unix)]
 #[test]
-fn cli_output_non_unicode_paths_return_error_documents() -> Result {
+fn a_path_that_is_not_unicode_gets_an_error_document() -> Result {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt as _;
 
@@ -934,9 +945,10 @@ fn cli_output_non_unicode_paths_return_error_documents() -> Result {
     Ok(())
 }
 
+/// answers and help written to a stdout with no room left end in an error, not in silence.
 #[cfg(target_os = "linux")]
 #[test]
-fn cli_output_full_stdout_is_an_error_for_answers_and_help() -> Result {
+fn a_full_stdout_is_an_error_for_answers_and_help() -> Result {
     let sandbox = Sandbox::new()?;
     for args in [
         &["--version"][..],

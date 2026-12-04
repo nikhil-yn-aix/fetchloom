@@ -4,9 +4,8 @@
 use std::fs;
 use std::process::Command;
 
-use crate::support::{Result, Routes, Sandbox, file, json, sha256_hex, text, zip_of};
+use crate::support::{IRIS, Result, Routes, Sandbox, file, json, sha256_hex, text, zip_of};
 
-const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
 const A: &[u8] = b"a\n";
 const C: &[u8] = b"c\n";
 

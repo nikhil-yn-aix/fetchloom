@@ -84,6 +84,8 @@ fn many_projects_are_counted_and_named_with_v() -> Result {
     Ok(())
 }
 
+/// a download that was sealed but could not be published into the cache is fetched again by the
+/// next run, whole, since nothing of it was kept.
 #[test]
 fn a_download_sealed_but_never_published_is_fetched_again() -> Result {
     let sandbox = Sandbox::new()?;
@@ -185,6 +187,8 @@ fn unreadable_objects_have_their_own_report() -> Result {
     Ok(())
 }
 
+/// a cache report names the problem with a changed object in words, with the color the person
+/// chose and without it.
 #[test]
 fn warnings_name_the_problem_with_or_without_color() -> Result {
     let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -350,7 +354,7 @@ fn a_partial_folder_the_group_cannot_write_is_told_with_its_fix() -> Result {
         return crate::support::skipped("unprivileged", "root ignores file permissions");
     }
     let sandbox = Sandbox::new()?;
-    if !crate::folders::shared_cache(&sandbox)? {
+    if !crate::support::shared_cache(&sandbox)? {
         return crate::support::skipped("permissions", "this disk keeps no setgid folder");
     }
     let server = Server::start("/iris.csv", vec![file(IRIS, "\"v1\"")])?;
@@ -593,6 +597,7 @@ fn verify_tells_a_changed_import_apart() -> Result {
     Ok(())
 }
 
+/// an empty file nothing uses is not reported as needed.
 #[test]
 fn an_unused_empty_file_is_not_reported_as_needed() -> Result {
     let sandbox = Sandbox::new()?;
@@ -717,6 +722,8 @@ fn a_project_copied_without_hardlinks_is_reported() -> Result {
     Ok(())
 }
 
+/// gc refuses to free anything when a project's registration, data.toml or data.lock cannot be
+/// read, since it could not tell what the project needs.
 #[test]
 fn gc_refuses_unreadable_project_records() -> Result {
     for broken in ["registration", "data.toml", "data.lock"] {
@@ -1333,6 +1340,7 @@ fn the_state_a_run_leaves_never_bars_the_default_cache() -> Result {
     Ok(())
 }
 
+/// verify reports an object folder it cannot list, as an unreadable path and an io error.
 #[test]
 fn verify_reports_unenumerable_object_folders() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1352,6 +1360,7 @@ fn verify_reports_unenumerable_object_folders() -> Result {
     Ok(())
 }
 
+/// verify keeps what it found damaged in its json, beside the failure.
 #[test]
 fn verify_keeps_damage_findings_in_json() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1408,6 +1417,8 @@ fn a_default_cache_folder_that_cannot_be_made_says_how_to_move_it() -> Result {
     Ok(())
 }
 
+/// gc keeps the files of a project whose records it cannot open, since permissions, not a
+/// missing project, stopped it.
 #[cfg(unix)]
 #[test]
 fn gc_keeps_projects_with_inaccessible_metadata() -> Result {
@@ -1454,6 +1465,7 @@ fn gc_keeps_projects_with_inaccessible_metadata() -> Result {
     Ok(())
 }
 
+/// a sync that cannot register its project for gc warns of it, in text and in json, and goes on.
 #[cfg(unix)]
 #[test]
 fn sync_warns_when_gc_registration_fails() -> Result {
@@ -1496,6 +1508,7 @@ fn sync_warns_when_gc_registration_fails() -> Result {
     Ok(())
 }
 
+/// verify stops at ctrl-c in the middle of hashing a large object.
 #[cfg(unix)]
 #[test]
 fn verify_handles_ctrl_c_during_a_large_hash() -> Result {
@@ -1636,6 +1649,8 @@ fn gc_reports_refused_removals_to_people_and_scripts() -> Result {
     Ok(())
 }
 
+/// gc forgets a project only when its data.toml is missing, and a plain report changes nothing,
+/// since the manifest may only be on an unplugged drive.
 #[test]
 fn gc_forgets_a_project_only_when_its_manifest_is_missing() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1668,6 +1683,8 @@ fn gc_forgets_a_project_only_when_its_manifest_is_missing() -> Result {
     Ok(())
 }
 
+/// when gc cannot remove a forgotten project's registration, it says so, with the counts of what
+/// it did free, in text and in json.
 #[cfg(unix)]
 #[test]
 fn gc_reports_failed_registration_removal_with_partial_counts() -> Result {
@@ -1840,24 +1857,28 @@ fn check_unreadable_change_marks(mode: Option<u32>) -> Result {
     Ok(())
 }
 
+/// a change mark folder that cannot be listed stops a sync before it places anything.
 #[cfg(unix)]
 #[test]
 fn unenumerable_change_marks_stop_sync_before_placing() -> Result {
     check_unreadable_change_marks(Some(0o111))
 }
 
+/// a change mark folder with no permissions at all stops a sync before it places anything.
 #[cfg(unix)]
 #[test]
 fn inaccessible_change_marks_stop_sync_before_placing() -> Result {
     check_unreadable_change_marks(Some(0o000))
 }
 
+/// a change mark that cannot be read stops a sync before it places anything.
 #[cfg(unix)]
 #[test]
 fn an_unreadable_change_mark_stops_sync_before_placing() -> Result {
     check_unreadable_change_marks(None)
 }
 
+/// a change mark that cannot be read stops a sync of a project that was already settled.
 #[cfg(unix)]
 #[test]
 fn unreadable_change_marks_stop_a_settled_sync() -> Result {
@@ -1886,6 +1907,7 @@ fn unreadable_change_marks_stop_a_settled_sync() -> Result {
     Ok(())
 }
 
+/// a download of a few bytes is cached whole and sealed read-only like any other.
 #[test]
 fn small_downloads_keep_their_bytes_and_sealing() -> Result {
     let sandbox = Sandbox::new()?;

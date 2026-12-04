@@ -5,10 +5,9 @@
 
 use std::fs;
 
-use crate::boundary::{iris_server, synced, with_iris};
-use crate::project::{IRIS, PATH};
+use crate::markers::{iris_server, synced, with_iris};
 use crate::support::{
-    Result, Routes, Sandbox, add_ok, delete, delete_folder, file, json, text, zip_of,
+    IRIS, PATH, Result, Routes, Sandbox, add_ok, delete, delete_folder, file, json, text, zip_of,
 };
 
 /// a fix made in place, as `sed -i` makes it, writing a new file under the old name: the sync
@@ -95,7 +94,7 @@ fn a_moved_data_folder_names_data_dir_once() -> Result {
 fn a_compressed_file_unpacked_by_hand_points_to_decompress() -> Result {
     let sandbox = Sandbox::new()?;
     let csv = b"gene,value\nbrca1,2.5\n";
-    let packed = crate::decompress::gz(csv)?;
+    let packed = crate::support::gz(csv)?;
     let server = Routes::start(vec![(
         "/files/visits.csv.gz".to_owned(),
         file(&packed, "\"g1\""),

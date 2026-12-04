@@ -757,7 +757,7 @@ fn a_private_github_folder_pins_at_the_api_and_the_key_goes_there_alone() -> Res
 
     let saved = sandbox.folder("saved")?;
     let login = &["auth", "login", "github", "--with-token", "--offline"];
-    ok(&crate::auth::with_stdin(
+    ok(&crate::support::with_stdin(
         sandbox.command_in(&saved, login),
         "ghp_another_key_that_cannot_read_it\n",
     )?)?;
@@ -1634,7 +1634,7 @@ fn a_folder_on_another_gitlab_server_asks_that_server_alone() -> Result {
         "--with-token",
     ]);
     login.env("FETCHLOOM_TEST_HOSTS", &routes.url);
-    ok(&crate::auth::with_stdin(
+    ok(&crate::support::with_stdin(
         login,
         "glpat-test-key-that-is-never-printed\n",
     )?)?;
@@ -2384,7 +2384,7 @@ fn a_foreign_record_stands_only_in_a_cache_this_user_alone_writes() -> Result {
     for shared in [false, true] {
         let sandbox = Sandbox::new()?;
         #[cfg(unix)]
-        if shared && !crate::folders::shared_cache(&sandbox)? {
+        if shared && !crate::support::shared_cache(&sandbox)? {
             continue;
         }
         #[cfg(not(unix))]

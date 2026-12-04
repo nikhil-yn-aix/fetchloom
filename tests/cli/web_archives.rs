@@ -4,9 +4,8 @@
 
 use std::fs;
 
-use crate::project::IRIS;
 use crate::support::{
-    Result, Routes, Sandbox, delete, file, json, object, reply, sha256_hex, text,
+    IRIS, Result, Routes, Sandbox, delete, file, json, object, reply, sha256_hex, text,
 };
 
 const LINK: &str = "https://data.example.org/files/iris.csv";
@@ -27,7 +26,7 @@ fn gone(sandbox: &Sandbox, routes: &Routes, link: &str, name: &str) -> Result<st
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
     let target = link.replacen("https://", "/", 1);
     routes.change(vec![(target, reply("404 Not Found", &[], b""))]);
-    crate::project::clone(sandbox, name)
+    crate::support::clone(sandbox, name)
 }
 
 /// where software heritage keeps the pinned bytes of iris.
@@ -77,7 +76,7 @@ fn a_gone_file_comes_back_from_software_heritage() -> Result {
         fs::read(one.join("data").join("iris").join("iris.csv"))?,
         IRIS
     );
-    let two = crate::project::clone(&sandbox, "two")?;
+    let two = crate::support::clone(&sandbox, "two")?;
     let document = json(&run(&two, &["--json", "sync"], "two cache")?)?;
     let warning = crate::support::warning(&document, "source.archived");
     assert!(

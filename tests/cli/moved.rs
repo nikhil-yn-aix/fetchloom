@@ -4,10 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::support::{Result, Sandbox, Server, file, json, reply, text};
-
-const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
-const PATH: &str = "/files/iris.csv";
+use crate::support::{IRIS, PATH, Result, Sandbox, Server, file, json, reply, text};
 
 /// a fresh clone whose data.lock records iris at a dead link: the server's first response serves
 /// `add`, the second answers the dead link and the third the link the source lists now.

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::support::{Fetchloom, Result, Sandbox, json, text};
+use crate::support::{Fetchloom, Result, Sandbox, json, kept_files, text};
 
 const PARTICIPANTS: &[u8] = b"participant_id\tsex\nsub-01\tF\n";
 pub(crate) const EMAIL: &str = "loader@lab-project.iam.gserviceaccount.com";
@@ -407,19 +407,6 @@ pub(crate) fn login(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
     Ok(folder)
 }
 
-/// every file below `folder`, with its path, for a search for secrets.
-pub(crate) fn kept_files(folder: &std::path::Path, found: &mut Vec<(String, Vec<u8>)>) -> Result {
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            kept_files(&path, found)?;
-        } else {
-            found.push((path.display().to_string(), fs::read(&path)?));
-        }
-    }
-    Ok(())
-}
-
 fn assert_no_secret(surfaces: &[(String, Vec<u8>)]) {
     let key_line = KEY.lines().nth(3).unwrap_or_default();
     for (name, bytes) in surfaces {
@@ -494,7 +481,7 @@ fn a_listed_private_bucket_is_read_with_application_default_credentials() -> Res
     let tools = sandbox.folder("tools")?;
     let ran = sandbox.folder("ran")?.join("gcloud");
     #[cfg(unix)]
-    crate::buckets::program(&tools.join("gcloud"), &format!(": > '{}'", ran.display()))?;
+    crate::support::program(&tools.join("gcloud"), &format!(": > '{}'", ran.display()))?;
     #[cfg(windows)]
     fs::write(
         tools.join("gcloud.cmd"),

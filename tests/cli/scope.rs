@@ -5,8 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
-use crate::project::clone;
-use crate::support::{Result, Sandbox, Server, delete, file, json, text};
+use crate::support::{Result, Sandbox, Server, clone, delete, file, json, text};
 
 const SMALL: &[u8] = b"s";
 const LARGE: &[u8] = b"l";
@@ -313,9 +312,9 @@ fn a_settled_named_sync_counts_only_its_datasets() -> Result {
     assert_eq!(unchanged(&["--json", "sync"])?, 3);
     #[cfg(unix)]
     if !rustix::process::geteuid().is_root() {
-        crate::project::writable(&sandbox.work(), false)?;
+        crate::support::tree_writable(&sandbox.work(), false)?;
         let read_only = unchanged(&["--json", "sync", "a"]);
-        crate::project::writable(&sandbox.work(), true)?;
+        crate::support::tree_writable(&sandbox.work(), true)?;
         assert_eq!(read_only?, 2);
     }
     Ok(())

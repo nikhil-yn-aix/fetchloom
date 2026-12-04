@@ -6,9 +6,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::caps::shown;
-use crate::mirrors::{IRIS, MEMBERS, cold, holds_the_project, project};
-use crate::support::{Result, Routes, Sandbox, edit, file, json, ok, reply, sha256_hex, text};
+use crate::support::{
+    MEMBERS, MIRROR_IRIS as IRIS, Result, Routes, Sandbox, cold, edit, file, holds_the_project,
+    json, ok, project, reply, sha256_hex, shown, text,
+};
 
 /// the names of the files below `folder` of the mirror at `root`, each checked to hash to its
 /// name, as a reader checks it.
@@ -364,7 +365,7 @@ fn a_push_into_a_folder_a_group_shares_lets_the_group_push_there() -> Result {
 #[test]
 fn a_push_into_its_own_project_is_warned_of_and_tells_teammates_nothing() -> Result {
     let sandbox = Sandbox::new()?;
-    if crate::merge::ok(&sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return crate::support::skipped("git", "git is not installed");
     }
     let _source = project(&sandbox)?;
@@ -386,7 +387,7 @@ fn a_push_into_its_own_project_is_warned_of_and_tells_teammates_nothing() -> Res
             (outside.as_path(), false),
         ] {
             if !told && to == outside {
-                crate::merge::git(&sandbox, &outside, &["init", "-q"])?;
+                crate::support::git(&sandbox, &outside, &["init", "-q"])?;
             }
             let push = sandbox.command(&["--yes", "push", "--to", &to.to_string_lossy()]);
             let Some(screen) = sandbox.on_a_terminal_running(&push)? else {

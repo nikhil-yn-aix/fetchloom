@@ -1,4 +1,5 @@
-//! a project's inputs: dataset names, members tables and file names.
+//! names a project takes in: dataset names, members tables and file names, and the ones a disk or a
+//! clone cannot hold.
 
 use std::fs;
 

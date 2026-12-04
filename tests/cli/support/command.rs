@@ -35,6 +35,11 @@ struct Streams {
     stderr: bool,
 }
 
+/// `command` run with `input` on stdin, as a person types it at a prompt.
+pub(crate) fn with_stdin(mut command: Fetchloom, input: &str) -> io::Result<Output> {
+    command.output_with(Some(input.as_bytes()))
+}
+
 impl Fetchloom {
     /// `command`, which writes its debug log to `log`.
     pub(crate) fn new(command: Command, log: Option<PathBuf>) -> Fetchloom {

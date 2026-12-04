@@ -4,12 +4,8 @@
 use std::process::Output;
 
 use crate::support::{
-    Fetchloom, Refusing, Result, Routes, Sandbox, Server, json, reply, text, workspace,
+    Refusing, Result, Routes, Sandbox, Server, json, reply, text, with_stdin, workspace,
 };
-
-pub(crate) fn with_stdin(mut command: Fetchloom, input: &str) -> Result<Output> {
-    Ok(command.output_with(Some(input.as_bytes()))?)
-}
 
 fn home(sandbox: &Sandbox) -> std::path::PathBuf {
     sandbox
@@ -1704,7 +1700,7 @@ fn aws_settings(sandbox: &Sandbox) -> Result<std::path::PathBuf> {
     #[cfg(unix)]
     for name in ["aws", "keys"] {
         let ran = sandbox.work().join("ran");
-        crate::buckets::program(&bin.join(name), &format!(": > '{}'", ran.display()))?;
+        crate::support::program(&bin.join(name), &format!(": > '{}'", ran.display()))?;
     }
     #[cfg(windows)]
     for name in ["aws.exe", "keys.exe"] {
@@ -1910,7 +1906,7 @@ fn az_settings(
     let bin = sandbox.folder("az-bin")?;
     let az = bin.join(if cfg!(windows) { "az.cmd" } else { "az" });
     #[cfg(unix)]
-    crate::buckets::program(
+    crate::support::program(
         &az,
         &format!(": > '{}'", sandbox.work().join("ran").display()),
     )?;

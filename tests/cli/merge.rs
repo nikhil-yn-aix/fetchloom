@@ -2,138 +2,12 @@
 //! the git this machine has.
 
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-use crate::support::{Result, Routes, Sandbox, Server, file, json, sha256_hex, skipped, text};
-
-/// git in `folder`, as a person with a name runs it, without the machine's git settings. none
-/// when git is not installed.
-pub(crate) fn git(sandbox: &Sandbox, folder: &Path, args: &[&str]) -> Result<Option<Output>> {
-    let home = sandbox.folder("home")?;
-    // git refuses a repository on a disk that records no owner, as FAT does, unless the person
-    // trusts it; fetchloom's git, run with this home too, then reads the base as theirs does
-    let config = home.join(".gitconfig");
-    if !config.exists() {
-        fs::write(&config, "[safe]\n\tdirectory = *\n")?;
-    }
-    let mut command = Command::new("git");
-    for name in git_variables() {
-        command.env_remove(name);
-    }
-    let identity = [
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@example.org",
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "init.defaultBranch=main",
-    ];
-    let output = command
-        .args(identity)
-        .args(args)
-        .current_dir(folder)
-        .env("HOME", home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output();
-    match output {
-        Ok(output) => Ok(Some(output)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            skipped("git", "git is not installed")?;
-            Ok(None)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// git in the work folder, which must succeed. none when git is not installed.
-pub(crate) fn ok(sandbox: &Sandbox, args: &[&str]) -> Result<Option<()>> {
-    let Some(output) = git(sandbox, &sandbox.work(), args)? else {
-        return Ok(None);
-    };
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        text(&output.stderr)?
-    );
-    Ok(Some(()))
-}
-
-/// the variables of whatever runs the tests that set up git, such as `GIT_DIR`, which git and
-/// fetchloom run without here, so git reads only what a test gives it.
-pub(crate) fn git_variables() -> impl Iterator<Item = std::ffi::OsString> {
-    std::env::vars_os()
-        .map(|(name, _)| name)
-        .filter(|name| name.to_string_lossy().starts_with("GIT_"))
-}
-
-/// fetchloom in the work folder, where git was given no settings of the machine's.
-fn run(sandbox: &Sandbox, args: &[&str]) -> Result<Output> {
-    let mut command = sandbox.command(args);
-    for name in git_variables() {
-        command.env_remove(name);
-    }
-    Ok(command.output()?)
-}
-
-fn succeeded(output: &Output) -> Result {
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
-    Ok(())
-}
-
-/// a repository whose main branch added alpha and whose branch theirs added beta, both beside
-/// core, merged in `style` until git stopped at the conflicts. none without git.
-pub(crate) fn two_additions(sandbox: &Sandbox, routes: &Routes, style: &str) -> Result<Option<()>> {
-    let add = |name: &str| -> Result {
-        succeeded(&run(
-            sandbox,
-            &["add", &format!("{}/{name}.csv", routes.url)],
-        )?)
-    };
-    if ok(sandbox, &["init", "-q"])?.is_none() {
-        return Ok(None);
-    }
-    add("core")?;
-    ok(sandbox, &["add", "."])?;
-    ok(sandbox, &["commit", "-qm", "core"])?;
-    ok(sandbox, &["checkout", "-qb", "theirs"])?;
-    add("beta")?;
-    ok(sandbox, &["commit", "-qam", "beta"])?;
-    ok(sandbox, &["checkout", "-q", "main"])?;
-    add("alpha")?;
-    ok(sandbox, &["commit", "-qam", "alpha"])?;
-    let merged = git(
-        sandbox,
-        &sandbox.work(),
-        &[
-            "-c",
-            &format!("merge.conflictStyle={style}"),
-            "merge",
-            "-q",
-            "theirs",
-        ],
-    )?
-    .ok_or("git went away")?;
-    assert!(
-        !merged.status.success(),
-        "git merged both additions by itself"
-    );
-    for name in ["data.toml", "data.lock"] {
-        let conflicted = fs::read_to_string(sandbox.work().join(name))?;
-        assert!(conflicted.contains("<<<<<<< HEAD"), "{conflicted}");
-    }
-    Ok(Some(()))
-}
-
-pub(crate) fn three_files() -> Result<Routes> {
-    Routes::start(
-        ["alpha", "beta", "core"]
-            .map(|name| (format!("/{name}.csv"), file(name.as_bytes(), "\"1\"")))
-            .into(),
-    )
-}
+use crate::support::{
+    Result, Sandbox, Server, file, git, git_ok, git_variables, json, ok,
+    run_without_git_settings as run, sha256_hex, text, three_files, two_additions,
+};
 
 /// what one branch's data.lock says of `name`: its table, from its name to the next.
 fn table(lock: &str, name: &str) -> Result<String> {
@@ -161,7 +35,7 @@ fn lock_merges_independent_additions_offline() -> Result {
     let asked = routes.requests().len();
     let conflicted = fs::read_to_string(sandbox.work().join("data.toml"))?;
     let previewed = run(&sandbox, &["lock", "--dry-run"])?;
-    succeeded(&previewed)?;
+    ok(&previewed)?;
     assert!(
         text(&previewed.stderr)?.contains(
             "Would merge data.toml and data.lock · alpha from ours, beta from theirs, 1 the same"
@@ -175,7 +49,7 @@ fn lock_merges_independent_additions_offline() -> Result {
         "a dry run writes nothing"
     );
     let output = run(&sandbox, &["--json", "lock"])?;
-    succeeded(&output)?;
+    ok(&output)?;
     let merge = &json(&output)?["result"]["merge"];
     assert_eq!(merge["from_ours"], serde_json::json!(["alpha"]));
     assert_eq!(merge["from_theirs"], serde_json::json!(["beta"]));
@@ -197,8 +71,8 @@ fn lock_merges_independent_additions_offline() -> Result {
         table(&lock, "beta")?,
         table(&text(&theirs.stdout)?, "beta")?
     );
-    succeeded(&run(&sandbox, &["lock", "--check"])?)?;
-    succeeded(&run(&sandbox, &["--offline", "sync"])?)?;
+    ok(&run(&sandbox, &["lock", "--check"])?)?;
+    ok(&run(&sandbox, &["--offline", "sync"])?)?;
     assert_eq!(
         fs::read(sandbox.work().join("data/beta/beta.csv"))?,
         b"beta"
@@ -251,7 +125,7 @@ fn lock_reads_the_merge_base_from_git_or_asks_for_choices() -> Result {
         "{error}"
     );
     assert_eq!(metadata(&sandbox)?, conflicted, "nothing is written");
-    succeeded(&without_git(&[
+    ok(&without_git(&[
         "lock", "--ours", "alpha", "--theirs", "beta",
     ])?)?;
     let chosen = metadata(&sandbox)?;
@@ -264,7 +138,7 @@ fn lock_reads_the_merge_base_from_git_or_asks_for_choices() -> Result {
     }
     abandon(&sandbox)?;
     stopped(&sandbox, &["merge", "-q", "theirs"])?;
-    succeeded(&run(&sandbox, &["lock"])?)?;
+    ok(&run(&sandbox, &["lock"])?)?;
     assert_eq!(metadata(&sandbox)?, chosen);
     Ok(())
 }
@@ -282,18 +156,18 @@ fn lock_stops_on_competing_upgrades_and_takes_the_side_a_person_names() -> Resul
         ],
     )?;
     sandbox.allow(&server.url);
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    succeeded(&run(&sandbox, &["add", &server.url])?)?;
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "version"])?;
-    ok(&sandbox, &["checkout", "-qb", "theirs"])?;
-    succeeded(&run(&sandbox, &["lock", "--upgrade"])?)?;
-    ok(&sandbox, &["commit", "-qam", "right"])?;
-    ok(&sandbox, &["checkout", "-q", "main"])?;
-    succeeded(&run(&sandbox, &["lock", "--upgrade"])?)?;
-    ok(&sandbox, &["commit", "-qam", "left"])?;
+    ok(&run(&sandbox, &["add", &server.url])?)?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "version"])?;
+    git_ok(&sandbox, &["checkout", "-qb", "theirs"])?;
+    ok(&run(&sandbox, &["lock", "--upgrade"])?)?;
+    git_ok(&sandbox, &["commit", "-qam", "right"])?;
+    git_ok(&sandbox, &["checkout", "-q", "main"])?;
+    ok(&run(&sandbox, &["lock", "--upgrade"])?)?;
+    git_ok(&sandbox, &["commit", "-qam", "left"])?;
     let merged = git(&sandbox, &sandbox.work(), &["merge", "-q", "theirs"])?.ok_or("no git")?;
     assert!(!merged.status.success());
     let conflicted = fs::read_to_string(sandbox.work().join("data.lock"))?;
@@ -339,7 +213,7 @@ fn lock_stops_on_competing_upgrades_and_takes_the_side_a_person_names() -> Resul
         conflicted
     );
 
-    succeeded(&run(&sandbox, &["lock", "--theirs", "version"])?)?;
+    ok(&run(&sandbox, &["lock", "--theirs", "version"])?)?;
     let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
     assert!(lock.contains(&sha256_hex(b"3,right\n")), "{lock}");
     assert_eq!(server.requests().len(), asked, "a merge asks no server");
@@ -359,21 +233,21 @@ fn lock_merges_datasets_listed_in_parts() -> Result {
         }
         Ok(command.env("FETCHLOOM_TEST_INLINE", "0").output()?)
     };
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    let add = |name: &str| succeeded(&listed(&["add", &format!("{}/{name}.csv", routes.url)])?);
+    let add = |name: &str| ok(&listed(&["add", &format!("{}/{name}.csv", routes.url)])?);
     add("core")?;
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "core"])?;
-    ok(&sandbox, &["checkout", "-qb", "theirs"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "core"])?;
+    git_ok(&sandbox, &["checkout", "-qb", "theirs"])?;
     add("beta")?;
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "beta"])?;
-    ok(&sandbox, &["checkout", "-q", "main"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "beta"])?;
+    git_ok(&sandbox, &["checkout", "-q", "main"])?;
     add("alpha")?;
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "alpha"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "alpha"])?;
     let merged = git(
         &sandbox,
         &sandbox.work(),
@@ -381,11 +255,11 @@ fn lock_merges_datasets_listed_in_parts() -> Result {
     )?
     .ok_or("no git")?;
     assert!(!merged.status.success());
-    succeeded(&listed(&["lock"])?)?;
+    ok(&listed(&["lock"])?)?;
     let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
     assert_eq!(lock.matches("files_in = [").count(), 3, "{lock}");
-    succeeded(&listed(&["lock", "--check"])?)?;
-    succeeded(&listed(&["--offline", "sync"])?)?;
+    ok(&listed(&["lock", "--check"])?)?;
+    ok(&listed(&["--offline", "sync"])?)?;
     assert_eq!(
         fs::read(sandbox.work().join("data/beta/beta.csv"))?,
         b"beta"
@@ -397,7 +271,7 @@ fn lock_merges_datasets_listed_in_parts() -> Result {
 fn choices_need_a_merge_and_conflict_lines_in_git_order() -> Result {
     let sandbox = Sandbox::new()?;
     let routes = three_files()?;
-    succeeded(&run(
+    ok(&run(
         &sandbox,
         &["add", &format!("{}/core.csv", routes.url)],
     )?)?;
@@ -438,25 +312,25 @@ fn lock_reads_the_base_around_lines_zdiff3_moved_out_of_a_conflict() -> Result {
         fs::write(sandbox.folder(folder)?.join(name), bytes)?;
     }
     let add = |folder: &str, name: &str| -> Result {
-        succeeded(&run(
+        ok(&run(
             &sandbox,
             &["add", &format!("../{folder}"), "--as", name],
         )?)
     };
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     add("kappa", "kappa")?;
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "kappa"])?;
-    ok(&sandbox, &["checkout", "-qb", "theirs"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "kappa"])?;
+    git_ok(&sandbox, &["checkout", "-qb", "theirs"])?;
     add("beta", "beta")?;
     add("their-labels", "labels")?;
-    ok(&sandbox, &["commit", "-qam", "beta"])?;
-    ok(&sandbox, &["checkout", "-q", "main"])?;
+    git_ok(&sandbox, &["commit", "-qam", "beta"])?;
+    git_ok(&sandbox, &["checkout", "-q", "main"])?;
     add("alpha", "alpha")?;
     add("ours-labels", "labels")?;
-    ok(&sandbox, &["commit", "-qam", "alpha"])?;
+    git_ok(&sandbox, &["commit", "-qam", "alpha"])?;
     let merged = git(
         &sandbox,
         &sandbox.work(),
@@ -477,7 +351,7 @@ fn lock_reads_the_base_around_lines_zdiff3_moved_out_of_a_conflict() -> Result {
     assert_eq!(merge["conflicts"], serde_json::json!(["labels"]));
     assert_eq!(merge["from_ours"], serde_json::json!(["alpha"]));
     assert_eq!(merge["from_theirs"], serde_json::json!(["beta"]));
-    succeeded(&run(&sandbox, &["lock", "--theirs", "labels"])?)?;
+    ok(&run(&sandbox, &["lock", "--theirs", "labels"])?)?;
     let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
     assert!(lock.contains(&sha256_hex(b"wolf")), "{lock}");
     Ok(())
@@ -496,8 +370,8 @@ fn abandon(sandbox: &Sandbox) -> Result {
         // only one of them is under way
         git(sandbox, &sandbox.work(), &args)?;
     }
-    ok(sandbox, &["reset", "-q", "--hard"])?;
-    ok(sandbox, &["clean", "-qfd", "--", "data.lock.d"])?;
+    git_ok(sandbox, &["reset", "-q", "--hard"])?;
+    git_ok(sandbox, &["clean", "-qfd", "--", "data.lock.d"])?;
     Ok(())
 }
 
@@ -529,14 +403,14 @@ fn removal_meets_a_new_pin(
     if git(sandbox, &sandbox.work(), &["init", "-q"])?.is_none() {
         return Ok(None);
     }
-    ok(sandbox, &["add", "."])?;
-    ok(sandbox, &["commit", "-qm", "base"])?;
-    ok(sandbox, &["checkout", "-qb", "removed"])?;
-    succeeded(&run(sandbox, &["remove", name, "--yes"])?)?;
-    ok(sandbox, &["commit", "-qam", "remove it"])?;
-    ok(sandbox, &["checkout", "-qb", "kept", "main"])?;
+    git_ok(sandbox, &["add", "."])?;
+    git_ok(sandbox, &["commit", "-qm", "base"])?;
+    git_ok(sandbox, &["checkout", "-qb", "removed"])?;
+    ok(&run(sandbox, &["remove", name, "--yes"])?)?;
+    git_ok(sandbox, &["commit", "-qam", "remove it"])?;
+    git_ok(sandbox, &["checkout", "-qb", "kept", "main"])?;
     change()?;
-    ok(sandbox, &["commit", "-qam", "pin other files for it"])?;
+    git_ok(sandbox, &["commit", "-qam", "pin other files for it"])?;
     let kept = (
         shown(sandbox, "kept:data.toml")?,
         shown(sandbox, "kept:data.lock")?,
@@ -551,7 +425,7 @@ fn removal_meets_a_new_pin(
         } else {
             "ours"
         };
-        ok(sandbox, &["checkout", "-q", on])?;
+        git_ok(sandbox, &["checkout", "-q", on])?;
         stopped(sandbox, meeting)?;
         let conflicted = metadata(sandbox)?;
         assert!(
@@ -600,7 +474,7 @@ fn removal_meets_a_new_pin(
             sandbox,
             &["--json", "lock", &format!("--{kept_side}"), name],
         )?;
-        succeeded(&chosen)?;
+        ok(&chosen)?;
         let merge = &json(&chosen)?["result"]["merge"];
         assert_eq!(
             merge[format!("from_{kept_side}")],
@@ -612,7 +486,7 @@ fn removal_meets_a_new_pin(
             kept,
             "{meeting:?}: the kept side's entry, all of it, and its pin"
         );
-        succeeded(&run(sandbox, &["lock", "--check"])?)?;
+        ok(&run(sandbox, &["lock", "--check"])?)?;
         abandon(sandbox)?;
 
         stopped(sandbox, meeting)?;
@@ -620,7 +494,7 @@ fn removal_meets_a_new_pin(
             sandbox,
             &["--json", "lock", &format!("--{removal_side}"), name],
         )?;
-        succeeded(&chosen)?;
+        ok(&chosen)?;
         let merge = &json(&chosen)?["result"]["merge"];
         assert_eq!(merge["removed"], serde_json::json!([name]), "{meeting:?}");
         assert_eq!(metadata(sandbox)?, removed, "{meeting:?}");
@@ -657,7 +531,7 @@ fn lock_asks_before_a_removal_drops_a_reimported_pin() -> Result {
         fs::write(sandbox.folder(folder)?.join("l.txt"), bytes)?;
     }
     let add = |folder: &str, name: &str| -> Result {
-        succeeded(&run(
+        ok(&run(
             &sandbox,
             &["add", &format!("../{folder}"), "--as", name],
         )?)
@@ -665,7 +539,7 @@ fn lock_asks_before_a_removal_drops_a_reimported_pin() -> Result {
     add("base", "kappa")?;
     add("cats", "labels")?;
     let reimport = || -> Result {
-        succeeded(&run(&sandbox, &["remove", "labels", "--yes"])?)?;
+        ok(&run(&sandbox, &["remove", "labels", "--yes"])?)?;
         add("wolves", "labels")
     };
     let zdiff3 = ["-c", "merge.conflictStyle=zdiff3", "merge", "-q", "kept"];
@@ -678,10 +552,10 @@ fn lock_asks_before_a_removal_drops_a_reimported_pin() -> Result {
         return Ok(());
     }
     // the bytes the kept pin names are the ones a sync places
-    ok(&sandbox, &["checkout", "-q", "removed"])?;
+    git_ok(&sandbox, &["checkout", "-q", "removed"])?;
     stopped(&sandbox, &zdiff3)?;
-    succeeded(&run(&sandbox, &["lock", "--theirs", "labels"])?)?;
-    succeeded(&run(&sandbox, &["--offline", "sync"])?)?;
+    ok(&run(&sandbox, &["lock", "--theirs", "labels"])?)?;
+    ok(&run(&sandbox, &["--offline", "sync"])?)?;
     assert_eq!(fs::read(sandbox.work().join("data/labels/l.txt"))?, b"wolf");
     Ok(())
 }
@@ -697,15 +571,15 @@ fn lock_asks_before_a_removal_drops_an_upgraded_pin() -> Result {
     )?;
     sandbox.allow(&server.url);
     fs::write(sandbox.folder("base")?.join("k.csv"), "k")?;
-    succeeded(&run(&sandbox, &["add", "../base", "--as", "kappa"])?)?;
-    succeeded(&run(&sandbox, &["add", &server.url, "--as", "series"])?)?;
+    ok(&run(&sandbox, &["add", "../base", "--as", "kappa"])?)?;
+    ok(&run(&sandbox, &["add", &server.url, "--as", "series"])?)?;
     let manifest = sandbox.work().join("data.toml");
     let text = fs::read_to_string(&manifest)?.replace(
         "[datasets.series]\n",
         "# the series the paper reads\n[datasets.series]\n",
     );
     fs::write(&manifest, format!("{text}path = \"tables\"\n"))?;
-    let upgrade = || succeeded(&run(&sandbox, &["lock", "--upgrade", "series"])?);
+    let upgrade = || ok(&run(&sandbox, &["lock", "--upgrade", "series"])?);
     let diff3 = ["-c", "merge.conflictStyle=diff3", "merge", "-q", "removed"];
     let meetings: [(&str, &[&str], &str); 2] = [
         ("removed", &["merge", "-q", "kept"], "theirs"),
@@ -739,17 +613,17 @@ fn upgraded_on_b(sandbox: &Sandbox, server: &Server) -> Result<Option<()>> {
     if git(sandbox, &sandbox.work(), &["init", "-q"])?.is_none() {
         return Ok(None);
     }
-    succeeded(&run_listed(
+    ok(&run_listed(
         sandbox,
         &["add", &server.url, "--as", "a-src"],
     )?)?;
-    ok(sandbox, &["add", "."])?;
-    ok(sandbox, &["commit", "-qm", "a-src"])?;
-    ok(sandbox, &["checkout", "-qb", "b"])?;
-    succeeded(&run_listed(sandbox, &["lock", "--upgrade", "a-src"])?)?;
-    ok(sandbox, &["add", "-A"])?;
-    ok(sandbox, &["commit", "-qm", "upgrade a-src"])?;
-    ok(sandbox, &["checkout", "-qb", "a", "main"])?;
+    git_ok(sandbox, &["add", "."])?;
+    git_ok(sandbox, &["commit", "-qm", "a-src"])?;
+    git_ok(sandbox, &["checkout", "-qb", "b"])?;
+    ok(&run_listed(sandbox, &["lock", "--upgrade", "a-src"])?)?;
+    git_ok(sandbox, &["add", "-A"])?;
+    git_ok(sandbox, &["commit", "-qm", "upgrade a-src"])?;
+    git_ok(sandbox, &["checkout", "-qb", "a", "main"])?;
     Ok(Some(()))
 }
 
@@ -775,12 +649,12 @@ fn lock_merges_an_upgrade_beside_a_new_dataset_by_itself() -> Result {
     if upgraded_on_b(&sandbox, &input)?.is_none() {
         return Ok(());
     }
-    succeeded(&run_listed(
+    ok(&run_listed(
         &sandbox,
         &["add", &extra.url, "--as", "c-new"],
     )?)?;
-    ok(&sandbox, &["add", "-A"])?;
-    ok(&sandbox, &["commit", "-qm", "add c-new"])?;
+    git_ok(&sandbox, &["add", "-A"])?;
+    git_ok(&sandbox, &["commit", "-qm", "add c-new"])?;
     let (a, b) = (
         shown(&sandbox, "a:data.lock")?,
         shown(&sandbox, "b:data.lock")?,
@@ -794,7 +668,7 @@ fn lock_merges_an_upgrade_beside_a_new_dataset_by_itself() -> Result {
     ];
     for (on, meeting, a_side) in meetings {
         let b_side = if a_side == "ours" { "theirs" } else { "ours" };
-        ok(&sandbox, &["checkout", "-q", on])?;
+        git_ok(&sandbox, &["checkout", "-q", on])?;
         stopped(&sandbox, meeting)?;
         let output = run_listed(&sandbox, &["--json", "lock"])?;
         assert_eq!(
@@ -816,7 +690,7 @@ fn lock_merges_an_upgrade_beside_a_new_dataset_by_itself() -> Result {
         let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;
         assert_eq!(table(&lock, "a-src")?, table(&b, "a-src")?, "{meeting:?}");
         assert_eq!(table(&lock, "c-new")?, table(&a, "c-new")?, "{meeting:?}");
-        succeeded(&run_listed(&sandbox, &["lock", "--check"])?)?;
+        ok(&run_listed(&sandbox, &["lock", "--check"])?)?;
         abandon(&sandbox)?;
     }
     assert_eq!(
@@ -844,19 +718,19 @@ fn changed_apart(sandbox: &Sandbox, tom: (&str, &str), priya: (&str, &str)) -> R
     if git(sandbox, &sandbox.work(), &["init", "-q"])?.is_none() {
         return Ok(None);
     }
-    succeeded(&run(sandbox, &["add", "../base", "--as", "kappa"])?)?;
-    ok(sandbox, &["add", "."])?;
-    ok(sandbox, &["commit", "-qm", "kappa"])?;
+    ok(&run(sandbox, &["add", "../base", "--as", "kappa"])?)?;
+    git_ok(sandbox, &["add", "."])?;
+    git_ok(sandbox, &["commit", "-qm", "kappa"])?;
     let manifest = sandbox.work().join("data.toml");
     let change = |(line, why): (&str, &str)| -> Result {
         let text = fs::read_to_string(&manifest)?;
         fs::write(&manifest, format!("{text}{line}\n"))?;
-        ok(sandbox, &["commit", "-qam", why])?;
+        git_ok(sandbox, &["commit", "-qam", why])?;
         Ok(())
     };
-    ok(sandbox, &["checkout", "-qb", "tom"])?;
+    git_ok(sandbox, &["checkout", "-qb", "tom"])?;
     change(tom)?;
-    ok(sandbox, &["checkout", "-q", "main"])?;
+    git_ok(sandbox, &["checkout", "-q", "main"])?;
     change(priya)?;
     Ok(Some(()))
 }
@@ -933,7 +807,7 @@ fn a_needed_choice_shows_what_each_side_holds_and_whose_it_is() -> Result {
             "{refused}"
         );
         abandon(&sandbox)?;
-        ok(&sandbox, &["checkout", "-q", "main"])?;
+        git_ok(&sandbox, &["checkout", "-q", "main"])?;
     }
     Ok(())
 }
@@ -970,7 +844,7 @@ fn a_chosen_side_says_what_it_left_out_and_how_to_keep_both() -> Result {
         let refused = json(&run(&sandbox, &["--json", "lock"])?)?;
         assert_eq!(refused["errors"][0]["help"], help, "{refused}");
         let chosen = run(&sandbox, &["lock", "--theirs", "kappa"])?;
-        succeeded(&chosen)?;
+        ok(&chosen)?;
         let told = text(&chosen.stderr)?;
         assert!(
             told.contains(&format!(
@@ -991,7 +865,7 @@ fn a_side_chosen_wrong_is_chosen_again_after_git_checkout_m() -> Result {
         return Ok(());
     }
     stopped(&sandbox, &["rebase", "-q", "tom"])?;
-    succeeded(&run(&sandbox, &["lock", "--ours", "kappa"])?)?;
+    ok(&run(&sandbox, &["lock", "--ours", "kappa"])?)?;
     let again = run(&sandbox, &["--json", "lock", "--theirs", "kappa"])?;
     assert_eq!(again.status.code(), Some(2), "{}", text(&again.stderr)?);
     let error = &json(&again)?["errors"][0];
@@ -1008,8 +882,8 @@ fn a_side_chosen_wrong_is_chosen_again_after_git_checkout_m() -> Result {
         "{error}"
     );
     assert_eq!(error["fix"], serde_json::Value::Null, "git goes first");
-    ok(&sandbox, &["checkout", "-m", "data.toml", "data.lock"])?;
-    succeeded(&run(&sandbox, &["lock", "--theirs", "kappa"])?)?;
+    git_ok(&sandbox, &["checkout", "-m", "data.toml", "data.lock"])?;
+    ok(&run(&sandbox, &["lock", "--theirs", "kappa"])?)?;
     let manifest = fs::read_to_string(sandbox.work().join("data.toml"))?;
     assert!(
         manifest.ends_with("path = \"tables-priya\"\n"),
@@ -1037,9 +911,9 @@ fn a_conflict_after_a_finished_rebase_is_named_for_what_made_it() -> Result {
         return Ok(());
     }
     stopped(&sandbox, &["rebase", "-q", "tom"])?;
-    succeeded(&run(&sandbox, &["lock", "--theirs", "kappa"])?)?;
-    ok(&sandbox, &["add", "-A"])?;
-    ok(
+    ok(&run(&sandbox, &["lock", "--theirs", "kappa"])?)?;
+    git_ok(&sandbox, &["add", "-A"])?;
+    git_ok(
         &sandbox,
         &["-c", "core.editor=true", "rebase", "--continue"],
     )?;
@@ -1055,9 +929,9 @@ fn a_conflict_after_a_finished_rebase_is_named_for_what_made_it() -> Result {
         Ok(())
     };
     place("tables-stashed")?;
-    ok(&sandbox, &["stash", "-q"])?;
+    git_ok(&sandbox, &["stash", "-q"])?;
     place("tables-kept")?;
-    ok(&sandbox, &["commit", "-qam", "keep the tables"])?;
+    git_ok(&sandbox, &["commit", "-qam", "keep the tables"])?;
     stopped(&sandbox, &["stash", "pop", "-q"])?;
     let head = oneline(&sandbox, "HEAD")?;
 
@@ -1073,7 +947,7 @@ fn a_conflict_after_a_finished_rebase_is_named_for_what_made_it() -> Result {
             "theirs is your stashed changes",
         ])
     );
-    succeeded(&run(&sandbox, &["lock", "--ours", "kappa"])?)?;
+    ok(&run(&sandbox, &["lock", "--ours", "kappa"])?)?;
     let again = run(&sandbox, &["--json", "lock", "--theirs", "kappa"])?;
     assert_eq!(again.status.code(), Some(2), "{}", text(&again.stderr)?);
     assert_eq!(
@@ -1099,7 +973,7 @@ fn a_settled_merge_says_how_to_finish_it() -> Result {
     let written = fs::read_to_string(&manifest)?;
     fs::write(&manifest, format!("{written}select = [\"core.csv\"]\n"))?;
     let merged = run(&sandbox, &["lock"])?;
-    succeeded(&merged)?;
+    ok(&merged)?;
     let told = text(&merged.stderr)?;
     for line in [
         "warning: core is not pinned, as neither side of data.lock pins it as data.toml now asks\n  help: run `fetchloom sync`, which pins it",
@@ -1136,43 +1010,43 @@ fn a_merge_that_sweeps_the_last_list_names_it_in_git_add() -> Result {
         for name in git_variables() {
             command.env_remove(name);
         }
-        succeeded(&command.env("FETCHLOOM_TEST_INLINE", "0").output()?)
+        ok(&command.env("FETCHLOOM_TEST_INLINE", "0").output()?)
     };
     listed(&["add", "../cats", "--as", "labels"])?;
     if git(&sandbox, &sandbox.work(), &["init", "-q"])?.is_none() {
         return Ok(());
     }
-    ok(&sandbox, &["add", "."])?;
-    ok(&sandbox, &["commit", "-qm", "base"])?;
-    ok(&sandbox, &["checkout", "-qb", "removed"])?;
+    git_ok(&sandbox, &["add", "."])?;
+    git_ok(&sandbox, &["commit", "-qm", "base"])?;
+    git_ok(&sandbox, &["checkout", "-qb", "removed"])?;
     listed(&["remove", "labels", "--yes"])?;
-    ok(
+    git_ok(
         &sandbox,
         &["add", "-A", "data.toml", "data.lock", "data.lock.d"],
     )?;
-    ok(&sandbox, &["commit", "-qm", "remove it"])?;
-    ok(&sandbox, &["checkout", "-qb", "kept", "main"])?;
+    git_ok(&sandbox, &["commit", "-qm", "remove it"])?;
+    git_ok(&sandbox, &["checkout", "-qb", "kept", "main"])?;
     listed(&["remove", "labels", "--yes"])?;
     listed(&["add", "../wolves", "--as", "labels"])?;
-    ok(
+    git_ok(
         &sandbox,
         &["add", "-A", "data.toml", "data.lock", "data.lock.d"],
     )?;
-    ok(&sandbox, &["commit", "-qm", "pin other files for it"])?;
-    ok(&sandbox, &["checkout", "-q", "removed"])?;
+    git_ok(&sandbox, &["commit", "-qm", "pin other files for it"])?;
+    git_ok(&sandbox, &["checkout", "-q", "removed"])?;
     stopped(&sandbox, &["merge", "-q", "kept"])?;
     let mut command = sandbox.command(&["lock", "--ours", "labels"]);
     for name in git_variables() {
         command.env_remove(name);
     }
     let chosen = command.env("FETCHLOOM_TEST_INLINE", "0").output()?;
-    succeeded(&chosen)?;
+    ok(&chosen)?;
     assert!(!sandbox.work().join("data.lock.d").exists());
     let told = text(&chosen.stderr)?;
     let add = "`git add data.toml data.lock data.lock.d`";
     assert!(told.contains(add), "{told}");
-    ok(&sandbox, &["add", "data.toml", "data.lock", "data.lock.d"])?;
-    ok(&sandbox, &["commit", "-qm", "merge"])?;
+    git_ok(&sandbox, &["add", "data.toml", "data.lock", "data.lock.d"])?;
+    git_ok(&sandbox, &["commit", "-qm", "merge"])?;
     let parts =
         git(&sandbox, &sandbox.work(), &["ls-files", "data.lock.d"])?.ok_or("git went away")?;
     assert_eq!(text(&parts.stdout)?, "", "the merge commit keeps a part");
@@ -1186,27 +1060,27 @@ fn lock_merges_while_a_list_waits() -> Result {
     let sandbox = Sandbox::new()?;
     let routes = three_files()?;
     sandbox.allow(&routes.url);
-    if ok(&sandbox, &["init", "-q"])?.is_none() {
+    if git_ok(&sandbox, &["init", "-q"])?.is_none() {
         return Ok(());
     }
     let link = |name: &str| format!("{}/{name}.csv", routes.url);
-    succeeded(&run_listed(&sandbox, &["add", &link("core")])?)?;
-    ok(&sandbox, &["add", "data.toml", "data.lock"])?;
-    ok(&sandbox, &["commit", "-qm", "core, data.lock.d left out"])?;
+    ok(&run_listed(&sandbox, &["add", &link("core")])?)?;
+    git_ok(&sandbox, &["add", "data.toml", "data.lock"])?;
+    git_ok(&sandbox, &["commit", "-qm", "core, data.lock.d left out"])?;
     fs::remove_dir_all(sandbox.work().join("data.lock.d"))?;
     let core = table(
         &fs::read_to_string(sandbox.work().join("data.lock"))?,
         "core",
     )?;
-    ok(&sandbox, &["checkout", "-qb", "theirs"])?;
-    succeeded(&run(&sandbox, &["add", &link("beta")])?)?;
-    ok(&sandbox, &["commit", "-qam", "beta"])?;
-    ok(&sandbox, &["checkout", "-q", "main"])?;
-    succeeded(&run(&sandbox, &["add", &link("alpha")])?)?;
-    ok(&sandbox, &["commit", "-qam", "alpha"])?;
+    git_ok(&sandbox, &["checkout", "-qb", "theirs"])?;
+    ok(&run(&sandbox, &["add", &link("beta")])?)?;
+    git_ok(&sandbox, &["commit", "-qam", "beta"])?;
+    git_ok(&sandbox, &["checkout", "-q", "main"])?;
+    ok(&run(&sandbox, &["add", &link("alpha")])?)?;
+    git_ok(&sandbox, &["commit", "-qam", "alpha"])?;
     stopped(&sandbox, &["merge", "-q", "theirs"])?;
     let merged = run(&sandbox, &["lock"])?;
-    succeeded(&merged)?;
+    ok(&merged)?;
     let stderr = text(&merged.stderr)?;
     assert!(stderr.contains("so core waits for it"), "{stderr}");
     let lock = fs::read_to_string(sandbox.work().join("data.lock"))?;

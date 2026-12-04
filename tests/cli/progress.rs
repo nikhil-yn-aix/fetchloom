@@ -3,9 +3,7 @@
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
-use crate::support::{Part, Result, Running, Sandbox, Server, reply, text};
-
-const IRIS: &[u8] = b"sepal_length,species\n5.1,setosa\n";
+use crate::support::{IRIS, Part, Result, Running, Sandbox, Server, reply, text};
 
 /// a reply that sends its head at once and its body once the sender it returns is dropped, so
 /// a download lasts until the test lets it end.
@@ -160,8 +158,8 @@ fn a_locked_sync_tells_its_downloads_beside_json() -> Result {
         "/files/iris.csv",
         vec![crate::support::file(IRIS, "\"v1\""), slow_iris()],
     )?;
-    crate::project::added(&sandbox, &server)?;
-    let clone = crate::project::clone(&sandbox, "clone")?;
+    crate::support::added(&sandbox, &server)?;
+    let clone = crate::support::clone(&sandbox, "clone")?;
     let cold = sandbox.folder("cold-cache")?;
     let output = sandbox
         .command_in(&clone, &["--json", "--progress", "sync", "--locked"])
@@ -188,8 +186,8 @@ fn progress_beside_json_says_how_long_a_download_takes() -> Result {
         "/files/iris.csv",
         vec![crate::support::file(IRIS, "\"v1\""), slow_iris()],
     )?;
-    crate::project::added(&sandbox, &server)?;
-    let clone = crate::project::clone(&sandbox, "clone")?;
+    crate::support::added(&sandbox, &server)?;
+    let clone = crate::support::clone(&sandbox, "clone")?;
     let speeds = sandbox.speeds();
     std::fs::create_dir_all(speeds.parent().ok_or("no folder")?)?;
     std::fs::write(

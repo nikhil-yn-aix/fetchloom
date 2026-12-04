@@ -63,7 +63,7 @@ const TOOLS: [&str; 31] = [
 fn bait(folder: &Path, tool: &str, ran: &Path) -> Result {
     let marker = ran.join(tool);
     #[cfg(unix)]
-    crate::buckets::program(&folder.join(tool), &format!(": > '{}'", marker.display()))?;
+    crate::support::program(&folder.join(tool), &format!(": > '{}'", marker.display()))?;
     #[cfg(windows)]
     {
         for extension in ["cmd", "bat"] {
@@ -129,7 +129,7 @@ impl Planted {
     /// machine running the tests left out; fails the test when any bait ran.
     fn run_in(&self, sandbox: &Sandbox, folder: &Path, args: &[&str]) -> Result<Output> {
         let mut command = sandbox.command_in(folder, args);
-        for name in crate::merge::git_variables() {
+        for name in crate::support::git_variables() {
             command.env_remove(name);
         }
         let output = command.env("PATH", &self.path).output()?;
@@ -163,7 +163,7 @@ pub(crate) fn hostile_git_config(work: &Path, marks: &Path) -> Result {
     let program = |name: &str| -> Result<String> {
         let path = hooks.join(name);
         #[cfg(unix)]
-        crate::buckets::program(
+        crate::support::program(
             &path,
             &format!(": > '{}'", marks.join(format!("git-{name}")).display()),
         )?;
@@ -225,14 +225,14 @@ const SHELL_QUERY: &str = "?x=$(id)&y=`id`|id";
 /// and a link whose path and query hold shell words, placed in a folder whose name does too.
 /// none without git.
 fn clone_with_shell_words(sandbox: &Sandbox, routes: &Routes) -> Result<Option<String>> {
-    if crate::merge::ok(sandbox, &["init", "-q"])?.is_none() {
+    if crate::support::git_ok(sandbox, &["init", "-q"])?.is_none() {
         return Ok(None);
     }
     let work = sandbox.work();
     let added = sandbox.run(&["add", &format!("{}/iris.csv", routes.url), "--as", "iris"])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    crate::merge::ok(sandbox, &["add", "."])?;
-    crate::merge::ok(sandbox, &["commit", "-qm", "iris"])?;
+    crate::support::git_ok(sandbox, &["add", "."])?;
+    crate::support::git_ok(sandbox, &["commit", "-qm", "iris"])?;
     let weird = format!("{}{SHELL_WORDS}{SHELL_QUERY}", routes.url);
     let added = sandbox.run(&["add", &weird, "--as", "weird"])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
@@ -244,8 +244,8 @@ fn clone_with_shell_words(sandbox: &Sandbox, routes: &Routes) -> Result<Option<S
             "[datasets.weird]\npath = \"raw/$(reboot);&'x\"\n",
         ),
     )?;
-    crate::merge::ok(sandbox, &["add", "."])?;
-    crate::merge::ok(sandbox, &["commit", "-qm", "weird"])?;
+    crate::support::git_ok(sandbox, &["add", "."])?;
+    crate::support::git_ok(sandbox, &["commit", "-qm", "weird"])?;
     Ok(Some(weird))
 }
 
@@ -271,11 +271,11 @@ fn no_command_runs_a_program_the_project_holds() -> Result {
         ),
         (
             "/reads.csv.gz".to_owned(),
-            file(&crate::decompress::gz(b"r\n")?, "\"4\""),
+            file(&crate::support::gz(b"r\n")?, "\"4\""),
         ),
         (
             "/notes.txt.bz2".to_owned(),
-            file(&crate::decompress::bz2(b"n\n")?, "\"5\""),
+            file(&crate::support::bz2(b"n\n")?, "\"5\""),
         ),
     ])?;
     sandbox.allow(&routes.url);
@@ -429,9 +429,9 @@ fn in_folders_with_shell_words(sandbox: &Sandbox, link: &str) -> Result {
 #[test]
 fn merging_reads_git_without_running_what_the_repository_configures() -> Result {
     let sandbox = Sandbox::new()?;
-    let routes = crate::merge::three_files()?;
+    let routes = crate::support::three_files()?;
     sandbox.allow(&routes.url);
-    if crate::merge::two_additions(&sandbox, &routes, "merge")?.is_none() {
+    if crate::support::two_additions(&sandbox, &routes, "merge")?.is_none() {
         return Ok(());
     }
     let work = sandbox.work();
@@ -584,7 +584,7 @@ fn a_home_kept_in_git_runs_one_git_for_every_call() -> Result {
         return crate::support::skipped("git", "git is not installed");
     };
     let home = sandbox.folder("home")?;
-    let Some(made) = crate::merge::git(&sandbox, &home, &["init", "-q"])? else {
+    let Some(made) = crate::support::git(&sandbox, &home, &["init", "-q"])? else {
         return Ok(());
     };
     assert!(made.status.success(), "{}", text(&made.stderr)?);
@@ -598,7 +598,7 @@ fn a_home_kept_in_git_runs_one_git_for_every_call() -> Result {
             ran.join(log).display(),
             git.display()
         );
-        crate::buckets::program(&folder.join("git"), &script)?;
+        crate::support::program(&folder.join("git"), &script)?;
     }
     let project = home.join("proj");
     fs::create_dir_all(&project)?;
@@ -607,7 +607,7 @@ fn a_home_kept_in_git_runs_one_git_for_every_call() -> Result {
     fs::write(home.join("raw").join("a.csv"), "a,b\n1,2\n")?;
     let raw = home.join("raw").display().to_string();
     let mut command = sandbox.command_in(&project, &["add", &raw, "--as", "raw"]);
-    for name in crate::merge::git_variables() {
+    for name in crate::support::git_variables() {
         command.env_remove(name);
     }
     let output = command

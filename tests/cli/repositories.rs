@@ -4,10 +4,10 @@
 
 use std::fs;
 
-use crate::auth::with_stdin;
 use crate::support::md5_hex;
 use crate::support::{
     Fetchloom, Part, Result, Routes, Sandbox, file, json, json_reply, ok, reply, sha256_hex, text,
+    with_stdin,
 };
 
 const ROWS: &[u8] = b"site,count\na,1\nb,2\n";
