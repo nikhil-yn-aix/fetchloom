@@ -12,15 +12,7 @@ $ fetchloom auth
 
 `fetchloom auth login hf` asks for the key, and asks before saving it. `auth logout <account>` removes it. In scripts, `--with-token` reads the key from stdin. For any other website, `login` takes a host name and one of `--token`, `--header`, `--cookies` or `--browser`.
 
-## Where keys go
-
-Each key lands where that site's own tools read it, so signing in once serves both:
-
-- Hugging Face keys go where `hf auth login` puts them, and Kaggle keys in `~/.kaggle`.
-- Website logins go in `.netrc`, which curl and wget read too.
-- Everything else goes in the system's credential store. Where there is none, it goes in `credentials.json` in fetchloom's settings folder, readable only by you.
-
-A variable such as `HF_TOKEN` wins over a saved key. [Environment](../reference/environment.md) lists them all.
+Each key lands where that site's own tools read it, so one sign-in serves them too. [Private cloud storage](../guides/private-cloud-storage.md#where-keys-live) lists the places.
 
 ## Gotchas
 

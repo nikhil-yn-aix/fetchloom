@@ -56,6 +56,7 @@
     - [Archives](dev/archives.md)
     - [Security](dev/security.md)
     - [Performance](dev/performance/README.md)
+        - [How the benchmark works](dev/performance/method.md)
         - [Benchmarks](dev/performance/benchmarks.md)
     - [Testing and releasing](dev/testing-and-releasing.md)
     - [Decisions](dev/decisions.md)

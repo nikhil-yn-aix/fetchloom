@@ -80,6 +80,7 @@ $ rm -rf data && fetchloom status
 $ fetchloom sync
     Placing 3 files
      Placed data/iris · 3 files linked to the cache · the folder was missing
+  hint: to keep the data folder somewhere else than data/, set data_dir in data.toml
      Synced 1 dataset into data
 ```
 

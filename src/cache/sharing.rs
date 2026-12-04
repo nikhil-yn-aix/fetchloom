@@ -32,7 +32,7 @@ struct Group {
 
 impl Sharing {
     /// how the cache at `root` is shared: with the root's group when the root is setgid and its
-    /// group may write it, as the clusters guide makes a lab's cache, and this user is in that
+    /// group may write it, as the teams guide makes a lab's cache, and this user is in that
     /// group. a cache folder fetchloom made itself is its owner's alone, and no group's.
     pub(crate) fn of(root: &Path) -> Sharing {
         #[cfg(unix)]
@@ -174,7 +174,7 @@ impl Sharing {
 }
 
 /// whether a group shares the cache whose root has `mode`: the root is setgid and its group may
-/// write it, as the clusters guide makes a lab's cache.
+/// write it, as the teams guide makes a lab's cache.
 #[cfg(unix)]
 pub(super) fn group_shares(mode: u32) -> bool {
     mode & 0o2020 == 0o2020

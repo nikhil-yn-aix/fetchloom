@@ -1,102 +1,43 @@
 # fetchloom
 
-> fetchloom pins research datasets for a project: `data.toml` lists them, `data.lock` pins each file by SHA-256 and size, and one cache folder keeps each file once for every project. `fetchloom sync` puts the pinned files into `data/` by reflink, hardlink or copy. it runs on windows, linux and macos, on x86_64 and arm64.
+> fetchloom is uv for research data. `data.toml` lists a project's datasets, `data.lock` records each file's size and SHA-256, and one shared cache keeps each file once. `fetchloom sync` places the same bytes in `data/` on every machine. For scripts and agents, pass `--json`: stdout is then one JSON document. Write `fetchloom`, never `fl`.
 
-agents and scripts pass `--json`, which makes stdout one JSON document with no colors and no questions, and write `fetchloom`, never `fl`, a short name some installs give a person. `fetchloom help --json` lists every command and option.
+## For agents
 
-## for agents
+- [Agent skill](https://nikhil-yn-aix.github.io/fetchloom/skills/fetchloom/SKILL.md): which command fits a task and which JSON field to read
+- [Scripts and CI](https://nikhil-yn-aix.github.io/fetchloom/user/guides/scripts-and-ci/): `--json`, exit codes, `--locked`, the GitHub Action and coding agents
+- [JSON output](https://nikhil-yn-aix.github.io/fetchloom/user/reference/json-output/): the envelope, error kinds and each command's fields
+- [Exit codes](https://nikhil-yn-aix.github.io/fetchloom/user/reference/exit-codes/): each code and kind, and what to do
 
-- [agent skill](skills/fetchloom/SKILL.md): which command fits a task, what to ask the user first and how to read a failure
-- [JSON output](docs/user/reference/json-output.md): what `--json` prints: each command's result fields, warning kinds, dry runs and work counters
-- [exit codes](docs/user/reference/exit-codes.md): what each exit code and error kind means, and the next step
-- [AI agents](docs/user/guides/ai-agents.md): where to put the skill, what agents can rely on and why there is no MCP server
-- [offline](docs/user/concepts/offline-and-recovery.md#offline): what `--offline` or `FETCHLOOM_OFFLINE=1` may use: the cache, the data folder and folder mirrors
-- [CI](docs/user/guides/ci.md): how a job checks exact inputs: a cache kept between jobs, keyed on data.lock, `sync --locked --yes` and keys from CI secrets
+## Start
 
-## commands
+- [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/): on each system, and how to uninstall
+- [First project](https://nikhil-yn-aix.github.io/fetchloom/user/start/first-project/): add a dataset, use its path in code, undo it
+- [How it works](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/how-it-works/): why `data.toml`, `data.lock` and sync are separate
+- [Cache and placement](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/cache-and-placement/): the shared cache, and reflink, hardlink or copy
 
-- [commands](docs/user/commands/README.md): every command, the global options `-q`, `-v`, `--json`, `--progress`, `--offline`, `--yes`, `--color`, `-C`, `--mirror` and `--no-config`, `fetchloom help` and its topics, and what goes to stdout and stderr
-- [add](docs/user/commands/add.md): how to add and pin a dataset: `fetchloom add <ref>`, or a path such as `./flowers` for files on this machine; `--as` names it, `--select`, `--exclude` and `--no-extract` choose its files, `--decompress` places single compressed files decompressed, `--web-page` pins a page a link answers with, `--no-sync` pins by the hashes its source states and downloads nothing, `-i` reads a list of links, `-n` previews
-- [sync](docs/user/commands/sync.md): how to place what data.lock pins: `fetchloom sync`, or with names only those datasets; edits stay unless `--force`, `--locked` fails rather than change data.lock, `--strict` fails with `data.not_ready` while the data is not ready, `--verify` hashes every placed file, `-n` previews
-- [path](docs/user/commands/path.md): where a dataset or file is: `fetchloom path <name>` prints its absolute path, syncing that dataset first when needed; `--locked` never changes data.lock
-- [status](docs/user/commands/status.md): what differs from data.lock: `fetchloom status` lists missing, edited and extra files and exits 0 either way; `--check` fails with `data.not_ready` while the data is not ready, and `--verify` hashes every placed file; it asks no server
-- [audit](docs/user/commands/audit.md): asks each source and mirror whether it still serves every pinned file, downloading none, whether the source lists a newer version and whether a title, license or access changed; `--check` fails with `data.not_ready` for a file served nowhere, `source.changed` for a newer version or a change
-- [lock](docs/user/commands/lock.md): how to pin without placing: `fetchloom lock`; `--check` compares data.lock with data.toml, `--upgrade` pins newer versions, `-n` previews, and after a git merge `--ours` or `--theirs` chooses a side
-- [get](docs/user/commands/get.md): how to download once without a project: `fetchloom get` into a folder `-d` names, or one checked file at the path `-o` names, replaced only with `--force`; `--sha256` checks a single file, `-i` reads a list of links, `--dry-run` says what it would fetch and where, `--select`, `--exclude` and `--no-extract` choose files, `--decompress` decompresses single compressed files, `--web-page` keeps a page a link answers with
-- [search](docs/user/commands/search.md): how to find a dataset by words: `fetchloom search` asks hugging face, kaggle, zenodo, GEO and openneuro, and ENA, dandi, arXiv and semantic scholar when `--source` names them; `--limit` changes the 12 matches it shows
-- [list](docs/user/commands/list.md): what each dataset is: its reference, size, folder and pinned files
-- [export](docs/user/commands/export.md): how to use the pins without fetchloom: `fetchloom export` writes SHA-256 lines for `sha256sum -c`, or links with `--format links` or `--format aria2`; `-o` writes a file and keeps one already there unless `--force`
-- [push](docs/user/commands/push.md): how to fill a folder mirror: `fetchloom push` copies the pinned files into the folder `--to` names; `--verify` replaces damaged copies, `-n` previews
-- [remove](docs/user/commands/remove.md): how to take a dataset out: `fetchloom remove <name>...` drops one or more and the unchanged files they placed; `-n` previews
-- [drop](docs/user/commands/drop.md): how to free a dataset's space here and keep it pinned: `fetchloom drop <name>...` deletes its unchanged files and cache copies once a mirror or source has each; `-n` previews; `fetchloom sync <name>` brings it back
-- [exclude](docs/user/commands/exclude.md): how to leave files out of a dataset for good: `fetchloom exclude` writes patterns to data.toml; `-n` previews
-- [cache](docs/user/commands/cache.md): where the cache's space goes; `cache gc` frees what no project needs, `--now` also what is under a day old, `-n` previews; `cache verify` hashes every cached file
-- [diff](docs/user/commands/diff.md): what changed in data.lock and its file lists between two git commits, as `fetchloom diff [<from>] [<to>]`
-- [settings](docs/user/commands/settings.md): which value each setting has and where it came from; `fetchloom settings set <key> <value>...` saves one in the settings file and `fetchloom settings unset <key>` takes it out
-- [auth](docs/user/commands/auth.md): how to sign in once: `auth login`, with keys shared with each source's own tools and `--with-token` reading a key from stdin; for any website, `--token`, `--header <name>`, `--browser <name>` or `--cookies <file>` save its own key or session cookies from firefox, a chromium browser or a cookies.txt file, for its host alone, and `auth login <host> --header x-dataverse-key` saves a dataverse installation's key after checking it there; `auth logout` signs out
-- [completions](docs/user/commands/completions.md): shell completion scripts for bash, zsh, fish, powershell and elvish, dataset names included
+## Guides
 
-## guides
+- [Add data](https://nikhil-yn-aix.github.io/fetchloom/user/guides/add-data/): links, data sites, choosing files, archives
+- [Updating](https://nikhil-yn-aix.github.io/fetchloom/user/guides/updating/): lock, diff, status and audit
+- [Teams](https://nikhil-yn-aix.github.io/fetchloom/user/guides/teams/): `data.lock` in git, shared caches, mirrors
+- [Clusters](https://nikhil-yn-aix.github.io/fetchloom/user/guides/clusters/): NFS, quotas, many jobs at once
+- [Poor connections](https://nikhil-yn-aix.github.io/fetchloom/user/guides/poor-connections/): resume, retries, offline
+- [Platforms](https://nikhil-yn-aix.github.io/fetchloom/user/guides/platforms/): Windows, macOS and other filesystems
+- [Private cloud storage](https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/): sign-in, keys, S3 and Google Drive
 
-- [front page](README.md): install and quick start
-- [user guide](docs/user/README.md): every user page and when to read it
-- [getting started](docs/user/start/README.md): install from source until the first release, a first project, restoring it and undoing it
-- [concepts](docs/user/concepts/README.md): data.toml, data.lock, the cache, placement, archives, offline work, approval and interruptions
-- [working with raw data](docs/user/guides/edit-input-files.md): results outside the data folder, bad samples, edits with copy = true and freeing space
-- [other tools](docs/user/guides/other-tools.md): the fetchloom command for each download step from curl, gdown, kaggle, hf, aws s3, dvc or pooch, and working beside dvc, git-lfs and datalad
-- [scripting](docs/user/guides/scripts.md): how scripts read `--json` answers, and the python helper
-- [mirrors](docs/user/guides/mirrors.md): how a folder or web server that holds pinned files by SHA-256 stands in for sources
-- [clusters](docs/user/guides/clusters.md): where the cache goes on home and scratch disks, many jobs, offline compute nodes and one cache for a lab
-- [resources](docs/user/guides/speed-and-memory.md): how `resources` or `FETCHLOOM_RESOURCES`, lean, default or max, trades speed against memory
-- [notebooks and containers](docs/user/guides/notebooks-and-containers.md): where the cache lasts in hosted notebooks, dev containers and kubernetes jobs
-- [windows](docs/user/guides/windows.md): drives, synced folders and long paths
-- [macos](docs/user/guides/macos.md): the cache, apfs clones, icloud drive and unicode names
-- [troubleshooting](docs/user/troubleshooting/README.md): what an error or warning means and its fix
-- [limits](docs/user/reference/limits.md): what fetchloom does not do, and its size limits
+## Reference
 
-## sources
+- [Commands](https://nikhil-yn-aix.github.io/fetchloom/user/commands/): a page for each command
+- [Reference](https://nikhil-yn-aix.github.io/fetchloom/user/reference/): index, with the Python and R helpers
+- [Environment](https://nikhil-yn-aix.github.io/fetchloom/user/reference/environment/): every setting and variable
+- [Files](https://nikhil-yn-aix.github.io/fetchloom/user/reference/files/): `data.toml` fields and the `data.lock` format
+- [Sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/): how to write each kind of reference
+- [Troubleshooting](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/): common errors and their fixes
+- [Stability](https://nikhil-yn-aix.github.io/fetchloom/user/stability/): what 0.x promises
+- [Speed](https://nikhil-yn-aix.github.io/fetchloom/user/speed/): what to expect on home and poor links
 
-- [sources](docs/user/sources/README.md): every source, how to write its references and when it needs an account
-- [URLs and DOIs](docs/user/sources/urls-and-dois.md): direct links, and DOIs that lead to a source below
-- [zenodo](docs/user/sources/zenodo.md): records and record files
-- [invenioRDM](docs/user/sources/invenio.md): records on another install of the software zenodo runs, by host and id, a record's page or a DOI it registered, with a key for that host alone
-- [figshare](docs/user/sources/figshare.md): article versions, on institutions' sites too
-- [dataverse](docs/user/sources/dataverse.md): published dataset and file versions on any installation
-- [dryad](docs/user/sources/dryad.md): published dataset versions, downloaded with an API account's key
-- [mendeley data](docs/user/sources/mendeley.md): published dataset versions and their folders
-- [OSF](docs/user/sources/osf.md): osfstorage files and folders of a project
-- [hugging face](docs/user/sources/hugging-face.md): repositories pinned at a commit, and gated access
-- [kaggle](docs/user/sources/kaggle.md): dataset versions and competitions
-- [ENA](docs/user/sources/ena.md): the read files of runs, experiments, samples and studies, SRA's runs included
-- [GEO](docs/user/sources/geo.md): the files of a series, a sample or a platform, pinned by their bytes alone
-- [internet archive](docs/user/sources/internet-archive.md): an archive.org item's files, checked against the MD5 archive.org states, its private files left out
-- [DANDI](docs/user/sources/dandi.md): a dandiset's assets at one version, checked against the SHA-256 dandi states
-- [OpenNeuro](docs/user/sources/openneuro.md): a dataset's files at one snapshot, checked against their git-annex keys
-- [arXiv](docs/user/sources/arxiv.md): a paper's pdf at a version, a month's papers from the mirror on google cloud storage, or one category's month through arXiv's API, paced as arXiv asks
-- [semantic scholar](docs/user/sources/semantic-scholar.md): a paper's open-access pdf by its DOI, arXiv id, corpus id or semantic scholar id, without a key, or a dataset of a release, as `s2:papers`, whose files need a key; `S2_API_KEY` or `fetchloom auth login s2` gives one, and a rate of your own
-- [github and gitlab releases](docs/user/sources/releases.md): the files of a release at its tag
-- [google drive](docs/user/sources/google-drive.md): shared files and folders, and private ones once `drive_folders` lists them
-- [dropbox](docs/user/sources/dropbox.md): shared files and folder zips
-- [cloud buckets](docs/user/sources/buckets.md): `s3://`, `s3:https://` and `gs://` prefixes, private ones once `s3_buckets` or `gcs_buckets` lists them
-- [azure blob storage](docs/user/sources/azure.md): `azure:` containers and folders, private ones once `azure_containers` lists them, with a SAS, an account key, the az cli's login or a managed identity
-- [signing in](docs/user/guides/sign-in.md): which sources need a key, `fetchloom auth login` or the source's variable, and the settings that let keys reach private buckets, containers and drive folders
+## Developers
 
-## reference
-
-- [data.toml](docs/user/reference/data-toml.md): every key, patterns, members tables for files inside archives and dataset names
-- [data.lock](docs/user/reference/data-lock.md): every field, spec and tree hashes and split archives
-- [environment](docs/user/reference/environment.md): every variable, the settings file, proxies and credentials
-- [compatibility](docs/user/reference/compatibility.md): systems, terminals, source APIs and the programs that unpack a `.rar`
-- [cache folder](docs/user/reference/cache-folder.md): where the cache is and what it holds
-- [project folder](docs/user/reference/project-folder.md): how the project is found, and the files fetchloom keeps in `.fetchloom/`
-
-## working on the code
-
-- [contributing](CONTRIBUTING.md): contributor entry point
-- [developer guide](docs/dev/README.md): setup, tests, debugging and the component map
-- [architecture](docs/dev/architecture/README.md): code organization and data flow
-- [engineering](docs/dev/engineering/README.md): builds, tests and releases
-- [performance](docs/dev/performance/README.md): performance work and its conditions
-- [style](docs/dev/style.md): prose, code and commit conventions
-- [decisions](docs/dev/decisions/README.md): design choices
-- [roadmap](docs/dev/roadmap.md): future work
+- [Developer guide](https://nikhil-yn-aix.github.io/fetchloom/dev/): build, test and a map of the repository
+- [Architecture](https://nikhil-yn-aix.github.io/fetchloom/dev/architecture/): one sync from `data.toml` to placed files

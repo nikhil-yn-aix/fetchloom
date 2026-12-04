@@ -1,3 +1,79 @@
 # Teams
 
-Share a project through git: data.lock, shared caches, mirrors and merge conflicts.
+This page covers sharing a project through git: what to commit, reviewing a data change, resolving a merge conflict, and sharing files by mirror or a common cache.
+
+## What to commit
+
+Commit `data.toml` and `data.lock`, and `data.lock.d` when it exists. It holds the file lists of datasets with more than 50,000 files, and fetchloom creates it by itself. Leave `data/` out. Each dataset's folder carries a `.gitignore` that hides its files, in a git repository or not, and `.fetchloom/` hides itself.
+
+A teammate clones, runs `fetchloom sync` and gets the same bytes, each checked against the lock. Nobody's cache has to be warm. Anyone's first sync downloads, and later syncs on the same machine, in any project that uses the same files, fetch nothing.
+
+## Review a data change
+
+A change to `data.lock` is a change to the data. [Updating](updating.md#review-diff-and-status) shows how `fetchloom diff` reads it, file by file with sizes. Put its output in the pull request description, or run `fetchloom diff main` in review.
+
+## Merge conflicts
+
+Two branches that each add a dataset can both edit the end of `data.toml` and `data.lock`, and git stops with conflict markers. Until you deal with it, every command refuses, and says what to run:
+
+```text
+$ fetchloom status
+error: data.toml has an unfinished git merge conflict
+  data.toml:4
+  help: run `fetchloom lock`, which merges both sides without downloading
+```
+
+`fetchloom lock` merges the two files one dataset at a time, the way `pnpm install` merges its lockfile:
+
+```text
+$ fetchloom lock
+     Merged data.toml and data.lock · samples from ours, pets from theirs, 1 the same
+  hint: run `fetchloom sync` to update data/, then `git add data.toml data.lock` and `git commit` to finish the merge
+```
+
+A dataset only one side changed takes that side. If both sides changed the same dataset in different ways, fetchloom won't pick: it stops, names each one, and you choose with `fetchloom lock --ours <name>` or `--theirs <name>`. In a merge, ours is the branch you're on; in a rebase the two swap, since git replays your commits onto theirs.
+
+## Mirrors
+
+A mirror is a folder, a web server or an S3 bucket that holds pinned files under their SHA-256. A lab disk or a USB stick will do. fetchloom asks mirrors before the data site, so a clone works when the site is slow, far away or gone.
+
+Whoever has the files fills one with `push`:
+
+```text
+$ fetchloom push --to /mnt/lab/fetchloom
+    Started a mirror in /mnt/lab/fetchloom
+     Pushed 3 files · 16.6 KiB to /mnt/lab/fetchloom
+         Ok every file iris needs is on the mirror
+```
+
+Anyone else syncs from it:
+
+```text
+$ fetchloom sync --mirror /mnt/lab/fetchloom
+     Copied 3 files · 16.6 KiB from /mnt/lab/fetchloom
+    Placing 3 files
+     Placed data/iris · 3 files linked to the cache
+     Synced 1 dataset into data
+```
+
+Nothing was asked of the site. Every file a mirror gives is hashed against its pin before the cache keeps it, so a mirror can withhold a file but can't change one. `push` also takes `s3://bucket/prefix`, and a web mirror is the same layout behind any static file server.
+
+To use one every time, put it in the settings file with `fetchloom settings set mirrors /mnt/lab/fetchloom` and `fetchloom settings set push_to /mnt/lab/fetchloom`. A mirror comes from you and never from `data.toml`, since a cloned project could otherwise point your requests at a server nobody chose. Data whose site wanted an account or accepted terms asks before `push`, because everyone who can read the mirror can copy it.
+
+## One cache for a team
+
+On one machine, several accounts can share a cache and download each file once. Only do this among people who trust each other: anyone who can write the cache can change what every project reads. Make the folder first, owned by the group, so files added later keep the group:
+
+```sh
+mkdir -p /scratch/lab/fetchloom-cache
+chgrp mylab /scratch/lab/fetchloom-cache
+chmod 2770 /scratch/lab/fetchloom-cache
+```
+
+Each member sets `umask 002` and `FETCHLOOM_CACHE=/scratch/lab/fetchloom-cache`. fetchloom keeps a folder's permissions once it exists, and warns with `cache.unshared` when a folder in it would lock the group out. `cache gc` has to read every project that uses the cache, so keep each project's `data.toml` and `data.lock` readable by the group.
+
+A team that would rather not share write access can share a mirror instead: everyone's cache stays private, and files move between them by SHA-256.
+
+## Where next
+
+[Updating](updating.md) shows how to move a dataset forward. [Clusters](clusters.md) covers shared disks and quotas. [Scripts and CI](scripts-and-ci.md) runs sync in a pipeline.

@@ -40,13 +40,14 @@ Take a fresh clone: `data.toml` and `data.lock` in place, no `data/`, an empty c
 ```text
 $ fetchloom sync
 Downloading 3 files · 16.6 KiB
- Downloaded 3 files · 16.6 KiB in 109 ms
+ Downloaded 3 files · 16.6 KiB in 89 ms
     Placing 3 files
      Placed data/iris · 3 files linked to the cache
+    Ignored data/iris in git with data/iris/.gitignore, which also hides files you put there
      Synced 1 dataset into data
 ```
 
-With `-v` the last line counts the work: `3 requests · 16.6 KiB down · 3 files written to the cache · 3 hardlinks`. Here is the path behind those five lines.
+With `-v` a last line counts the work: `3 requests · 16.6 KiB down · 3 files written to the cache · 3 hardlinks`, and the time. Here is the path behind those lines.
 
 ```text
 data.toml   data.lock   .fetchloom/state   (and the data folder)

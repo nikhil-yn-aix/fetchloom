@@ -11,7 +11,7 @@ please don't open a public issue, discussion or pull request about it until a fi
 ## what is in scope
 
 - the `fetchloom` command and its python helper, including how they handle untrusted input: a `data.toml` in a repository you clone, a server's answer, an archive or a cookie database
-- how they keep keys and tokens, and what they send where. [what leaves your machine](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/privacy/#what-leaves-your-machine) lists it
+- how they keep keys and tokens, and what they send where. [private cloud storage](https://nikhil-yn-aix.github.io/fetchloom/user/guides/private-cloud-storage/) says what fetchloom contacts and sends
 - the release files, installers, debian packages and apt repository, and the workflows that build them
 
 out of scope: flaws in the services fetchloom talks to, such as zenodo or hugging face (tell them instead), and attacks that need someone who already controls your account or machine.

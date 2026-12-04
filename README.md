@@ -2,89 +2,60 @@
 
 [![ci](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml?query=branch%3Amain) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE)
 
-fetchloom is uv for research data. `fetchloom add` pins the files of a dataset by SHA-256 in your project, one shared cache keeps each file once, and `fetchloom sync` puts the same bytes in `data/` on every machine that clones the project. it runs on windows, linux and macos, on x86_64 and arm64.
+fetchloom is uv for research data. It records the exact files a project needs, and puts the same bytes in place on every machine that clones it.
+
+Say you have a lockfile for your Python packages. This is that, for datasets. `data.toml` lists the datasets you want. `data.lock` records what fetchloom found when it looked: for every file, its size and SHA-256 (a fingerprint of the file's bytes). One shared cache keeps each file once, however many projects use it. It was built for home connections too: a download that dies at 90% picks up where it stopped.
+
+## An example
 
 ```text
 $ mkdir iris-study && cd iris-study
 $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
    Resolved hf:datasets/scikit-learn/iris@0bda0ce · 3 of 4 files · 16.6 KiB · license cc0-1.0
- Downloaded 3 files · 16.6 KiB in 83 ms
+ Downloaded 3 files · 16.6 KiB in 82 ms
     Started a project in ~/iris-study
       Added iris, its files are in data/iris
   hint: scripts can find it with `fetchloom path iris`
-  next: commit data.toml and data.lock; anyone who clones runs `fetchloom sync`
 ```
 
-commit `data.toml`, the datasets you want, and `data.lock`, their exact files with each one's SHA-256 and size. leave `data/` out: each dataset's folder holds a `.gitignore` that keeps its files out of git, in a git repository or not. a clone runs `fetchloom sync` and gets the same bytes, checked against the lock.
+Commit `data.toml` and `data.lock`, and leave `data/` out; fetchloom writes a `.gitignore` for it. A teammate who clones the project runs `fetchloom sync` and gets the same bytes, checked against the lock. Code asks for a path instead of hardcoding one: `fetchloom path iris` prints it, and so does `fetchloom.path("iris")` from Python.
 
-`fetchloom add iris` looks the name up on hugging face, kaggle, zenodo, GEO and openneuro, and `fetchloom get <link>` downloads once, without a project. fetchloom reads links and DOIs; zenodo, figshare, dataverse, dryad, mendeley data and OSF; hugging face and kaggle; ENA, GEO, DANDI and OpenNeuro; arXiv papers, and semantic scholar's papers and datasets; github and gitlab releases; google drive and dropbox; and S3, services that speak its API, google cloud storage and azure blob storage. [sources](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/sources/README.md) shows how to write each, and [signing in](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/guides/sign-in.md) covers private data.
+fetchloom reads links and DOIs; Hugging Face, Kaggle, Zenodo, figshare, Dataverse, Dryad, Mendeley Data and OSF; ENA, GEO, DANDI and OpenNeuro; arXiv and Semantic Scholar; GitHub and GitLab releases; Google Drive and Dropbox; and S3, Google Cloud Storage and Azure Blob Storage. `fetchloom get <link>` downloads once, with no project. [Sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/) shows how to write each.
 
-## install
+## Install
 
-no release has been published yet. until then, build it from source with [rust](https://rustup.rs):
-
-```sh
-cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom
-fetchloom --version
-```
-
-[getting started](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/start/README.md) walks through installing rust on windows, macos and linux, a first project and how to undo it.
-
-after the first release, these installers will install a prebuilt `fetchloom` and check it against the release's `SHA256SUMS`:
+On Linux and macOS:
 
 ```sh
-# linux and macos
 curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh
 ```
 
+On Windows, in PowerShell:
+
 ```powershell
-# windows powershell
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.ps1 | iex"
 ```
 
-```sh
-# the python package, with the python helper; python 3.10 or later
-pip install fetchloom
-```
+The installers check the download against the release's `SHA256SUMS`, add the program's folder to your `PATH`, and make `fl`, a short name for `fetchloom`, unless another program already uses it. `FETCHLOOM_NO_MODIFY_PATH=1` keeps them out of your shell profiles.
 
-the installers add the program's folder to your PATH; set `FETCHLOOM_NO_MODIFY_PATH=1` to keep them out of your shell profiles. they and the python package also make `fl`, a short name for `fetchloom`, unless another program already answers to it. [getting started](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/start/install.md#uninstall) says how to uninstall.
+Python 3.10 or later can use `pip install fetchloom`, which adds the Python helper. With Rust installed, `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom` builds it from source. Check it with `fetchloom --version`. The [install page](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each system and how to uninstall.
 
-## quick start
+## Docs
 
-```text
-start in a folder for your project:
-  mkdir iris-study && cd iris-study
-  fetchloom add iris              pick an iris dataset online and pin its files
-  fetchloom add ../measurements   copy this machine's files, no network needed
-
-in a project you cloned:
-  fetchloom sync                  put the pinned files in data/
-
-what fetchloom writes:
-  data.toml   the datasets you asked for
-  data.lock   each file's size and SHA-256, so every machine gets the same bytes
-  the cache   one copy of each file, shared by all your projects
-
-more: `fetchloom --help` lists every command
-docs: https://nikhil-yn-aix.github.io/fetchloom/
-```
-
-bare `fetchloom` prints this outside a project, below its name and version; inside a project it shows the project's status. `fetchloom add iris` shows a list to pick from, and the dataset takes its name from the one you pick, such as `iris-species` for kaggle's `uciml/iris`, so use the name its `Added` line gives, as in `fetchloom path iris-species`. [scripting](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/guides/scripts.md) covers JSON output and the [python helper](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/reference/python-helper.md).
-
-## docs
-
-| need | read |
+| You want to | Read |
 |---|---|
-| install, try it and uninstall | [getting started](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/start/README.md) |
-| understand data.toml, data.lock, the cache and sync | [concepts](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/concepts/README.md) |
-| look up a command or option | [commands](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/commands/README.md) |
-| use a supported site, or sign in for private data | [sources](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/sources/README.md), [signing in](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/guides/sign-in.md) |
-| fix a failed download or a local conflict | [troubleshooting](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/troubleshooting/README.md) |
-| every other topic: scripts, CI, clusters, agents, windows, macos | [user guide](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/user/README.md) |
-| see what changed in each release | [changelog](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CHANGELOG.md) |
-| cite it in a paper | [CITATION.cff](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CITATION.cff) |
-| work on the code | [developer guide](https://github.com/nikhil-yn-aix/fetchloom/blob/main/docs/dev/README.md) |
+| Install it and make a first project | [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/), [First project](https://nikhil-yn-aix.github.io/fetchloom/user/start/first-project/) |
+| Know why `data.toml`, `data.lock` and sync are separate | [How it works](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/how-it-works/) |
+| Do one task: teams, clusters, a bad connection, CI | [User guide](https://nikhil-yn-aix.github.io/fetchloom/user/) |
+| Look up a command, a setting, an exit code or a JSON field | [Commands](https://nikhil-yn-aix.github.io/fetchloom/user/commands/), [Reference](https://nikhil-yn-aix.github.io/fetchloom/user/reference/) |
+| Fix an error | [Troubleshooting](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/) |
+| Know what 0.x promises | [Stability](https://nikhil-yn-aix.github.io/fetchloom/user/stability/) |
+| Change the code | [Developer guide](https://nikhil-yn-aix.github.io/fetchloom/dev/), [CONTRIBUTING.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CONTRIBUTING.md) |
+| See what changed in a release | [CHANGELOG.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CHANGELOG.md) |
+| Cite it | [CITATION.cff](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CITATION.cff) |
 
-## license
+`fetchloom --help` lists every command. Coding agents can start from [llms.txt](https://nikhil-yn-aix.github.io/fetchloom/llms.txt).
 
-apache-2.0. see [LICENSE](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE).
+## License
+
+Apache-2.0. See [LICENSE](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE).

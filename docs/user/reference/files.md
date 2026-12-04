@@ -86,7 +86,7 @@ A link in `data.lock` never holds a login or a secret. If one does, the file was
 
 ## The version promise
 
-fetchloom reads `version = 1` and nothing else. In 0.x, an added field, value or `data.lock.d` column comes with a higher `version`, so an older fetchloom stops at the version before it meets anything it doesn't know. It says a newer fetchloom wrote the file, and it never calls it damaged or suggests locking again, which could pin newer data. A `data.toml` key added later ships with the release that reads it, so a project that uses it can ask for that release with `required_version`. [Stability](../stability.md) lists what else holds.
+fetchloom reads `version = 1` and nothing else, and an addition to the format bumps it. A newer fetchloom's lock stops an older one with a request to update. [Stability](../stability.md) has the whole promise, including `required_version`.
 
 ## Where next
 
