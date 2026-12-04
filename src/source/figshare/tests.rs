@@ -3,18 +3,12 @@ use std::time::Instant;
 use super::*;
 use crate::digest::Md5;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Reference, Remote};
 use crate::test_support::block_on;
 
 const ARTICLE: &str = "https://api.figshare.com/v2/articles/34744689";
 const VERSION: &str = "https://api.figshare.com/v2/articles/34744689/versions/1";
-
-fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("figshare/article.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 #[test]
 fn lists_every_field_without_requesting_files_twice() {
@@ -111,7 +105,7 @@ fn a_truncated_article_does_not_drop_files() {
 
 #[test]
 fn computed_hashes_take_precedence_over_supplied_hashes() {
-    let body = changed(|value| {
+    let body = changed("figshare/article.json", |value| {
         value["files"][0]["supplied_md5"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
     });
     let recorded = Recorded::default().on(ARTICLE, 200, body);
@@ -124,7 +118,9 @@ fn computed_hashes_take_precedence_over_supplied_hashes() {
 
 #[test]
 fn supplied_hashes_cover_missing_computed_hashes() {
-    let body = changed(|value| value["files"][0]["computed_md5"] = "".into());
+    let body = changed("figshare/article.json", |value| {
+        value["files"][0]["computed_md5"] = "".into();
+    });
     let recorded = Recorded::default().on(ARTICLE, 200, body);
     let listing = block_on(Article::parse("34744689").unwrap().resolve(&recorded)).unwrap();
     assert_eq!(
@@ -135,7 +131,7 @@ fn supplied_hashes_cover_missing_computed_hashes() {
 
 #[test]
 fn folder_paths_are_kept() {
-    let body = changed(|value| {
+    let body = changed("figshare/article.json", |value| {
         value["folder_structure"] = serde_json::json!({"70482987": "supplements/tables"});
     });
     let recorded = Recorded::default().on(ARTICLE, 200, body);
@@ -148,7 +144,7 @@ fn folder_paths_are_kept() {
 
 #[test]
 fn link_only_files_are_listed_as_unavailable() {
-    let body = changed(|value| {
+    let body = changed("figshare/article.json", |value| {
         value["files"][0]["is_link_only"] = true.into();
         value["files"][0]["download_url"] = "https://example.org/elsewhere?id=1".into();
         value["folder_structure"] = serde_json::json!({"70482987": "links"});
@@ -198,7 +194,7 @@ fn only_a_published_article_with_open_files_is_public() {
         (Some(false), false, Access::Unknown),
         (None, false, Access::Unknown),
     ] {
-        let body = changed(|value| {
+        let body = changed("figshare/article.json", |value| {
             match published {
                 Some(published) => value["is_public"] = published.into(),
                 None => {
@@ -215,7 +211,9 @@ fn only_a_published_article_with_open_files_is_public() {
 
 #[test]
 fn disabled_downloads_do_not_look_empty() {
-    let body = changed(|value| value["download_disabled"] = true.into());
+    let body = changed("figshare/article.json", |value| {
+        value["download_disabled"] = true.into();
+    });
     let recorded = Recorded::default().on(ARTICLE, 200, body);
     let error = block_on(Article::parse("34744689").unwrap().resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::AuthRequired);
@@ -235,7 +233,7 @@ fn requested_versions_cannot_silently_change() {
 
 #[test]
 fn secrets_in_download_urls_never_enter_a_listing() {
-    let body = changed(|value| {
+    let body = changed("figshare/article.json", |value| {
         value["files"][0]["download_url"] =
             "https://ndownloader.figshare.com/files/70482987?token=secret".into();
     });
@@ -247,7 +245,9 @@ fn secrets_in_download_urls_never_enter_a_listing() {
 
 #[test]
 fn malformed_checksums_are_refused() {
-    let body = changed(|value| value["files"][0]["computed_md5"] = "broken".into());
+    let body = changed("figshare/article.json", |value| {
+        value["files"][0]["computed_md5"] = "broken".into();
+    });
     let recorded = Recorded::default().on(ARTICLE, 200, body);
     let error = block_on(Article::parse("34744689").unwrap().resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::SourceInvalid);
@@ -305,7 +305,9 @@ fn repeated_file_pages_are_refused() {
 
 #[test]
 fn embargoed_articles_explain_why_downloads_are_unavailable() {
-    let body = changed(|value| value["is_embargoed"] = true.into());
+    let body = changed("figshare/article.json", |value| {
+        value["is_embargoed"] = true.into();
+    });
     let recorded = Recorded::default().on(ARTICLE, 200, body);
     let error = block_on(Article::parse("34744689").unwrap().resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::AuthRequired);
@@ -369,7 +371,7 @@ fn parsed_versions_request_only_the_named_article_version() {
             "https://api.figshare.com/v2/articles/34744689/versions/10000",
         ),
     ] {
-        let body = changed(|value| {
+        let body = changed("figshare/article.json", |value| {
             value["id"] = id.into();
             value["version"] = version.into();
         });
@@ -437,8 +439,11 @@ fn figshare_portal_dois_do_not_fetch_unsupported_pages() {
 /// the newest version of an article pinned at one is the version the article lists without one.
 #[test]
 fn the_newest_version_is_the_one_the_article_names_without_one() {
-    let recorded =
-        Recorded::default().on(ARTICLE, 200, changed(|value| value["version"] = 2.into()));
+    let recorded = Recorded::default().on(
+        ARTICLE,
+        200,
+        changed("figshare/article.json", |value| value["version"] = 2.into()),
+    );
     let pinned = Reference::parse("figshare:34744689@1").unwrap().reference;
     let newest = block_on(pinned.newest_version(&recorded)).unwrap().unwrap();
     assert_eq!(newest.to_string(), "figshare:34744689@2");

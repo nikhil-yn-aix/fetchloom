@@ -3,7 +3,7 @@ use std::time::Instant;
 use super::*;
 use crate::digest::{Md5, Sha256};
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Access, Reference, Remote};
 use crate::test_support::block_on;
 
@@ -12,12 +12,6 @@ const VERSIONS: &str =
     "https://datadryad.org/api/v2/datasets/doi:10.5061%2Fdryad.j1fd7/versions?page=1&per_page=100";
 const FILES: &str = "https://datadryad.org/api/v2/versions/26724/files?page=1&per_page=100";
 const TITLE: &str = "Data from: Data archiving is a good  investment";
-
-fn changed(fixture: &str, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes(fixture)).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 fn dataset(text: &str) -> Dataset {
     Dataset::parse(text).unwrap()

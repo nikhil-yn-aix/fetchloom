@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Access, Reference};
 use crate::test_support::block_on;
 
@@ -10,12 +10,6 @@ const RELEASE: &str =
     "https://gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-runner/releases/v19.3.6";
 const LATEST: &str =
     "https://gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-runner/releases/permalink/latest";
-
-fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("gitlab/release.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 fn release(text: &str) -> Release {
     Release::parse(text).unwrap()
@@ -82,7 +76,9 @@ fn the_newest_release_pins_its_tag() {
 /// read back.
 #[test]
 fn a_tag_no_reference_can_hold_is_refused() {
-    let spaced = changed(|release| release["tag_name"] = "v19 3.6".into());
+    let spaced = changed("gitlab/release.json", |release| {
+        release["tag_name"] = "v19 3.6".into();
+    });
     let recorded = Recorded::default().on(LATEST, 200, spaced);
     let error = block_on(release("gitlab-org/gitlab-runner").resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::SourceInvalid);
@@ -96,7 +92,7 @@ fn a_tag_no_reference_can_hold_is_refused() {
 #[test]
 fn a_project_in_nested_groups_is_one_encoded_path() {
     let url = "https://gitlab.com/api/v4/projects/group%2Fsub%2Ftools/releases/v1";
-    let body = changed(|value| {
+    let body = changed("gitlab/release.json", |value| {
         value["tag_name"] = "v1".into();
         value["assets"]["count"] = 1.into();
         value["assets"]["sources"] = serde_json::json!([]);
@@ -120,7 +116,7 @@ fn a_project_in_nested_groups_is_one_encoded_path() {
 
 #[test]
 fn a_link_without_a_download_link_is_listed_as_unavailable() {
-    let body = changed(|value| {
+    let body = changed("gitlab/release.json", |value| {
         value["assets"]["links"][0]
             .as_object_mut()
             .unwrap()
@@ -136,7 +132,7 @@ fn a_link_without_a_download_link_is_listed_as_unavailable() {
 /// download. the rest of the release can still be downloaded, and the secret is never shown.
 #[test]
 fn a_link_that_is_not_https_or_holds_a_secret_is_unavailable() {
-    let body = changed(|value| {
+    let body = changed("gitlab/release.json", |value| {
         value["assets"]["links"][0]["url"] = "http://downloads.example.org/index.html".into();
         value["assets"]["links"][1]["url"] =
             "https://downloads.example.org/release.sha256.asc?X-Amz-Signature=abcdef".into();
@@ -356,7 +352,7 @@ fn an_answer_that_cannot_be_trusted_says_why() {
         ),
     ];
     for (row, change, reason) in rows {
-        let recorded = Recorded::default().on(RELEASE, 200, changed(change));
+        let recorded = Recorded::default().on(RELEASE, 200, changed("gitlab/release.json", change));
         let Err(error) = block_on(release("gitlab-org/gitlab-runner@v19.3.6").resolve(&recorded))
         else {
             panic!("{row}: the answer was used");

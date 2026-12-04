@@ -1,7 +1,7 @@
 use super::*;
 use crate::error::Kind;
 use crate::source::Reference;
-use crate::source::recorded::{Recorded, fixture_bytes};
+use crate::source::recorded::{Recorded, changed, fixture_bytes};
 use crate::test_support::block_on;
 
 const NODE: &str =
@@ -11,12 +11,6 @@ const SECOND: &str = "https://api.osf.io/v2/nodes/ytpuq/files/osfstorage/?page=2
 const LAST: &str = "https://api.osf.io/v2/nodes/ytpuq/files/osfstorage/?page=3&page%5Bsize%5D=2";
 const SURVEYS: &str = "https://api.osf.io/v2/nodes/ytpuq/files/osfstorage/55a7dfbb8c5e4a66f26dcac4/?page%5Bsize%5D=100";
 const AUDIT: &str = "https://api.osf.io/v2/nodes/ytpuq/files/osfstorage/55d386c68c5e4a2d0b438d39/?page%5Bsize%5D=100";
-
-fn changed_page(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("osf/page1.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 fn paged(first: Vec<u8>) -> Recorded {
     Recorded::default()
@@ -111,7 +105,7 @@ fn a_page_that_would_mislead_the_walk_is_refused_before_another_request() {
         ),
     ];
     for (row, change, reason) in rows {
-        let recorded = paged(changed_page(change)).on(users, 200, b"{}".to_vec());
+        let recorded = paged(changed("osf/page1.json", change)).on(users, 200, b"{}".to_vec());
         let Err(error) = block_on(Node::parse("ytpuq").unwrap().resolve(&recorded)) else {
             panic!("{row}: the walk went on");
         };
@@ -123,7 +117,9 @@ fn a_page_that_would_mislead_the_walk_is_refused_before_another_request() {
 
 #[test]
 fn nested_folders_join_each_parent_instead_of_trusting_materialized_paths() {
-    let root = changed_page(|value| value["links"]["next"] = serde_json::Value::Null);
+    let root = changed("osf/page1.json", |value| {
+        value["links"]["next"] = serde_json::Value::Null;
+    });
     let second: serde_json::Value =
         serde_json::from_slice(&fixture_bytes("osf/page2.json")).unwrap();
     let mut surveys: serde_json::Value =
@@ -157,7 +153,7 @@ fn unsafe_osf_paths_are_escaped_before_the_walk_stops() {
     for entry in [0, 1] {
         for control in ['\u{202e}', '\u{2066}', '\n', '\u{1b}'] {
             let path = format!("report{control}txt.exe");
-            let body = changed_page(|value| {
+            let body = changed("osf/page1.json", |value| {
                 value["data"][entry]["attributes"]["name"] = path.clone().into();
             });
             let recorded = paged(body);

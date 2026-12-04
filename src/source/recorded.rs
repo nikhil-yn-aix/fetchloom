@@ -386,6 +386,13 @@ pub(crate) fn fixture_bytes(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
 }
 
+/// the recorded json answer `fixture` holds, with `change` made to it.
+pub(crate) fn changed(fixture: &str, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut value = serde_json::from_slice(&fixture_bytes(fixture)).unwrap();
+    change(&mut value);
+    serde_json::to_vec(&value).unwrap()
+}
+
 /// the real network for a `live_` test, with counters of its own and the `credentials` it
 /// signs in with, none for a service anyone may read.
 pub(crate) fn live(

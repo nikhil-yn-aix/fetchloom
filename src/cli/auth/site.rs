@@ -1202,18 +1202,8 @@ mod tests {
     /// folder, or a file that is not text.
     #[test]
     fn a_cookies_file_typed_wrong_is_a_usage_error() {
-        let context = crate::cli::Context::new(crate::output::Output::new(
-            crate::output::Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
+        let context = crate::cli::Context::new(crate::test_support::plain_output(
             crate::output::Level::Quiet,
-            false,
-            false,
         ));
         let folder = tempfile::tempdir().unwrap();
         let binary = folder.path().join("junk.txt");

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::LockedFile;
 use crate::digest::{Hasher, Md5, Sha256};
 use crate::error::{Error, Kind};
-use crate::name::LONGEST_PATH;
+use crate::name::{LONGEST_PATH, LONGEST_URL};
 
 /// the folder beside data.lock that holds the lists.
 pub(crate) const FOLDER: &str = "data.lock.d";
@@ -32,10 +32,6 @@ const LEVEL: i32 = 9;
 const WINDOW_LOG: u32 = 27;
 /// the longest line a part may hold, so one damaged line cannot fill memory.
 const LONGEST: u64 = 1 << 20;
-/// the longest link a row may hold, in bytes, far past what servers take in a request. with
-/// [`LONGEST_PATH`] it keeps a cloned part of long rows, a few bytes each once compressed, from
-/// asking for gigabytes.
-pub(crate) const LONGEST_URL: usize = 64 << 10;
 /// what to do about a list whose columns this fetchloom does not know.
 const NEWER: &str = "install a newer fetchloom to read it; if someone edited data.lock.d by hand, restore it from git";
 /// how to recover a list fetchloom cannot use.

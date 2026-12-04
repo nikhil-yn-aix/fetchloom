@@ -3,17 +3,11 @@ use std::time::Instant;
 use super::*;
 use crate::digest::Md5;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Reference, Remote};
 use crate::test_support::block_on;
 
 const IRIS: &str = "https://zenodo.org/api/records/3608990";
-
-fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("zenodo/iris.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 #[test]
 fn lists_every_field_of_iris_in_one_request() {
@@ -56,7 +50,7 @@ fn large_records_need_no_separate_file_requests() {
 fn concepts_pin_the_concrete_record_when_resolved_again() {
     let concept = "https://zenodo.org/api/records/3608989";
     let recorded = Recorded::default()
-        .fixture(concept, "zenodo/concept.json")
+        .fixture(concept, "zenodo/iris.json")
         .fixture(IRIS, "zenodo/iris.json");
     let listing = block_on(Record::zenodo("3608989").unwrap().resolve(&recorded)).unwrap();
     assert_eq!(listing.resolved.to_string(), "zenodo:3608990");
@@ -76,7 +70,7 @@ fn answers_must_match_the_requested_record_or_concept() {
         ("3608989", 3_608_990, Some("3608989"), true),
     ] {
         let url = format!("https://zenodo.org/api/records/{requested}");
-        let body = changed(|value| {
+        let body = changed("zenodo/iris.json", |value| {
             value["id"] = id.into();
             value["conceptrecid"] = concept.into();
         });
@@ -96,7 +90,9 @@ fn answers_must_match_the_requested_record_or_concept() {
 
 #[test]
 fn file_keys_are_one_encoded_url_segment() {
-    let body = changed(|value| value["files"][0]["key"] = "folder/data #1%?.csv".into());
+    let body = changed("zenodo/iris.json", |value| {
+        value["files"][0]["key"] = "folder/data #1%?.csv".into();
+    });
     let recorded = Recorded::default().on(IRIS, 200, body);
     let listing = block_on(Record::zenodo("3608990").unwrap().resolve(&recorded)).unwrap();
     assert_eq!(listing.files[0].path, "folder/data #1%?.csv");
@@ -137,7 +133,7 @@ fn restricted_records_do_not_look_empty() {
 
 #[test]
 fn embargoed_records_explain_the_access_condition() {
-    let body = changed(|value| {
+    let body = changed("zenodo/iris.json", |value| {
         value["metadata"]["access_right"] = "embargoed".into();
         value["files"] = serde_json::json!([]);
     });
@@ -158,7 +154,9 @@ fn embargoed_records_explain_the_access_condition() {
 #[test]
 fn a_held_back_record_listed_for_this_account_downloads_and_needs_a_login() {
     for right in ["restricted", "embargoed", "closed"] {
-        let body = changed(|value| value["metadata"]["access_right"] = right.into());
+        let body = changed("zenodo/iris.json", |value| {
+            value["metadata"]["access_right"] = right.into();
+        });
         let recorded = Recorded::default().on(IRIS, 200, body);
         let listing = block_on(Record::zenodo("3608990").unwrap().resolve(&recorded)).unwrap();
         assert_eq!(listing.files.len(), 1, "{right}");
@@ -195,7 +193,7 @@ fn a_record_that_cannot_be_trusted_says_why() {
         ),
     ];
     for (row, change, reason) in rows {
-        let recorded = Recorded::default().on(IRIS, 200, changed(change));
+        let recorded = Recorded::default().on(IRIS, 200, changed("zenodo/iris.json", change));
         let Err(error) = block_on(Record::zenodo("3608990").unwrap().resolve(&recorded)) else {
             panic!("{row}: the record was used");
         };
@@ -214,7 +212,9 @@ fn a_record_that_cannot_be_trusted_says_why() {
 
 #[test]
 fn escaping_paths_reach_the_shared_listing_check() {
-    let body = changed(|value| value["files"][0]["key"] = "../iris.csv".into());
+    let body = changed("zenodo/iris.json", |value| {
+        value["files"][0]["key"] = "../iris.csv".into();
+    });
     let recorded = Recorded::default().on(IRIS, 200, body);
     let reference = Reference::parse("zenodo:3608990").unwrap().reference;
     assert_eq!(

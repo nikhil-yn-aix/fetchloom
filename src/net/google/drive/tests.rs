@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use super::super::tests::{authorizations, login, server, through, tokens, transport};
+use super::super::tests::{authorizations, login, server, through, tokens};
 use super::*;
-use crate::net::scripted::reply;
+use crate::net::scripted::{reply, transport};
 use crate::net::{Google, Offline, Options, Splitting};
 use crate::test_support::block_on;
 

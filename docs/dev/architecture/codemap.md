@@ -373,10 +373,10 @@ the cli tests run the real binary in a sandbox; [building and testing](../engine
 | `tests/support/links.rs` | a folder that links to another, a junction on windows, shared by unit and cli tests | `link_folder` |  |
 | `tests/support/paths.rs` | the workspace folder, shared by unit and cli tests | `workspace` |  |
 | `tests/support/ports.rs` | an address where every connection is refused, shared by unit and cli tests | `Refusing` |  |
-| `src/test_support.rs` | what unit tests of many modules share: a runtime to block on, and objects to store in a cache and damage as a person's tools can | `block_on`, `store` | `seal`, `rewrite`, `hardlinks`, `hold` |
+| `src/test_support.rs` | what unit tests of many modules share: a runtime to block on, an output that prints nothing, and objects to store in a cache and damage as a person's tools can | `block_on`, `plain_output`, `store` | `seal`, `rewrite`, `hardlinks`, `hold` |
 | `tests/support/skips.rs` | a skip that fails instead where `FETCHLOOM_TEST_REQUIRE` names the missing capability | `skip` |  |
-| `src/net/scripted.rs` | a local server that answers each connection with scripted bytes, for network unit tests | `serve` |  |
-| `src/source/recorded.rs` | answers recorded from real services, replayed in source unit tests, and the real network the `live_` tests reach | `Recorded` | `on`, `fixture`, `next`, `total`, `asked`, `answer`, `fail`, `echo`, `at_most`, `paths`, `live` |
+| `src/net/scripted.rs` | a local server that answers each connection with scripted bytes, and a client to reach it, for network unit tests | `serve`, `transport` | `redirects`, `heard` |
+| `src/source/recorded.rs` | answers recorded from real services, replayed in source unit tests, and the real network the `live_` tests reach | `Recorded` | `on`, `fixture`, `changed`, `next`, `total`, `asked`, `answer`, `fail`, `echo`, `at_most`, `paths`, `live` |
 | `src/source/conformance.rs` | the conformance suite every source adapter runs: a row per source and the properties each row holds on hostile answers | `rows` | `Subject`, `HANDED_OFF` |
 | `src/archive/samples.rs` | archives built at test time, and a scratch cache to unpack them into | `Scratch` |  |
 | `src/output/screen.rs` | a terminal that records what progress bars draw, for tests that wait on a drawn line | `Screen` | `records`, `text`, `shows` |

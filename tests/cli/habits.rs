@@ -66,6 +66,59 @@ fn a_deleted_dataset_folder_names_drop_once() -> Result {
     Ok(())
 }
 
+/// data.lock deleted to start over, a common reset: a sync that pins the dataset to other bytes
+/// than data/ holds says so before it replaces them, naming the dataset and `git checkout`, and
+/// goes on. the same bytes, or data.lock left in place, say nothing.
+#[test]
+fn a_deleted_lock_that_repins_other_bytes_warns_before_replacing() -> Result {
+    let sandbox = Sandbox::new()?;
+    let server = iris_server()?;
+    with_iris(&sandbox, &server)?;
+    let lock = sandbox.work().join("data.lock");
+    let placed = sandbox.work().join("data/iris/iris.csv");
+    let repinned = |args: &[&str]| -> Result<serde_json::Value> {
+        let output = sandbox.run(args)?;
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr)?);
+        json(&output)
+    };
+    let ask = |document: &serde_json::Value| {
+        document["warnings"].as_array().map_or(0, |all| {
+            all.iter().filter(|w| w["kind"] == "lock.repinned").count()
+        })
+    };
+    delete(&lock)?;
+    let same = repinned(&["--json", "sync"])?;
+    assert_eq!(ask(&same), 0, "{same}");
+    assert!(lock.exists());
+    delete(&lock)?;
+    let newer = b"species\nsetosa\n";
+    server.turns(
+        PATH,
+        (0..8).map(|_| file(newer, "\"v2\"")).collect::<Vec<_>>(),
+    );
+    let changed = repinned(&["--json", "sync"])?;
+    assert_eq!(ask(&changed), 1, "{changed}");
+    let warning = crate::support::warning(&changed, "lock.repinned");
+    assert_eq!(
+        warning["message"],
+        "data.lock was missing, and iris now pins other bytes than data/iris holds"
+    );
+    assert!(
+        warning["help"]
+            .as_str()
+            .is_some_and(|help| help.contains("`git checkout data.lock`")),
+        "{warning}"
+    );
+    assert_eq!(
+        warning["details"],
+        serde_json::json!(["data/iris/iris.csv"])
+    );
+    assert_eq!(fs::read(&placed)?, newer);
+    let kept = repinned(&["--json", "sync"])?;
+    assert_eq!(ask(&kept), 0, "{kept}");
+    Ok(())
+}
+
 /// the data folder moved away whole, as to give it another name, comes back with the next sync,
 /// which says once where its place is set, and names no dataset to drop.
 #[test]

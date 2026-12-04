@@ -85,6 +85,9 @@ pub(crate) enum Warning {
     LicenseRestricted,
     /// a dataset waits for its file list, which data.lock names and data.lock.d lacks.
     LockListMissing,
+    /// data.lock was missing, and a dataset it now pins holds other bytes than the files placed
+    /// for it before.
+    LockRepinned,
     /// data.lock.d holds lists data.lock no longer names.
     LockStalePart,
     /// a merge kept one side's entry of a dataset, which the other side writes differently
@@ -212,6 +215,7 @@ impl Warning {
             Warning::ImportSkipped => "import.skipped",
             Warning::LicenseRestricted => "license.restricted",
             Warning::LockListMissing => "lock.list_missing",
+            Warning::LockRepinned => "lock.repinned",
             Warning::LockStalePart => "lock.stale_part",
             Warning::MergeFormatting => "merge.formatting",
             Warning::MergeLeftOut => "merge.left_out",

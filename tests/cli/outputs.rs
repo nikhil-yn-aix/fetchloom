@@ -2380,6 +2380,12 @@ fn an_output_never_takes_in_another_datasets_files() -> Result {
         assert_eq!(fs::read_to_string(work.join("data.toml"))?, toml);
         assert_eq!(fs::read_to_string(work.join("data.lock"))?, lock);
     }
+    // a person who meant their own files is first told to name the folder that holds them
+    let here = text(&sandbox.run(&["add", ".", "--as", "other"])?.stderr)?;
+    assert!(
+        here.contains("\n  help: to add files from here, name the folder that holds them, as in `fetchloom add ./measurements`; to pin what a pipeline writes, name its folder, as in `fetchloom add ./data/processed --as processed`\n"),
+        "{here}"
+    );
     Ok(())
 }
 

@@ -322,6 +322,47 @@ fn supplying_the_same_folder_again_changes_no_pins() -> Result {
     Ok(())
 }
 
+/// a folder that holds only what the system or a tool makes says so, naming those files, not that
+/// it holds no plain file, and nothing is pinned.
+#[test]
+fn a_folder_of_only_system_files_says_that_is_all_it_holds() -> Result {
+    let sandbox = Sandbox::new()?;
+    let pictures = sandbox.folder("pictures")?;
+    fs::write(pictures.join("Thumbs.db"), b"x")?;
+    fs::write(pictures.join("desktop.ini"), b"x")?;
+    let notes = sandbox.folder("notes")?;
+    fs::write(notes.join(".notes.txt.swp"), b"x")?;
+    let both = sandbox.folder("both")?;
+    fs::write(both.join(".DS_Store"), b"x")?;
+    fs::write(both.join("draft.txt~"), b"x")?;
+    sandbox.folder("empty")?;
+    for (path, said) in [
+        (
+            "../pictures",
+            "error: ../pictures holds only Thumbs.db and desktop.ini, files the system makes, which an import leaves out\n  help: name a folder that holds files of your own\n",
+        ),
+        (
+            "../notes",
+            "error: ../notes holds only .notes.txt.swp, working files of editors and tools, which an import leaves out\n",
+        ),
+        (
+            "../both",
+            "error: ../both holds only .DS_Store and draft.txt~, files the system and tools make, which an import leaves out\n",
+        ),
+        (
+            "../empty",
+            "error: ../empty holds no plain file to import\n  help: name a folder that holds files, or loosen --select and --exclude\n",
+        ),
+    ] {
+        let output = sandbox.run(&["add", path])?;
+        let stderr = text(&output.stderr)?;
+        assert_eq!(output.status.code(), Some(2), "{path}: {stderr}");
+        assert!(stderr.contains(said), "{path}: {stderr}");
+    }
+    assert!(!sandbox.work().join("data.lock").exists());
+    Ok(())
+}
+
 /// a mac writes `.DS_Store` into a folder a person opens and `._` files beside each file on a disk
 /// not its own; they are no data, so a supply after finder wrote more still matches the pins. a
 /// link is left out too, with a warning, as fetchloom never follows one.

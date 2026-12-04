@@ -350,7 +350,7 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::*;
-    use crate::output::{Level, Style};
+    use crate::output::Level;
     use crate::project::lock::{Locked, LockedFile};
     use crate::project::state::{Placed, State};
     use crate::units::nanos;
@@ -360,19 +360,7 @@ mod tests {
     const EDITED: &[u8] = b"station,temperature\nlerwick,9.2\n";
 
     fn context() -> Context {
-        Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ))
+        Context::new(crate::test_support::plain_output(Level::Quiet))
     }
 
     /// a project whose data folder is `inputs`, with a cache beside it.

@@ -1,7 +1,6 @@
 use std::ffi::OsString;
-use std::sync::Mutex;
 
-use super::scripted::{reply, serve};
+use super::scripted::{heard, redirects, reply, serve, transport};
 use super::*;
 use crate::test_support::block_on;
 
@@ -162,43 +161,6 @@ fn a_semantic_scholar_key_goes_to_its_api_alone() {
     }
 }
 
-/// a client that carries the requests `send` shapes to a local server. it installs the crypto
-/// provider itself, since fetchloom installs it only when it first goes online.
-fn transport() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
-}
-
-/// a server on this machine that redirects to each of `locations` in turn, then answers.
-fn server(locations: &[String]) -> (Url, Arc<Mutex<Vec<String>>>) {
-    let mut responses: Vec<_> = locations
-        .iter()
-        .map(|location| reply("302 Found", &[("Location", location)], b""))
-        .collect();
-    responses.push(reply("200 OK", &[], b""));
-    serve(responses)
-}
-
-/// the value of `header` in each request the server took.
-fn sent(asked: &Mutex<Vec<String>>, header: &str) -> Vec<Option<String>> {
-    asked
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|head| {
-            head.lines().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case(header)
-                    .then(|| value.trim().to_owned())
-            })
-        })
-        .collect()
-}
-
 #[test]
 fn redirects_never_restore_credentials_after_leaving_the_first_origin() {
     for (index, (host, value)) in OWNERS.iter().enumerate() {
@@ -212,7 +174,7 @@ fn redirects_never_restore_credentials_after_leaving_the_first_origin() {
             let client = transport();
             let start = Url::parse(&format!("https://{host}/start")).unwrap();
             trust_all(&net, [start.as_str(), away.as_str()]);
-            let (local, asked) = server(&[
+            let (local, asked) = redirects(&[
                 format!("https://{host}/same-origin"),
                 away,
                 format!("https://{host}/back"),
@@ -224,7 +186,7 @@ fn redirects_never_restore_credentials_after_leaving_the_first_origin() {
             }));
             assert!(answer.is_ok(), "the scripted redirect chain must finish");
             assert_eq!(
-                sent(&asked, "authorization"),
+                heard(&asked, "authorization"),
                 [
                     Some((*value).to_owned()),
                     Some((*value).to_owned()),
@@ -387,14 +349,14 @@ fn a_redirect_to_another_port_of_the_same_host_carries_no_key() {
         trust_all(&net, [start, away]);
         let client = transport();
         let start = Url::parse(start).unwrap();
-        let (local, asked) = server(&[away.to_owned(), start.join("back").unwrap().to_string()]);
+        let (local, asked) = redirects(&[away.to_owned(), start.join("back").unwrap().to_string()]);
         let answer = block_on(net.send(&start, |request| {
             let request = request.build().unwrap();
             client.get(local.clone()).headers(request.headers().clone())
         }));
         assert!(answer.is_ok());
         assert_eq!(
-            sent(&asked, "authorization"),
+            heard(&asked, "authorization"),
             [Some(key.to_owned()), None, None],
             "{start}"
         );
@@ -463,7 +425,7 @@ fn an_answer_says_whether_a_key_went_with_any_hop() {
             std::iter::once(start).chain(hops.iter().map(String::as_str)),
         );
         let client = transport();
-        let (local, _) = server(&hops);
+        let (local, _) = redirects(&hops);
         let Ok(answer) = block_on(net.send(&Url::parse(start).unwrap(), |request| {
             let request = request.build().unwrap();
             client.get(local.clone()).headers(request.headers().clone())
@@ -488,13 +450,13 @@ fn redirect_headers(net: &Net, start: &str, hops: &[String], header: &str) -> Ve
     );
     let start = Url::parse(start).unwrap();
     let client = transport();
-    let (local, asked) = server(hops);
+    let (local, asked) = redirects(hops);
     let answer = block_on(net.send(&start, |request| {
         let request = request.build().unwrap();
         client.get(local.clone()).headers(request.headers().clone())
     }));
     assert!(answer.is_ok(), "the local redirect chain must finish");
-    sent(&asked, header)
+    heard(&asked, header)
 }
 
 #[test]
@@ -737,7 +699,7 @@ fn a_listed_bucket_refused_without_a_key_is_asked_again_once_signed() {
         .join("lab-raw/raw/a%20b+c.csv?versionId=v%2B1")
         .unwrap();
     assert_eq!(block_on(net.get(&object)).unwrap().status, 200);
-    let authorizations = sent(&asked, "authorization");
+    let authorizations = heard(&asked, "authorization");
     assert_eq!(authorizations[0], None);
     let heads = asked.lock().unwrap().clone();
     assert_eq!(heads.len(), 3);
@@ -779,7 +741,7 @@ fn only_a_listed_buckets_requests_are_signed_and_never_a_presigned_link() {
             panic!("{start} was not answered");
         };
         assert_eq!(answer.status(), 403, "{start}");
-        assert_eq!(sent(&asked, "authorization"), [None], "{start}");
+        assert_eq!(heard(&asked, "authorization"), [None], "{start}");
         let keyed = answer.extensions().get::<crate::net::s3::Keyed>();
         if start.host_str() == Some("other-lab.s3.amazonaws.com") {
             assert_eq!(
@@ -824,7 +786,7 @@ fn no_key_signs_a_request_over_plain_http() {
         error.message,
         "fetchloom sends no AWS key over plain http to http://minio.lab.example, where anyone on the way, a proxy too, could read and reuse it"
     );
-    assert_eq!(sent(&asked, "authorization"), [None]);
+    assert_eq!(heard(&asked, "authorization"), [None]);
 }
 
 #[test]
@@ -850,10 +812,10 @@ fn a_signature_never_follows_a_redirect() {
         panic!("the redirect chain was not answered");
     };
     assert_eq!(answer.status(), 200);
-    let authorizations = sent(&asked, "authorization");
+    let authorizations = heard(&asked, "authorization");
     assert_eq!(authorizations.len(), 3);
     assert_eq!(authorizations[0], None);
     assert!(authorizations[1].is_some());
     assert_eq!(authorizations[2], None);
-    assert_eq!(sent(&asked, "x-amz-security-token")[2], None);
+    assert_eq!(heard(&asked, "x-amz-security-token")[2], None);
 }

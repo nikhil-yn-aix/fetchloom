@@ -14,6 +14,11 @@ const LONGEST: usize = 200;
 /// file or a folder's entry: linux takes no longer one. data.lock keeps no more either.
 pub(crate) const LONGEST_PATH: usize = 4096;
 
+/// the longest link a listed file may have, in bytes, far past what servers take in a request.
+/// with [`LONGEST_PATH`] it keeps a cloned data.lock part of long rows, a few bytes each once
+/// compressed, from asking for gigabytes.
+pub(crate) const LONGEST_URL: usize = 64 << 10;
+
 /// the most characters a dataset name has.
 pub(crate) const DATASET_NAME_MOST: usize = 64;
 

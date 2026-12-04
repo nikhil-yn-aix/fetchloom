@@ -1527,8 +1527,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::output::{Level, Output, Style};
-    use crate::test_support::block_on;
+    use crate::output::Level;
+    use crate::test_support::{block_on, plain_output};
 
     /// kaggle.json pasted at the prompt is kept as kaggle's tools write it; anything else is
     /// refused, saying what kaggle.json needs.
@@ -1554,15 +1554,7 @@ mod tests {
     }
 
     fn context() -> Arc<Context> {
-        let style = Style {
-            color: false,
-            unicode: false,
-            interactive: false,
-            watched: false,
-            links: false,
-            accessible: false,
-        };
-        Arc::new(Context::new(Output::new(style, Level::Quiet, false, false)))
+        Arc::new(Context::new(plain_output(Level::Quiet)))
     }
 
     /// a store that is locked names how to unlock it: on macos the command that asks for the

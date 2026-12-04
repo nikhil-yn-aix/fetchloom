@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::*;
-use crate::net::scripted::{answering, reply};
+use crate::net::scripted::{answering, reply, transport};
 use crate::net::{Offline, Options, Splitting};
 use crate::test_support::block_on;
 
@@ -97,17 +97,6 @@ fn net_with(google: Google) -> Net {
         Arc::new(|_| {}),
     )
     .with_google(google)
-}
-
-/// a client that carries the requests `send` shapes to a local server. it installs the crypto
-/// provider itself, since fetchloom installs it only when it first goes online.
-pub(super) fn transport() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
 }
 
 /// sends a GET of `link` through `net`, carried to `local` with every header `net` gave it.

@@ -144,6 +144,7 @@ a warning's `kind` says what it is about, so a script can act on one without rea
 | `import.skipped` | an import left out links or special files, which fetchloom never follows; `details` names them |
 | `license.restricted` | a dataset's license does not allow some uses, which the message names |
 | `lock.list_missing` | a dataset waits for its file list, which data.lock names and `data.lock.d` lacks, as in a clone of a commit that left it out; every other dataset is used. `details` names the part |
+| `lock.repinned` | data.lock was missing, and a dataset it now pins holds other bytes than the files placed for it before, which the sync replaces; `details` names those files, and `git checkout data.lock` brings the old pins back |
 | `lock.stale_part` | `data.lock.d` holds lists data.lock no longer names; `details` names them |
 | `merge.formatting` | a merge kept one side's entry of a dataset, which the other side writes differently only in comments or spacing |
 | `merge.left_out` | a side `lock --ours` or `--theirs` chose left out the other side's change of a dataset, which the message gives |

@@ -5249,19 +5249,7 @@ mod tests {
     }
 
     fn quiet() -> Output {
-        Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        )
+        crate::test_support::plain_output(Level::Quiet)
     }
 
     /// a project whose weather folder holds a copy an interrupted sync left behind, and a file

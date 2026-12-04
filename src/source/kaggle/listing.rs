@@ -264,7 +264,7 @@ impl Dataset {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::recorded::{Recorded, asked, fixture_bytes};
+    use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
     use crate::test_support::block_on;
 
     const API: &str = "https://api.kaggle.com/v1/datasets";
@@ -280,13 +280,6 @@ mod tests {
     /// the first page of files at a version.
     fn files(reference: &str, version: u32) -> String {
         format!("{API}/list/{reference}?datasetVersionNumber={version}&pageSize=200")
-    }
-
-    /// a recorded answer with one change made to it.
-    fn changed(fixture: &str, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-        let mut value = serde_json::from_slice(&fixture_bytes(fixture)).unwrap();
-        change(&mut value);
-        serde_json::to_vec(&value).unwrap()
     }
 
     /// kaggle as it answered for uciml/iris, whose newest version is 2.

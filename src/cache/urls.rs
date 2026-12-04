@@ -757,12 +757,19 @@ mod tests {
     #[test]
     fn the_shards_keep_a_small_part_of_the_open_files() {
         assert_eq!(retained(None), SHARDS);
-        assert_eq!(retained(Some(1 << 20)), SHARDS);
-        assert_eq!(retained(Some(1024)), SHARDS);
-        assert_eq!(retained(Some(64)), 2);
-        assert_eq!(retained(Some(31)), 0);
-        for open in 0..4096 {
-            assert!(2 * retained(Some(open)) as u64 <= open / 16, "{open}");
+        for (open, kept) in [
+            (0, 0),
+            (31, 0),
+            (32, 1),
+            (63, 1),
+            (64, 2),
+            (32 * SHARDS as u64 - 1, SHARDS - 1),
+            (32 * SHARDS as u64, SHARDS),
+            (1 << 20, SHARDS),
+            (u64::MAX, SHARDS),
+        ] {
+            assert_eq!(retained(Some(open)), kept, "{open}");
+            assert!(2 * kept as u64 <= open / 16, "{open}");
         }
     }
 

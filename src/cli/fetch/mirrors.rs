@@ -1055,7 +1055,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
-    use crate::output::{Level, Output, Style};
+    use crate::output::Level;
     use crate::test_support::block_on;
 
     /// a web mirror that refuses says how to sign in to its host; another answer points at whoever
@@ -1078,19 +1078,7 @@ mod tests {
     /// listing what the cache lacks looks at every file, so a run with nowhere to ask never does.
     #[test]
     fn a_run_without_a_mirror_lists_nothing_to_ask_for() {
-        let context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let context = Context::new(crate::test_support::plain_output(Level::Quiet));
         let folder = tempfile::tempdir().unwrap();
         let cache = Cache::open(folder.path().join("cache")).unwrap();
         let net = Arc::new(context.net());
@@ -1153,19 +1141,7 @@ mod tests {
     /// run: no later step tries it again first, with its retries, before the next mirror.
     #[test]
     fn a_mirror_skipped_after_it_answered_is_asked_nothing_more() {
-        let context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let context = Context::new(crate::test_support::plain_output(Level::Quiet));
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(
             folder.path().join(crate::mirror::MARKER),
@@ -1192,19 +1168,7 @@ mod tests {
     /// pinned files no mirror had and unhashed new ones are refused together, counted apart.
     #[test]
     fn mirror_only_mode_tells_pinned_files_from_new_ones() {
-        let mut context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let mut context = Context::new(crate::test_support::plain_output(Level::Quiet));
         let lab = Location::Folder(std::path::PathBuf::from("/mnt/lab"));
         context.mirrors = Mirrored::new(Mirrors::new(Vec::new(), &[lab], true));
         let pinned = (

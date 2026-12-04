@@ -320,10 +320,39 @@ fn a_unix_sum_line_is_refused_as_a_sum_fetchloom_cannot_check() {
     );
 }
 
-/// a list gives no path or link longer than data.lock keeps.
+/// a list gives a path or link of the most data.lock keeps, and none a byte longer.
 #[test]
 fn a_list_bounds_its_paths_and_links_as_data_lock_does() {
-    assert_eq!(LONGEST_LINK, crate::project::lock::lists::LONGEST_URL);
+    let list = List::Project("links.txt".to_owned());
+    let link = |extra: usize| {
+        let bare = "https://example.org//x.csv";
+        let pad = "d".repeat(LONGEST_URL - bare.len() + extra);
+        format!("https://example.org/{pad}/x.csv")
+    };
+    let path = |extra: usize| {
+        format!(
+            "{}{}",
+            "p/".repeat(LONGEST_PATH / 2 - 1),
+            "p".repeat(2 + extra)
+        )
+    };
+    assert_eq!(link(0).len(), LONGEST_URL);
+    assert_eq!(path(0).len(), LONGEST_PATH);
+    for (path, link, refused) in [
+        (path(0), link(0), None),
+        (path(1), link(0), Some("a path")),
+        (path(0), link(1), Some("a link")),
+    ] {
+        let text = format!("{path} {SHA} {link}");
+        let listed = listing(&list, read("links.txt", text.as_bytes(), 10).unwrap(), None);
+        match refused {
+            None => assert_eq!(listed.unwrap().files.len(), 1),
+            Some(what) => assert_eq!(
+                listed.unwrap_err().message,
+                format!("line 1 of links.txt gives {what} longer than data.lock keeps")
+            ),
+        }
+    }
 }
 
 /// a list on this machine has no folder, so each line gives its file's link; a link that would

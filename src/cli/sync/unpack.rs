@@ -1288,19 +1288,7 @@ mod tests {
     use crate::test_support::store;
 
     fn context() -> Context {
-        let mut context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let mut context = Context::new(crate::test_support::plain_output(Level::Quiet));
         context.offline = Offline::Flag;
         context.threads = crate::threads::Threads::read(&|_| Some("1".into())).unwrap();
         context

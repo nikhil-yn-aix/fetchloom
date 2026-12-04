@@ -450,6 +450,31 @@ const NAMED: [&str; 3] = [
     "the cache   one copy of each file, shared by all your projects",
 ];
 
+/// `/?`, `/h` and `/help`, a windows reflex, show the help `--help` does, and `clone` is answered
+/// with what a clone of a project needs, not a dataset called clone.
+#[test]
+fn windows_help_words_show_help_and_clone_says_what_a_clone_needs() -> Result {
+    let sandbox = Sandbox::new()?;
+    let long = sandbox.run(&["--help"])?;
+    for ask in ["/?", "/h", "/help"] {
+        let output = sandbox.run(&[ask])?;
+        assert_eq!(output.status.code(), Some(0), "{ask}");
+        assert_eq!(output.stdout, long.stdout, "{ask}");
+    }
+    assert_eq!(
+        sandbox.run(&["add", "/?"])?.stdout,
+        sandbox.run(&["add", "--help"])?.stdout
+    );
+    let clone = text(&sandbox.run(&["clone"])?.stderr)?;
+    assert!(
+        clone.contains(
+            "error: there is no command called \"clone\"\n  help: clone the git repository, then run `fetchloom sync`\n"
+        ),
+        "{clone}"
+    );
+    Ok(())
+}
+
 /// the welcome says where to start, with a first command that needs the network and one that
 /// does not, and that a clone needs only sync.
 #[test]
@@ -457,7 +482,7 @@ fn a_bare_run_prints_a_short_welcome_with_a_first_command() -> Result {
     let output = Sandbox::new()?.run(&[])?;
     assert!(output.status.success());
     let stdout = text(&output.stdout)?;
-    assert!(stdout.lines().count() <= 18, "{stdout}");
+    assert!(stdout.lines().count() <= 19, "{stdout}");
     assert!(
         stdout.starts_with(&format!(
             "fetchloom {}\nexact research data for every project, on every machine\n\n",
@@ -473,7 +498,7 @@ fn a_bare_run_prints_a_short_welcome_with_a_first_command() -> Result {
         assert!(!stdout.contains(line), "{line}");
     }
     for first in [
-        "start in a folder for your project:\n  mkdir iris-study && cd iris-study\n  fetchloom add iris ",
+        "start in a folder for your project:\n  mkdir iris-study\n  cd iris-study\n  fetchloom add iris ",
         "\n  fetchloom add ../measurements ",
         "in a project you cloned:\n  fetchloom sync ",
     ] {
@@ -1011,9 +1036,9 @@ fn the_welcome_wraps_between_words_and_the_pin_shows_where_it_fits() -> Result {
         words(&piped),
         "no word is split or lost\n{narrow}"
     );
-    let (_, short) = at("rows 18 cols 120")?.unwrap_or_default();
+    let (_, short) = at("rows 19 cols 120")?.unwrap_or_default();
     assert!(!short.contains(&pin), "{short}");
-    let (_, tall) = at("rows 19 cols 120")?.unwrap_or_default();
+    let (_, tall) = at("rows 20 cols 120")?.unwrap_or_default();
     assert!(tall.contains(&pin), "{tall}");
     Ok(())
 }

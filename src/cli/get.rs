@@ -2230,7 +2230,7 @@ mod tests {
     }
     #[test]
     fn get_plans_from_the_member_record_it_already_checked() {
-        use crate::output::{Level, Output, Style};
+        use crate::output::Level;
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let archive = crate::test_support::store(&cache, b"packed");
@@ -2249,19 +2249,7 @@ mod tests {
             url: "https://example.org/files.zip".into(),
             unpacks_to: None,
         }];
-        let context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let context = Context::new(crate::test_support::plain_output(Level::Quiet));
         let known = crate::test_support::block_on(unpack(
             &context,
             &cache,

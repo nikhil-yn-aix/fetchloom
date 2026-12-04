@@ -318,7 +318,7 @@ impl fmt::Display for Competition {
 mod tests {
     use super::*;
     use crate::glob::Glob;
-    use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
+    use crate::source::recorded::{Recorded, asked, changed, fixture_bytes, paths};
     use crate::test_support::block_on;
 
     const API: &str = "https://api.kaggle.com/v1/competitions";
@@ -339,10 +339,9 @@ mod tests {
     /// kaggle's answer about titanic, recorded without an account, as a signed-in account that
     /// accepted the rules would get it.
     fn entered() -> Vec<u8> {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&fixture_bytes("kaggle/titanic-competition.json")).unwrap();
-        value["userHasEntered"] = true.into();
-        serde_json::to_vec(&value).unwrap()
+        changed("kaggle/titanic-competition.json", |value| {
+            value["userHasEntered"] = true.into();
+        })
     }
 
     /// kaggle for an account that accepted titanic's rules. listing a competition's files needs

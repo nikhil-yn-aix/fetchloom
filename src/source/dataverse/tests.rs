@@ -3,7 +3,7 @@ use std::time::Instant;
 use super::*;
 use crate::digest::{Md5, Sha256};
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Reference, Remote};
 use crate::test_support::block_on;
 
@@ -11,12 +11,6 @@ const ID: &str = "dataverse.harvard.edu/doi:10.7910/DVN/TJCLKP";
 const DATASET: &str = "https://dataverse.harvard.edu/api/datasets/:persistentId/?persistentId=doi%3A10.7910%2FDVN%2FTJCLKP";
 const LATEST: &str = "https://dataverse.harvard.edu/api/datasets/:persistentId/versions/:latest-published?persistentId=doi%3A10.7910%2FDVN%2FTJCLKP";
 const VERSION: &str = "https://dataverse.harvard.edu/api/datasets/:persistentId/versions/5.0?persistentId=doi%3A10.7910%2FDVN%2FTJCLKP";
-
-fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("dataverse/version.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 #[test]
 fn lists_original_bytes_and_nested_paths_in_one_request() {
@@ -109,7 +103,7 @@ fn a_curators_draft_does_not_hide_the_published_version() {
 
 #[test]
 fn restricted_files_are_all_named_instead_of_skipped() {
-    let body = changed(|value| {
+    let body = changed("dataverse/version.json", |value| {
         value["data"]["files"][0]["restricted"] = true.into();
         value["data"]["files"][1]["restricted"] = true.into();
     });
@@ -178,7 +172,8 @@ fn a_listing_that_cannot_be_trusted_says_why() {
         ),
     ];
     for (row, change, reason, helps) in rows {
-        let recorded = Recorded::default().on(LATEST, 200, changed(change));
+        let recorded =
+            Recorded::default().on(LATEST, 200, changed("dataverse/version.json", change));
         let Err(error) = block_on(Dataset::parse(ID).unwrap().resolve(&recorded)) else {
             panic!("{row}: the listing was used");
         };
@@ -192,7 +187,7 @@ fn a_listing_that_cannot_be_trusted_says_why() {
 #[test]
 fn sha256_checksums_are_kept() {
     let hash = "2450eb9ff3db92a1bff370368b0552b270bd4b5ca0745b773c37d2662f94df8e";
-    let body = changed(|value| {
+    let body = changed("dataverse/version.json", |value| {
         value["data"]["files"][1]["dataFile"]["checksum"] =
             serde_json::json!({"type": "SHA-256", "value": hash});
     });
@@ -204,7 +199,7 @@ fn sha256_checksums_are_kept() {
 
 #[test]
 fn unknown_checksum_algorithms_are_not_treated_as_md5() {
-    let body = changed(|value| {
+    let body = changed("dataverse/version.json", |value| {
         value["data"]["files"][1]["dataFile"]["checksum"]["type"] = "SHA-1".into();
     });
     let recorded = Recorded::default().on(LATEST, 200, body);
@@ -239,7 +234,7 @@ fn missing_datasets_are_unresolved() {
 
 #[test]
 fn directory_labels_reach_the_shared_path_check() {
-    let body = changed(|value| {
+    let body = changed("dataverse/version.json", |value| {
         value["data"]["files"][1]["directoryLabel"] = "../code".into();
     });
     let recorded = Recorded::default().on(LATEST, 200, body);

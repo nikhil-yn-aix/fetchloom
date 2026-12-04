@@ -198,6 +198,7 @@ fn habit(command: &str) -> Option<String> {
             "`fetchloom get <name>` downloads once; `fetchloom add <name>` pins it".to_owned()
         }
         "pull" => "`fetchloom sync` puts the files data.lock pins into data/".to_owned(),
+        "clone" => "clone the git repository, then run `fetchloom sync`".to_owned(),
         "update" | "upgrade" => {
             "`fetchloom lock --upgrade` looks for newer data, then `fetchloom sync`".to_owned()
         }
@@ -1206,6 +1207,10 @@ mod tests {
             (
                 "pull",
                 "`fetchloom sync` puts the files data.lock pins into data/",
+            ),
+            (
+                "clone",
+                "clone the git repository, then run `fetchloom sync`",
             ),
             (
                 "update",

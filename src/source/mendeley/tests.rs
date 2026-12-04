@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Access, Reference, Remote};
 use crate::test_support::block_on;
 
@@ -16,12 +16,6 @@ const TITLE: &str =
     "Labeled Optical Coherence Tomography (OCT) and Chest X-Ray Images for Classification";
 const IMAGES: &str = "c8996286-84fb-4a22-83a6-95e6aaf67e67";
 const ANGRY: &str = "0609435c-411c-4740-9956-cf84490a991c";
-
-fn changed(fixture: &str, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes(fixture)).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 fn files(folder: &str, version: u64, start: u64) -> String {
     format!("{API}/files?folder_id={folder}&version={version}&$start={start}")

@@ -2,18 +2,12 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
+use crate::source::recorded::{Recorded, asked, changed, paths};
 use crate::source::{Access, Reference};
 use crate::test_support::block_on;
 
 const IRIS: &str = "https://archive.org/metadata/iris_20240626";
 const LENDING: &str = "https://archive.org/metadata/isbn_9781425795511";
-
-fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("ia/iris.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 fn item(text: &str) -> Item {
     Item::parse(text).unwrap()
@@ -67,7 +61,9 @@ fn a_file_the_item_keeps_private_is_left_out_with_a_reason() {
         ]
     );
 
-    let body = changed(|value| value["files"][0]["private"] = "true".into());
+    let body = changed("ia/iris.json", |value| {
+        value["files"][0]["private"] = "true".into();
+    });
     let recorded = Recorded::default().on(IRIS, 200, body);
     let error = block_on(item("iris_20240626").resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::ReferenceUnresolved);
@@ -80,7 +76,9 @@ fn a_file_the_item_keeps_private_is_left_out_with_a_reason() {
 /// a file in a folder of the item keeps its path, and its link encodes each part of its name.
 #[test]
 fn a_files_path_keeps_its_folders_and_its_link_encodes_its_name() {
-    let body = changed(|value| value["files"][0]["name"] = "tables/data #1%?.csv".into());
+    let body = changed("ia/iris.json", |value| {
+        value["files"][0]["name"] = "tables/data #1%?.csv".into();
+    });
     let recorded = Recorded::default().on(IRIS, 200, body);
     let listing = block_on(item("iris_20240626").resolve(&recorded)).unwrap();
     assert_eq!(listing.files[0].path, "tables/data #1%?.csv");
@@ -104,7 +102,7 @@ fn a_missing_or_dark_item_is_unresolved() {
     );
     assert!(error.help.unwrap().contains("capitals"));
 
-    let body = changed(|value| value["is_dark"] = true.into());
+    let body = changed("ia/iris.json", |value| value["is_dark"] = true.into());
     let recorded = Recorded::default().on(IRIS, 200, body);
     let error = block_on(item("iris_20240626").resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::ReferenceUnresolved);
@@ -114,7 +112,9 @@ fn a_missing_or_dark_item_is_unresolved() {
 /// a collection's own files are its logo and records, not the items it gathers.
 #[test]
 fn a_collection_is_refused_with_how_to_add_its_items() {
-    let body = changed(|value| value["metadata"]["mediatype"] = "collection".into());
+    let body = changed("ia/iris.json", |value| {
+        value["metadata"]["mediatype"] = "collection".into();
+    });
     let recorded = Recorded::default().on(IRIS, 200, body);
     let error = block_on(item("iris_20240626").resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::ReferenceInvalid);
@@ -130,7 +130,9 @@ fn a_collection_is_refused_with_how_to_add_its_items() {
 /// file it marks so, checks nothing and is left out.
 #[test]
 fn a_summed_md5_is_not_a_files_own() {
-    let body = changed(|value| value["files"][0]["summation"] = "md5".into());
+    let body = changed("ia/iris.json", |value| {
+        value["files"][0]["summation"] = "md5".into();
+    });
     let recorded = Recorded::default().on(IRIS, 200, body);
     let listing = block_on(item("iris_20240626").resolve(&recorded)).unwrap();
     assert_eq!(listing.files[0].md5, None);
@@ -160,7 +162,7 @@ fn an_answer_that_cannot_be_trusted_says_why() {
         ),
     ];
     for (row, change, reason) in rows {
-        let recorded = Recorded::default().on(IRIS, 200, changed(change));
+        let recorded = Recorded::default().on(IRIS, 200, changed("ia/iris.json", change));
         let Err(error) = block_on(item("iris_20240626").resolve(&recorded)) else {
             panic!("{row}: the answer was used");
         };
@@ -179,7 +181,9 @@ fn an_answer_that_cannot_be_trusted_says_why() {
 /// an escaping name reaches the listing check every source's answer passes.
 #[test]
 fn an_escaping_name_reaches_the_shared_listing_check() {
-    let body = changed(|value| value["files"][0]["name"] = "../iris.csv".into());
+    let body = changed("ia/iris.json", |value| {
+        value["files"][0]["name"] = "../iris.csv".into();
+    });
     let recorded = Recorded::default().on(IRIS, 200, body);
     let reference = Reference::parse("ia:iris_20240626").unwrap().reference;
     assert_eq!(

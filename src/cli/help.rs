@@ -140,15 +140,17 @@ const ENVIRONMENT: &str = concat!(
                        that every request for huggingface.co goes to
                        instead; hugging face's token never goes there
 
-  NO_COLOR, CLICOLOR, CLICOLOR_FORCE, TERM=dumb   color, as most tools read them
-  CI, AI_AGENT, coding agents' variables   no questions, color or animation
+  NO_COLOR, CLICOLOR, CLICOLOR_FORCE, TERM=dumb
+                       color, as most tools read them
+  CI, AI_AGENT, coding agents' variables
+                       no questions, color or animation
 
 a settings file keeps cache, resources, jobs, host_jobs, retries, timeout,
-ask_above, memory, most_files, the archive_ settings, allowed_origins,
-s3_buckets, gcs_buckets, azure_containers, drive_folders, mirrors,
-mirrors_only, reuse, data_links, web_archives, push_to, cache_budget and rate
-for every run, one per line, as jobs = 16. a variable wins over the file.
-fetchloom settings shows each value and where it came from, and
+ask_above, memory, most_files, archive_files, archive_size and archive_ratio,
+allowed_origins, s3_buckets, gcs_buckets, azure_containers, drive_folders,
+mirrors, mirrors_only, reuse, data_links, web_archives, push_to, cache_budget
+and rate for every run, one per line, as jobs = 16. a variable wins over
+the file. fetchloom settings shows each value and where it came from, and
 fetchloom settings set jobs 16 saves one.
 
 keys are read as each source's own tools read them, and a variable wins over
@@ -683,7 +685,7 @@ pub(super) fn short(topic: &[String]) -> Option<String> {
         let more = if hidden {
             "lists every option"
         } else {
-            "adds the global options and what it changes on disk"
+            "adds the global options and what it writes"
         };
         format!("`fetchloom {} --help` {more}", topic.join(" "))
     };
@@ -847,8 +849,7 @@ mod tests {
         assert_eq!(links.value, None);
     }
 
-    /// the environment topic names every key the settings file takes, the archive_ ones as a
-    /// group.
+    /// the environment topic names every key the settings file takes, each by its own name.
     #[test]
     fn the_environment_topic_names_every_settings_file_key() {
         let paragraph = ENVIRONMENT
@@ -859,8 +860,22 @@ mod tests {
             .split([' ', ',', '\n'])
             .filter(|word| !word.is_empty())
             .collect();
-        for key in crate::settings::keys().filter(|key| !key.starts_with("archive_")) {
+        for key in crate::settings::keys() {
             assert!(words.contains(&key), "{key} is not in: {paragraph}");
+        }
+    }
+
+    /// a variable's description starts at one column, on the row of a name that fits before it
+    /// and on the next line for a longer one, so the rows line up.
+    #[test]
+    fn the_environment_descriptions_start_at_one_column() {
+        for line in ENVIRONMENT.lines().filter(|line| {
+            line.starts_with("  ") && !line.starts_with("   ") && !line.ends_with(',')
+        }) {
+            if let Some(gap) = line[2..].find("  ") {
+                let start = line.len() - line[2 + gap..].trim_start().len();
+                assert_eq!(start, 23, "{line}");
+            }
         }
     }
 

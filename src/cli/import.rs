@@ -1278,11 +1278,15 @@ fn kept(walked: &mut Walked, source: &Source, shown: &str) -> Result<(), Error> 
             })
             .collect();
     }
+    let bare = walked.files.is_empty();
     walked.files.retain(|file| {
         (source.select.is_empty() || matches(&source.select, &file.path))
             && !matches(&source.exclude, &file.path)
     });
     if walked.files.is_empty() {
+        if bare && let Some(error) = holds_only_left_out(walked, shown) {
+            return Err(error);
+        }
         return Err(Error::new(
             Kind::Usage,
             format!("{shown} holds no plain file to import"),
@@ -1290,6 +1294,32 @@ fn kept(walked: &mut Walked, source: &Source, shown: &str) -> Result<(), Error> 
         .help("name a folder that holds files, or loosen --select and --exclude"));
     }
     Ok(())
+}
+
+/// the refusal of a folder that held nothing but what `walked` left out as the system's or a
+/// tool's own, none when it left out neither.
+fn holds_only_left_out(walked: &Walked, shown: &str) -> Option<Error> {
+    let names: Vec<&str> = walked
+        .system
+        .iter()
+        .chain(&walked.dropped)
+        .map(String::as_str)
+        .collect();
+    let by = match (walked.system.is_empty(), walked.dropped.is_empty()) {
+        (_, true) => "files the system makes",
+        (true, _) => "working files of editors and tools",
+        _ => "files the system and tools make",
+    };
+    (!names.is_empty()).then(|| {
+        Error::new(
+            Kind::Usage,
+            format!(
+                "{shown} holds only {}, {by}, which an import leaves out",
+                units::some_of(&names, 3)
+            ),
+        )
+        .help("name a folder that holds files of your own")
+    })
 }
 
 /// refuses a name data.lock could not pin for every machine, as an archive's member is refused,

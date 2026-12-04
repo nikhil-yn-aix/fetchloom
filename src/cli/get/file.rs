@@ -1896,18 +1896,8 @@ mod tests {
     fn a_file_another_run_wrote_meanwhile_is_kept_only_with_the_same_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let context = Context::new(crate::output::Output::new(
-            crate::output::Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
+        let context = Context::new(crate::test_support::plain_output(
             crate::output::Level::Quiet,
-            false,
-            false,
         ));
         let served = b"served";
         let remote = Remote {

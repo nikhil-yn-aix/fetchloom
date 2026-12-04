@@ -1026,19 +1026,7 @@ mod tests {
 
     #[test]
     fn rows_keep_every_fact_in_its_column_and_leave_unknown_cells_blank() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = crate::test_support::plain_output(Level::Quiet);
         let candidates = vec![
             Candidate {
                 reference: Reference::parse("kaggle:uciml/iris").unwrap().reference,
@@ -1648,19 +1636,7 @@ mod tests {
 
     #[test]
     fn one_long_reference_does_not_widen_every_row() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = crate::test_support::plain_output(Level::Quiet);
         let long = format!("hf:datasets/a/{}", "x".repeat(80));
         let candidates = vec![
             Candidate {

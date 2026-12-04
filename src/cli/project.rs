@@ -1781,6 +1781,7 @@ async fn sync_surveyed(
     // a lock whose files cannot all land is refused before it is written, so data.lock never
     // pins what no sync can place. an archive not unpacked yet is checked once it is unpacked
     let plan = plan::from_cache(manifest, &lock, &work.cache)?;
+    work.warn_repinned(manifest, &survey, &before, &plan);
     let written = work.write_lock(&before, &lock)?;
     let changed = written.is_some();
     let pins = engine::repinned(&before, &lock);

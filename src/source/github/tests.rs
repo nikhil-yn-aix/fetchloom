@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Access, Reference};
 use crate::test_support::block_on;
 
@@ -11,12 +11,6 @@ const LATEST: &str = "https://api.github.com/repos/jqlang/jq/releases/latest";
 const REPOSITORY: &str = "https://api.github.com/repos/jqlang/jq";
 /// what github answers a request without a key once its 60 an hour are used up.
 const LIMITED: &[u8] = br#"{"message":"API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.)","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}"#;
-
-fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("github/release.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 fn release(text: &str) -> Release {
     Release::parse(text).unwrap()
@@ -69,7 +63,9 @@ fn the_latest_release_pins_its_tag() {
 /// read back.
 #[test]
 fn a_tag_no_reference_can_hold_is_refused() {
-    let spaced = changed(|release| release["tag_name"] = "jq 1.8.2".into());
+    let spaced = changed("github/release.json", |release| {
+        release["tag_name"] = "jq 1.8.2".into();
+    });
     let recorded = Recorded::default().on(LATEST, 200, spaced);
     let error = block_on(release("jqlang/jq").resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::SourceInvalid);
@@ -83,7 +79,9 @@ fn a_tag_no_reference_can_hold_is_refused() {
 #[test]
 fn a_tag_with_a_slash_stays_one_tag() {
     let url = "https://api.github.com/repos/jqlang/jq/releases/tags/release%2F1.0";
-    let body = changed(|value| value["tag_name"] = "release/1.0".into());
+    let body = changed("github/release.json", |value| {
+        value["tag_name"] = "release/1.0".into();
+    });
     let recorded = Recorded::default().on(url, 200, body);
     for text in [
         "github:jqlang/jq@release/1.0",
@@ -105,7 +103,7 @@ fn a_tag_with_a_slash_stays_one_tag() {
 /// lock pins its bytes. a digest of another algorithm checks nothing fetchloom keeps.
 #[test]
 fn an_asset_without_a_sha256_is_listed_without_one() {
-    let body = changed(|value| {
+    let body = changed("github/release.json", |value| {
         value["assets"][0]["digest"] = serde_json::Value::Null;
         value["assets"][1]["digest"] = "sha512:abcd".into();
     });
@@ -119,7 +117,9 @@ fn an_asset_without_a_sha256_is_listed_without_one() {
 
 #[test]
 fn an_asset_still_uploading_is_listed_as_unavailable() {
-    let body = changed(|value| value["assets"][0]["state"] = "starter".into());
+    let body = changed("github/release.json", |value| {
+        value["assets"][0]["state"] = "starter".into();
+    });
     let recorded = Recorded::default().on(RELEASE, 200, body);
     let listing = block_on(release("jqlang/jq@jq-1.8.2").resolve(&recorded)).unwrap();
     assert_eq!(listing.files.len(), 28);
@@ -252,7 +252,9 @@ fn a_private_repository_release_pins_its_assets_at_the_api() {
     assert_eq!(listing.access, Access::Unknown);
     assert_eq!(anonymous.asked(), [RELEASE]);
 
-    let body = changed(|value| value["assets"][0]["id"] = serde_json::Value::Null);
+    let body = changed("github/release.json", |value| {
+        value["assets"][0]["id"] = serde_json::Value::Null;
+    });
     let without =
         Recorded::default()
             .on(RELEASE, 200, body)
@@ -405,7 +407,7 @@ fn an_answer_that_cannot_be_trusted_says_why() {
         ),
     ];
     for (row, change, reason) in rows {
-        let recorded = Recorded::default().on(RELEASE, 200, changed(change));
+        let recorded = Recorded::default().on(RELEASE, 200, changed("github/release.json", change));
         let Err(error) = block_on(release("jqlang/jq@jq-1.8.2").resolve(&recorded)) else {
             panic!("{row}: the answer was used");
         };

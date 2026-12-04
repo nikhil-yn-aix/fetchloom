@@ -129,12 +129,27 @@ on disk: nothing when the dataset is ready. otherwise it syncs that dataset alon
 
 on disk: nothing. it reads the FETCHLOOM_* variables and the settings file. `settings set` and `settings unset` change the settings file";
 
-    pub(super) const SET: &str = "examples:
+    /// fetchloom's settings folder as the system `os` names it, in `std::env::consts::OS` words.
+    /// the folder is the one `machine::settings_folder` gives, before an override of it.
+    pub(super) fn settings_folder(os: &str) -> &'static str {
+        match os {
+            "windows" => "%APPDATA%\\fetchloom",
+            "macos" => "~/Library/Application Support/fetchloom",
+            _ => "~/.config/fetchloom",
+        }
+    }
+
+    pub(super) fn set(os: &str) -> String {
+        format!(
+            "examples:
   fetchloom settings set jobs 16
   fetchloom settings set push_to /mnt/lab/fetchloom
   fetchloom settings set mirrors /mnt/lab/fetchloom https://data.lab.example
 
-on disk: writes the one setting into your settings file: the file FETCHLOOM_SETTINGS names, else settings.toml in fetchloom's settings folder, ~/.config/fetchloom on linux, making the file and its folder when missing. comments and other settings stay. a value fetchloom would refuse is not written";
+on disk: writes the one setting into your settings file: the file FETCHLOOM_SETTINGS names, else settings.toml in fetchloom's settings folder, {}, making the file and its folder when missing. comments and other settings stay. a value fetchloom would refuse is not written",
+            settings_folder(os)
+        )
+    }
 
     pub(super) const UNSET: &str = "examples:
   fetchloom settings unset jobs
@@ -179,20 +194,30 @@ on disk: writes one folder for each link, or with -o the one file it names, thro
 
 on disk: nothing. prints the exact reference of each match, such as zenodo:3608990, and downloads nothing";
 
-    pub(super) const AUTH: &str = "examples:
+    pub(super) fn auth(os: &str) -> String {
+        format!(
+            "examples:
   fetchloom auth
   fetchloom auth login hf
   fetchloom auth logout zenodo
 
-on disk: nothing. `auth login` saves hugging face and kaggle keys where their own tools read them, logins in .netrc, and other keys in the system's credential store, or where there is none, in credentials.json in fetchloom's settings folder, ~/.config/fetchloom on linux, readable only by you";
+on disk: nothing. `auth login` saves hugging face and kaggle keys where their own tools read them, logins in .netrc, and other keys in the system's credential store, or where there is none, in credentials.json in fetchloom's settings folder, {}, readable only by you",
+            settings_folder(os)
+        )
+    }
 
-    pub(super) const LOGIN: &str = "examples:
+    pub(super) fn login(os: &str) -> String {
+        format!(
+            "examples:
   fetchloom auth login hf
   fetchloom auth login demo.dataverse.org --header x-dataverse-key
   fetchloom auth login data.example.org --browser firefox
   fetchloom auth login hf --with-token < token.txt    # the key on stdin
 
-on disk: hugging face keys go where `hf auth login` puts them, kaggle keys in ~/.kaggle, logins in .netrc, which curl and wget read too unless the login names a port, and other keys in the system's credential store, or where there is none, in credentials.json in fetchloom's settings folder, ~/.config/fetchloom on linux, readable only by you. asks before saving";
+on disk: hugging face keys go where `hf auth login` puts them, kaggle keys in ~/.kaggle, logins in .netrc, which curl and wget read too unless the login names a port, and other keys in the system's credential store, or where there is none, in credentials.json in fetchloom's settings folder, {}, readable only by you. asks before saving",
+            settings_folder(os)
+        )
+    }
 
     pub(super) const LOGOUT: &str = "examples:
   fetchloom auth logout zenodo
@@ -241,7 +266,8 @@ pub(crate) const PURPOSE: &str = "exact research data for every project, on ever
 /// and where to read more, each by its own name, since the analogy belongs to `help concepts`.
 pub(crate) const WELCOME: &str = concat!(
     "start in a folder for your project:
-  mkdir iris-study && cd iris-study
+  mkdir iris-study
+  cd iris-study
   fetchloom add iris              pick an iris dataset online and pin its files
   fetchloom add ../measurements   copy this machine's files, no network needed
 
@@ -290,9 +316,27 @@ pub(crate) struct Args {
     pub(crate) version: bool,
 }
 
+/// `line` with each `/?`, `/h` and `/help` before a `--` read as `--help`, as windows programs
+/// take them.
+fn windows_help(line: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut literal = false;
+    line.into_iter()
+        .map(|word| {
+            literal |= word == "--";
+            let asks = !literal
+                && word.to_str().is_some_and(|word| {
+                    ["/?", "/h", "/help"]
+                        .iter()
+                        .any(|ask| word.eq_ignore_ascii_case(ask))
+                });
+            if asks { "--help".into() } else { word }
+        })
+        .collect()
+}
+
 pub(super) fn read() -> Result<Args, clap::Error> {
     let mut command = command();
-    let mut line: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let mut line = windows_help(std::env::args_os().collect());
     if let Some(topic) = json_help(&command, &line) {
         line = std::iter::once("fetchloom".into())
             .chain(std::iter::once("help".into()))
@@ -661,7 +705,7 @@ pub(crate) enum Command {
     Search(Search),
 
     /// sign in for private data, or data with terms to accept
-    #[command(override_usage = "fetchloom auth [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::AUTH)]
+    #[command(override_usage = "fetchloom auth [options] [command]", help_template = TEMPLATE, subcommand_help_heading = "commands", subcommand_value_name = "command", after_help = examples::auth(std::env::consts::OS))]
     Auth(Auth),
 
     /// print a script that completes fetchloom's commands in a shell
@@ -821,7 +865,7 @@ pub(crate) struct Auth {
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum AuthAction {
     /// sign in once, for fetchloom and for the source's own tools where it has them
-    #[command(override_usage = "fetchloom auth login [options] <account>", help_template = TEMPLATE, after_help = examples::LOGIN)]
+    #[command(override_usage = "fetchloom auth login [options] <account>", help_template = TEMPLATE, after_help = examples::login(std::env::consts::OS))]
     Login(Login),
 
     /// remove a key fetchloom or the source's tools saved
@@ -1133,7 +1177,7 @@ pub(crate) struct Settings {
 #[derive(Clone, Debug, Subcommand)]
 pub(crate) enum SettingsAction {
     /// save a setting in your settings file, for every run of yours on this machine
-    #[command(override_usage = "fetchloom settings set [options] <key> <value>...", help_template = TEMPLATE, after_help = examples::SET)]
+    #[command(override_usage = "fetchloom settings set [options] <key> <value>...", help_template = TEMPLATE, after_help = examples::set(std::env::consts::OS))]
     Set(SetSetting),
 
     /// take a setting out of the settings file, so its default holds again
@@ -1743,6 +1787,47 @@ mod tests {
         );
     }
 
+    /// `/?`, `/h` and `/help` ask for help as windows programs take them, until a `--` says the
+    /// rest is a name.
+    #[test]
+    fn windows_help_words_read_as_help() {
+        let read = |words: &[&str]| -> Vec<String> {
+            super::windows_help(words.iter().map(Into::into).collect())
+                .into_iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(read(&["fetchloom", "/?"]), ["fetchloom", "--help"]);
+        assert_eq!(
+            read(&["fetchloom", "add", "/H"]),
+            ["fetchloom", "add", "--help"]
+        );
+        assert_eq!(read(&["fetchloom", "/help"]), ["fetchloom", "--help"]);
+        assert_eq!(
+            read(&["fetchloom", "add", "--", "/?", "/help"]),
+            ["fetchloom", "add", "--", "/?", "/help"]
+        );
+        assert_eq!(
+            read(&["fetchloom", "add", "/home/ada", "/hh"]),
+            ["fetchloom", "add", "/home/ada", "/hh"]
+        );
+    }
+
+    /// `-h` ends with a line saying what `--help` adds, which at 80 columns never leaves one word
+    /// alone on its last line.
+    #[test]
+    fn the_short_help_pointer_strands_no_word() {
+        let mut names: Vec<String> = every_help().into_iter().map(|(name, _)| name).collect();
+        names.push(String::new());
+        for name in names {
+            let topic: Vec<String> = name.split_whitespace().map(str::to_owned).collect();
+            let short = super::super::help::short(&topic).unwrap();
+            let wrapped = crate::output::wrap_help(&short, 80, false);
+            let last = wrapped.lines().last().unwrap();
+            assert!(last.contains(' '), "{name}: {last}");
+        }
+    }
+
     /// at 80 columns the comments of each examples block start at one column, in a pipe and at a
     /// terminal, so they read as a column beside their commands.
     #[test]
@@ -1792,14 +1877,28 @@ mod tests {
             let help = &screens.iter().find(|(shown, _)| shown == name).unwrap().1;
             help.split_whitespace().collect::<Vec<_>>().join(" ")
         };
+        let folder = if cfg!(windows) {
+            "%APPDATA%\\fetchloom"
+        } else if cfg!(target_os = "macos") {
+            "~/Library/Application Support/fetchloom"
+        } else {
+            "~/.config/fetchloom"
+        };
         for name in ["auth", "auth login"] {
             let help = flat(name);
             assert!(
-                help.contains("other keys in the system's credential store, or where there is none, in credentials.json in fetchloom's settings folder, ~/.config/fetchloom on linux, readable only by you"),
+                help.contains(&format!("other keys in the system's credential store, or where there is none, in credentials.json in fetchloom's settings folder, {folder}, readable only by you")),
                 "{name}: {help}"
             );
             assert!(!help.contains("works in all of them"), "{name}: {help}");
         }
+        assert!(
+            flat("settings set").contains(&format!(
+                "else settings.toml in fetchloom's settings folder, {folder}, making the file"
+            )),
+            "{}",
+            flat("settings set")
+        );
         assert!(
             flat("auth login").contains(
                 "logins in .netrc, which curl and wget read too unless the login names a port"
@@ -1807,6 +1906,27 @@ mod tests {
             "{}",
             flat("auth login")
         );
+    }
+
+    /// each system's help names its own settings folder, the one `machine::settings_folder` gives.
+    #[test]
+    fn settings_footers_name_the_folder_of_each_system() {
+        for (os, folder) in [
+            ("windows", "%APPDATA%\\fetchloom"),
+            ("macos", "~/Library/Application Support/fetchloom"),
+            ("linux", "~/.config/fetchloom"),
+        ] {
+            for footer in [
+                super::examples::auth(os),
+                super::examples::login(os),
+                super::examples::set(os),
+            ] {
+                assert!(
+                    footer.contains(&format!("fetchloom's settings folder, {folder}, ")),
+                    "{os}: {footer}"
+                );
+            }
+        }
     }
 
     #[test]

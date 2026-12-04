@@ -984,7 +984,8 @@ mod tests {
     use super::*;
     use crate::cli::fetch::mirrors::Mirrored;
     use crate::mirror::Location;
-    use crate::output::{Level, Style};
+    use crate::output::Level;
+    use crate::test_support::plain_output;
 
     fn folder(path: &str) -> Location {
         Location::Folder(PathBuf::from(path))
@@ -1204,19 +1205,7 @@ mod tests {
 
     /// a run given `flagged` with `--mirror`, whose mirrors setting lists `listed` from `origin`.
     fn context(flagged: Vec<Location>, listed: Vec<Location>, origin: Origin) -> Context {
-        let mut context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let mut context = Context::new(plain_output(Level::Quiet));
         context.mirrors = Mirrored::new(Mirrors::new(flagged, &listed, false));
         context.settings.mirrors = Set {
             value: listed,

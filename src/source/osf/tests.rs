@@ -4,7 +4,7 @@ use std::time::Instant;
 use super::*;
 use crate::digest::{Md5, Sha256};
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::source::{Reference, Remote};
 use crate::test_support::block_on;
 
@@ -25,12 +25,6 @@ fn expected_file() -> Remote {
         etag: None,
         blob: None,
     }
-}
-
-fn changed_root(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("osf/root.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
 }
 
 fn with_root(body: Vec<u8>) -> Recorded {
@@ -155,7 +149,7 @@ fn refused_file_lists_require_authorization() {
 
 #[test]
 fn download_links_pin_the_current_version_instead_of_an_old_query() {
-    let body = changed_root(|value| {
+    let body = changed("osf/root.json", |value| {
         value["data"][0]["attributes"]["current_version"] = 2.into();
         value["data"][0]["links"]["download"] =
             "https://osf.io/sejcv/?action=download&version=99".into();
@@ -170,7 +164,7 @@ fn download_links_pin_the_current_version_instead_of_an_old_query() {
 
 #[test]
 fn unversioned_files_are_refused() {
-    let body = changed_root(|value| {
+    let body = changed("osf/root.json", |value| {
         value["data"][0]["attributes"]
             .as_object_mut()
             .unwrap()
@@ -185,7 +179,7 @@ fn unversioned_files_are_refused() {
 
 #[test]
 fn malformed_stated_hashes_are_refused() {
-    let body = changed_root(|value| {
+    let body = changed("osf/root.json", |value| {
         value["data"][0]["attributes"]["extra"]["hashes"]["sha256"] = "broken".into();
     });
     let recorded = with_root(body);
@@ -195,7 +189,7 @@ fn malformed_stated_hashes_are_refused() {
 
 #[test]
 fn absent_hashes_do_not_invent_digests() {
-    let body = changed_root(|value| {
+    let body = changed("osf/root.json", |value| {
         value["data"][0]["attributes"]["extra"]
             .as_object_mut()
             .unwrap()
@@ -211,7 +205,9 @@ fn absent_hashes_do_not_invent_digests() {
 /// owner can move it into OSF storage.
 #[test]
 fn external_storage_versions_are_not_treated_as_osf_versions() {
-    let body = changed_root(|value| value["data"][0]["attributes"]["provider"] = "dropbox".into());
+    let body = changed("osf/root.json", |value| {
+        value["data"][0]["attributes"]["provider"] = "dropbox".into();
+    });
     let recorded = with_root(body);
     let error = block_on(Node::parse("ezcuj").unwrap().resolve(&recorded)).unwrap_err();
     assert_eq!(error.kind, Kind::SourceInvalid);
@@ -225,7 +221,7 @@ fn external_storage_versions_are_not_treated_as_osf_versions() {
 
 #[test]
 fn signed_download_urls_cannot_enter_the_lock() {
-    let body = changed_root(|value| {
+    let body = changed("osf/root.json", |value| {
         value["data"][0]["links"]["download"] =
             "https://osf.io/download/sejcv/?token=secret".into();
     });

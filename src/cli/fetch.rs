@@ -3013,19 +3013,7 @@ mod tests {
             (41, Level::Normal, 1),
             (41, Level::Verbose, 42),
         ] {
-            let output = Output::new(
-                Style {
-                    color: false,
-                    unicode: false,
-                    interactive: false,
-                    watched: false,
-                    links: false,
-                    accessible: false,
-                },
-                level,
-                false,
-                false,
-            );
+            let output = crate::test_support::plain_output(level);
             let downloads: Vec<super::super::sync::arrange::Download> = (0..files)
                 .map(|number| super::super::sync::arrange::Download {
                     path: format!("set/{number:02}.csv"),
@@ -3137,62 +3125,57 @@ mod tests {
         );
     }
 
+    /// preparing many jobs builds no more than the scheduler admits at once, whether `jobs` or a low
+    /// open-file limit sets that, and an offline run asks for nothing.
     #[test]
     fn prepared_job_construction_stays_within_scheduler_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let mut context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
-        context.settings.jobs.value = 2;
-        context.offline = crate::net::Offline::Flag;
-        let net = Arc::new(context.net());
-        let (descriptions, urls): (Vec<_>, Vec<_>) = (0..32)
-            .map(|index| {
-                Description::take(Job {
-                    fetch: Fetch::new(Url::parse(&format!("https://example.org/{index}")).unwrap()),
-                    label: index.to_string(),
-                    dataset: None,
-                    named_by_caller: false,
-                    again: None,
+        for (jobs, open_files, admits) in [(2, None, 4), (8, Some(64), 5)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::open(dir.path().join("cache")).unwrap();
+            let mut context = Context::new(crate::test_support::plain_output(Level::Quiet));
+            context.settings.jobs.value = jobs;
+            context.settings.machine.open_files = open_files;
+            context.offline = crate::net::Offline::Flag;
+            let net = Arc::new(context.net());
+            let (descriptions, urls): (Vec<_>, Vec<_>) = (0..32)
+                .map(|index| {
+                    Description::take(Job {
+                        fetch: Fetch::new(
+                            Url::parse(&format!("https://example.org/{index}")).unwrap(),
+                        ),
+                        label: index.to_string(),
+                        dataset: None,
+                        named_by_caller: false,
+                        again: None,
+                    })
                 })
-            })
-            .unzip();
-        let made = std::cell::Cell::new(0);
-        let result = crate::test_support::block_on(prepared(
-            &context,
-            &net,
-            &cache,
-            (descriptions, None),
-            urls,
-            |index, url| {
-                made.set(made.get() + 1);
-                Job {
-                    fetch: Fetch::new(url),
-                    label: index.to_string(),
-                    dataset: None,
-                    named_by_caller: false,
-                    again: None,
-                }
-            },
-        ));
-        assert_eq!(result.unwrap_err().kind, Kind::OfflineMissing);
-        assert!(
-            made.get() <= context.settings.jobs.value * 2,
-            "{} jobs were admitted",
-            made.get()
-        );
-        assert_eq!(context.work.counts().requests, 0);
+                .unzip();
+            let made = std::cell::Cell::new(0);
+            let result = crate::test_support::block_on(prepared(
+                &context,
+                &net,
+                &cache,
+                (descriptions, None),
+                urls,
+                |index, url| {
+                    made.set(made.get() + 1);
+                    Job {
+                        fetch: Fetch::new(url),
+                        label: index.to_string(),
+                        dataset: None,
+                        named_by_caller: false,
+                        again: None,
+                    }
+                },
+            ));
+            assert_eq!(result.unwrap_err().kind, Kind::OfflineMissing);
+            assert!(
+                made.get() <= admits,
+                "{} jobs were admitted for {jobs} jobs under {open_files:?} open files",
+                made.get()
+            );
+            assert_eq!(context.work.counts().requests, 0);
+        }
     }
 
     #[test]
@@ -3207,16 +3190,32 @@ mod tests {
     }
 
     /// from the least limit a run starts under, the downloads in flight never hold more than a
-    /// quarter of the open files, whatever `jobs` asks for, so a limit only slows them.
+    /// quarter of the open files, whatever `jobs` asks for, so a limit only slows them. the cases
+    /// are the floor, each side of a step in the room, each cap winning and a `jobs` that saturates.
     #[cfg(unix)]
     #[test]
     fn the_least_open_files_still_hold_a_download() {
-        for open in crate::machine::LEAST_OPEN_FILES..=4096 {
-            for jobs in 1..=64 {
-                let held = admitted(jobs, Some(open)) as u64 * OPEN_PER_DOWNLOAD;
-                assert!(held <= open / 4, "{jobs} jobs under {open} open files");
-            }
+        let least = crate::machine::LEAST_OPEN_FILES;
+        assert_eq!(least, 20);
+        for (jobs, open, expected) in [
+            (1, least, 1),
+            (64, least, 1),
+            (64, 23, 1),
+            (64, 24, 2),
+            (64, 35, 2),
+            (64, 36, 3),
+            (1, 1 << 20, 2),
+            (64, 1 << 20, 128),
+            (usize::MAX, 4096, 341),
+        ] {
+            let got = admitted(jobs, Some(open));
+            assert_eq!(got, expected, "{jobs} jobs under {open} open files");
+            assert!(
+                got as u64 * OPEN_PER_DOWNLOAD <= open / 4,
+                "{jobs} jobs under {open} open files"
+            );
         }
+        assert_eq!(admitted(usize::MAX, None), usize::MAX);
     }
 
     #[test]
@@ -3264,60 +3263,6 @@ mod tests {
             more_open_files(1000),
             "the hard limit on open files (`ulimit -Hn`) is 1,000; raise it in the system's settings, such as `launchctl limit maxfiles`"
         );
-    }
-
-    #[test]
-    fn a_low_open_file_limit_admits_fewer_downloads_at_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Cache::open(dir.path().join("cache")).unwrap();
-        let mut context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
-        context.settings.jobs.value = 8;
-        context.settings.machine.open_files = Some(64);
-        context.offline = crate::net::Offline::Flag;
-        let net = Arc::new(context.net());
-        let (descriptions, urls): (Vec<_>, Vec<_>) = (0..32)
-            .map(|index| {
-                Description::take(Job {
-                    fetch: Fetch::new(Url::parse(&format!("https://example.org/{index}")).unwrap()),
-                    label: index.to_string(),
-                    dataset: None,
-                    named_by_caller: false,
-                    again: None,
-                })
-            })
-            .unzip();
-        let made = std::cell::Cell::new(0);
-        let result = crate::test_support::block_on(prepared(
-            &context,
-            &net,
-            &cache,
-            (descriptions, None),
-            urls,
-            |index, url| {
-                made.set(made.get() + 1);
-                Job {
-                    fetch: Fetch::new(url),
-                    label: index.to_string(),
-                    dataset: None,
-                    named_by_caller: false,
-                    again: None,
-                }
-            },
-        ));
-        assert_eq!(result.unwrap_err().kind, Kind::OfflineMissing);
-        assert!(made.get() <= 5, "{} jobs were admitted", made.get());
     }
 
     #[test]
@@ -3393,19 +3338,7 @@ mod tests {
     /// disk before the download began.
     #[test]
     fn a_download_of_no_stated_size_stops_at_the_room_it_may_take() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let job = Job {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big.bin".to_owned(),
@@ -3492,19 +3425,7 @@ mod tests {
     /// placing. a disk that placing links to needs no room.
     #[test]
     fn a_stated_size_is_weighed_against_the_data_folders_disk() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let job = Job {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big/big.bin".to_owned(),
@@ -3567,19 +3488,7 @@ mod tests {
     /// than each taking all of it; a try that starts over takes back what its last try took.
     #[test]
     fn downloads_of_no_stated_size_share_their_room() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let job = |name: &str| Job {
             fetch: Fetch::new(Url::parse(&format!("https://example.org/{name}")).unwrap()),
             label: name.to_owned(),
@@ -3724,19 +3633,7 @@ mod tests {
 
     #[test]
     fn an_unknown_drive_size_asks_when_the_server_states_a_large_remainder() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let job = Job {
             fetch: Fetch::new(
                 Url::parse("https://drive.google.com/uc?id=1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb")
@@ -3771,19 +3668,7 @@ mod tests {
 
     #[test]
     fn refusing_a_size_question_does_not_approve_another_file() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let job = |name: &str| Job {
             fetch: Fetch::new(Url::parse(&format!("https://example.org/{name}")).unwrap()),
             label: name.to_owned(),
@@ -3813,19 +3698,7 @@ mod tests {
     /// that starts over counts its file once.
     #[test]
     fn sizes_only_servers_state_count_together() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let jobs: Vec<Job> = ["a.bin", "b.bin", "c.bin"]
             .into_iter()
             .map(|name| Job {
@@ -3870,19 +3743,7 @@ mod tests {
     /// a download that may be unchanged is never asked about up front, even with its size known.
     #[test]
     fn a_download_that_may_be_unchanged_asks_once_the_server_sends_it() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let mut job = Job {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big.bin".to_owned(),
@@ -3914,19 +3775,7 @@ mod tests {
     /// again, while `cache_budget` still judges what the server states.
     #[test]
     fn a_rounded_size_asked_about_before_asks_nothing_again() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = quiet();
         let mut job = Job {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big.bin".to_owned(),
@@ -4134,19 +3983,7 @@ mod tests {
 
     #[test]
     fn a_batch_says_nothing_until_a_download_starts() {
-        let context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let context = Context::new(quiet());
         let job = Job {
             fetch: Fetch::new(Url::parse("https://example.org/big.bin").unwrap()),
             label: "big/big.bin".to_owned(),
@@ -4625,19 +4462,7 @@ mod tests {
             named_by_caller: false,
             again: None,
         };
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Normal,
-            false,
-            false,
-        );
+        let output = crate::test_support::plain_output(Level::Normal);
         let (overall, approval, held) = (overall(), Approval::new(u64::MAX), Held::default());
         let watch = Watch::new(&job, &output, &overall, &approval, true, &held);
         let earlier = Event::Kept {
@@ -4683,19 +4508,7 @@ mod tests {
                 ],
             ),
         ] {
-            let output = Output::new(
-                Style {
-                    color: false,
-                    unicode: false,
-                    interactive: false,
-                    watched: false,
-                    links: false,
-                    accessible: false,
-                },
-                Level::Normal,
-                false,
-                false,
-            );
+            let output = crate::test_support::plain_output(Level::Normal);
             let (overall, approval, held) = (overall(), Approval::new(u64::MAX), Held::default());
             let watch = Watch::new(&job, &output, &overall, &approval, true, &held);
             let kept = Event::Kept {
@@ -4720,15 +4533,7 @@ mod tests {
 
     /// output that tells nothing, for tests of what a download decides.
     fn quiet() -> Output {
-        let style = Style {
-            color: false,
-            unicode: false,
-            interactive: false,
-            watched: false,
-            links: false,
-            accessible: false,
-        };
-        Output::new(style, Level::Quiet, false, false)
+        crate::test_support::plain_output(Level::Quiet)
     }
 
     /// what a job for `link`, shown as `label` and pinned to `sha256` when given, makes of a web

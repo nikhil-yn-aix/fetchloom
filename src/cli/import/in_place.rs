@@ -335,7 +335,8 @@ fn refuse_folder(manifest: &Manifest, at: &str, shown: &str) -> Result<(), Error
             format!("{shown} holds the whole project, so it cannot be an output's folder"),
         )
         .help(format!(
-            "pin the folder your pipeline writes, as in `{}`",
+            "to add files from here, name the folder that holds them, as in `{}`; to pin what a pipeline writes, name its folder, as in `{}`",
+            crate::suggested::command("add ./measurements"),
             crate::suggested::command("add ./data/processed --as processed")
         )));
     }

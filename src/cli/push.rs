@@ -1976,18 +1976,8 @@ mod tests {
     /// it.
     #[test]
     fn an_empty_push_to_variable_is_named_as_what_cleared_the_folder() {
-        let mut context = Context::new(crate::output::Output::new(
-            crate::output::Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
+        let mut context = Context::new(crate::test_support::plain_output(
             crate::output::Level::Quiet,
-            false,
-            false,
         ));
         let args = args::Push {
             names: Vec::new(),

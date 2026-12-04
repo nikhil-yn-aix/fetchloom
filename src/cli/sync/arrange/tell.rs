@@ -1324,19 +1324,7 @@ mod tests {
                 (name.as_str(), tally)
             })
             .collect();
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Verbose,
-            false,
-            false,
-        );
+        let output = crate::test_support::plain_output(Level::Verbose);
         let looked = LOOKS.get();
         tell(
             &output,
@@ -1395,19 +1383,7 @@ mod tests {
                     (name.as_str(), tally)
                 })
                 .collect();
-            let output = Output::new(
-                Style {
-                    color: false,
-                    unicode: false,
-                    interactive: false,
-                    watched: false,
-                    links: false,
-                    accessible: false,
-                },
-                level,
-                false,
-                false,
-            );
+            let output = crate::test_support::plain_output(level);
             let placement = Placement {
                 refilled: ["data/d03".to_owned()].into(),
                 ..Placement::default()
@@ -1494,19 +1470,7 @@ mod tests {
                     .collect(),
                 ..Preview::default()
             };
-            let output = Output::new(
-                Style {
-                    color: false,
-                    unicode: false,
-                    interactive: false,
-                    watched: false,
-                    links: false,
-                    accessible: false,
-                },
-                level,
-                false,
-                false,
-            );
+            let output = crate::test_support::plain_output(level);
             tell_preview(&output, &manifest, &Scope::All, &preview);
             let said = output.said();
             assert_eq!(said.len(), lines, "{datasets}: {said:?}");
@@ -1526,21 +1490,7 @@ mod tests {
     /// for a shell. the only file of a dataset gets no hint, and with -q nothing is said at all.
     #[test]
     fn files_put_back_are_counted_and_the_first_five_named() {
-        let output = |level| {
-            Output::new(
-                Style {
-                    color: false,
-                    unicode: false,
-                    interactive: false,
-                    watched: false,
-                    links: false,
-                    accessible: false,
-                },
-                level,
-                false,
-                false,
-            )
-        };
+        let output = crate::test_support::plain_output;
         let put_back = |paths: &[&str], unexcludable: Vec<(&str, &str)>| Placement {
             put_back: paths.iter().map(|path| (*path).to_owned()).collect(),
             unexcludable: unexcludable

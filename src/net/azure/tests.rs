@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
-use crate::net::scripted::{answering, reply};
+use crate::net::scripted::{answering, reply, transport};
 use crate::net::{Offline, Options, Splitting};
 use crate::test_support::block_on;
 
@@ -86,17 +86,6 @@ fn azure_net_at(listed: &[&str], set: &[(&str, &str)], identity: Option<Url>) ->
         Arc::new(|_| {}),
     )
     .with_azure(azure)
-}
-
-/// a client that carries the requests `send` shapes to a local server. it installs the crypto
-/// provider itself, since fetchloom installs it only when it first goes online.
-fn transport() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap()
 }
 
 /// a GET of `link` through `net`, carried to `local` with the path, query and headers `net` gave

@@ -687,19 +687,7 @@ mod tests {
                 file,
             })
             .collect();
-        let context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let context = Context::new(crate::test_support::plain_output(Level::Quiet));
         let result = put_all(&context, &cache, &folder, &targets, (true, true));
         assert!(matches!(result, Err(error) if error.kind == Kind::LocalIo));
         assert_eq!(fs::read(folder.join("a")).unwrap(), b"old");
@@ -741,19 +729,7 @@ mod tests {
                 file: &locked,
             })
             .collect();
-        let context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let context = Context::new(crate::test_support::plain_output(Level::Quiet));
         context.stop.ask();
         let result = put_all(
             &context,
@@ -793,19 +769,7 @@ mod tests {
                 copy: false,
                 file: &locked,
             }];
-            let context = Context::new(Output::new(
-                Style {
-                    color: false,
-                    unicode: false,
-                    interactive: false,
-                    watched: false,
-                    links: false,
-                    accessible: false,
-                },
-                Level::Quiet,
-                false,
-                false,
-            ));
+            let context = Context::new(crate::test_support::plain_output(Level::Quiet));
             let result = put_all(&context, &cache, &folder, &targets, (named, true));
             assert_eq!(result.is_ok(), named);
             assert_eq!(outside.join("file").exists(), named);

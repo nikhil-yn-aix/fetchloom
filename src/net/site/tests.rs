@@ -5,7 +5,7 @@ use reqwest::header::{self, HeaderName};
 use url::Url;
 
 use super::*;
-use crate::net::scripted::{reply, serve};
+use crate::net::scripted::{heard, redirects, transport};
 use crate::net::{Allowed, Credential, Lane, Options, Splitting};
 use crate::test_support::block_on;
 
@@ -126,33 +126,6 @@ fn plain_http_carries_a_credential_to_this_machine_or_an_allowed_origin_alone() 
     }
 }
 
-/// a server on this machine that redirects to each of `locations` in turn, then answers.
-fn redirects(locations: &[&str]) -> (Url, Arc<Mutex<Vec<String>>>) {
-    let mut responses: Vec<_> = locations
-        .iter()
-        .map(|location| reply("302 Found", &[("Location", location)], b""))
-        .collect();
-    responses.push(reply("200 OK", &[], b""));
-    serve(responses)
-}
-
-/// the value of `name` in each request the server took.
-fn heard(asked: &Mutex<Vec<String>>, name: &str) -> Vec<Option<String>> {
-    asked
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|head| {
-            head.lines().find_map(|line| {
-                let (field, value) = line.split_once(':')?;
-                field
-                    .eq_ignore_ascii_case(name)
-                    .then(|| value.trim().to_owned())
-            })
-        })
-        .collect()
-}
-
 /// the request goes through each origin of `hops` as written; only the transport is local, so
 /// `send` still decides what goes on each hop.
 fn through(net: &Net, start: &str, hops: &[&str]) -> Arc<Mutex<Vec<String>>> {
@@ -162,12 +135,7 @@ fn through(net: &Net, start: &str, hops: &[&str]) -> Arc<Mutex<Vec<String>>> {
             .map(|url| Url::parse(url).unwrap().origin()),
     );
     let (local, asked) = redirects(hops);
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let transport = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    let transport = transport();
     let start = Url::parse(start).unwrap();
     let answer = block_on(net.send(&start, |request| {
         let request = request.build().unwrap();

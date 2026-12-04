@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::error::Kind;
-use crate::source::recorded::{Recorded, asked, fixture_bytes, paths};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes, paths};
 use crate::source::{Access, Reference};
 use crate::test_support::block_on;
 
@@ -22,12 +22,6 @@ fn report(id: &str, runs: usize) -> String {
 
 fn counted(runs: usize) -> Vec<u8> {
     format!(r#"{{"count":"{runs}"}}"#).into_bytes()
-}
-
-fn changed(fixture: &str, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes(fixture)).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
 }
 
 /// ENA's answers for `id`: the count, then the report from `fixture`, changed by `change`.

@@ -131,8 +131,8 @@ pub(super) async fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::{Level, Style};
-    use crate::test_support::block_on;
+    use crate::output::Level;
+    use crate::test_support::{block_on, plain_output};
 
     struct Failing(Error);
 
@@ -146,19 +146,7 @@ mod tests {
     }
 
     fn context() -> crate::cli::Context {
-        let mut context = crate::cli::Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let mut context = crate::cli::Context::new(plain_output(Level::Quiet));
         context.offline = net::Offline::Flag;
         context
     }

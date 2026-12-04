@@ -4,18 +4,12 @@ use super::*;
 use crate::digest::Md5;
 use crate::error::Kind;
 use crate::source::Remote;
-use crate::source::recorded::{Recorded, asked, fixture_bytes};
+use crate::source::recorded::{Recorded, asked, changed, fixture_bytes};
 use crate::test_support::block_on;
 
 const DOI: &str = "10.5281/zenodo.3608990";
 const HANDLE: &str = "https://doi.org/api/handles/10.5281%2Fzenodo.3608990";
 const RECORD: &str = "https://zenodo.org/api/records/3608990";
-
-fn changed(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("doi/zenodo.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 #[test]
 fn every_real_handle_url_routes_without_getting_the_landing_page() {
@@ -167,7 +161,7 @@ fn a_doi_is_asked_for_as_written_and_goes_where_its_handle_points() {
             "https://doi.org/api/handles/10.1234%2Fa%3Fb%23c%25d%2Fe",
         ),
     ] {
-        let body = changed(|value| value["handle"] = doi.into());
+        let body = changed("doi/zenodo.json", |value| value["handle"] = doi.into());
         let recorded = Recorded::default().on(handle, 200, body);
         let target = block_on(Doi::parse(doi).unwrap().locate(&recorded)).unwrap();
         assert_eq!(target.to_string(), "zenodo:3608990", "{doi}");
@@ -258,7 +252,7 @@ fn a_handle_answer_that_cannot_be_used_says_why() {
         ),
     ];
     for (row, change, reason) in rows {
-        let recorded = Recorded::default().on(HANDLE, 200, changed(change));
+        let recorded = Recorded::default().on(HANDLE, 200, changed("doi/zenodo.json", change));
         let Err(error) = block_on(Doi::parse(DOI).unwrap().locate(&recorded)) else {
             panic!("{row}: the handle was used");
         };
@@ -277,7 +271,9 @@ fn a_handle_cannot_route_to_a_bucket_or_a_drive_folder() {
         "https://storage.googleapis.com/lab-private/scans/",
         "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz012345",
     ] {
-        let body = changed(|value| value["values"][1]["data"]["value"] = location.into());
+        let body = changed("doi/zenodo.json", |value| {
+            value["values"][1]["data"]["value"] = location.into();
+        });
         let recorded = Recorded::default().on(HANDLE, 200, body);
         let error = block_on(Doi::parse(DOI).unwrap().locate(&recorded)).unwrap_err();
         assert_eq!(error.kind, Kind::ReferenceUnresolved, "{location}");
@@ -294,7 +290,7 @@ fn a_handle_cannot_route_to_a_bucket_or_a_drive_folder() {
 
 #[test]
 fn a_handle_cannot_route_back_to_a_doi() {
-    let body = changed(|value| {
+    let body = changed("doi/zenodo.json", |value| {
         value["values"][1]["data"]["value"] = "https://doi.org/10.5281/zenodo.3608990".into();
     });
     let recorded = Recorded::default().on(HANDLE, 200, body);

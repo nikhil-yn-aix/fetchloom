@@ -1,17 +1,11 @@
 use super::*;
 use crate::digest::Md5;
-use crate::source::recorded::{Recorded, fixture_bytes};
+use crate::source::recorded::{Recorded, changed, fixture_bytes};
 use crate::source::{Reference, Remote};
 use crate::test_support::block_on;
 
 /// the files API's answer for one file, at the newest published version of its dataset.
 const FILE: &str = "https://dataverse.harvard.edu/api/files/6867336/versions/:latest-published?returnDatasetVersion=true";
-
-fn changed_file(change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
-    let mut value = serde_json::from_slice(&fixture_bytes("dataverse/file.json")).unwrap();
-    change(&mut value);
-    serde_json::to_vec(&value).unwrap()
-}
 
 #[test]
 fn file_pages_name_one_file() {
@@ -117,7 +111,9 @@ fn a_file_named_by_its_persistent_id_resolves_to_its_id() {
 
 #[test]
 fn an_answer_about_another_file_is_refused() {
-    let body = changed_file(|value| value["data"]["dataFile"]["id"] = 1.into());
+    let body = changed("dataverse/file.json", |value| {
+        value["data"]["dataFile"]["id"] = 1.into();
+    });
     let recorded = Recorded::default().on(FILE, 200, body);
     let file = Dataset::parse("dataverse.harvard.edu/file:6867336").unwrap();
     let error = block_on(file.resolve(&recorded)).unwrap_err();
@@ -126,7 +122,9 @@ fn an_answer_about_another_file_is_refused() {
 
 #[test]
 fn a_restricted_file_is_refused_by_name() {
-    let body = changed_file(|value| value["data"]["restricted"] = true.into());
+    let body = changed("dataverse/file.json", |value| {
+        value["data"]["restricted"] = true.into();
+    });
     let recorded = Recorded::default().on(FILE, 200, body);
     let file = Dataset::parse("dataverse.harvard.edu/file:6867336").unwrap();
     let error = block_on(file.resolve(&recorded)).unwrap_err();
@@ -159,8 +157,9 @@ fn a_file_version_cannot_change_or_be_a_draft() {
         Kind::SourceInvalid
     );
 
-    let body =
-        changed_file(|value| value["data"]["datasetVersion"]["versionState"] = "DRAFT".into());
+    let body = changed("dataverse/file.json", |value| {
+        value["data"]["datasetVersion"]["versionState"] = "DRAFT".into();
+    });
     let recorded = Recorded::default().on(FILE, 200, body);
     let file = Dataset::parse("dataverse.harvard.edu/file:6867336").unwrap();
     assert_eq!(
@@ -171,7 +170,9 @@ fn a_file_version_cannot_change_or_be_a_draft() {
 
 #[test]
 fn a_file_path_cannot_escape_the_dataset() {
-    let body = changed_file(|value| value["data"]["directoryLabel"] = "../code".into());
+    let body = changed("dataverse/file.json", |value| {
+        value["data"]["directoryLabel"] = "../code".into();
+    });
     let recorded = Recorded::default().on(FILE, 200, body);
     let reference = Reference::parse("dataverse:dataverse.harvard.edu/file:6867336")
         .unwrap()
@@ -197,7 +198,7 @@ fn a_file_pid_answer_must_name_the_requested_file() {
 #[test]
 fn a_handle_can_name_a_file() {
     let url = "https://dataverse.harvard.edu/api/files/:persistentId/versions/:latest-published?persistentId=hdl%3A1902.1%2F123%2Ffile&returnDatasetVersion=true";
-    let body = changed_file(|value| {
+    let body = changed("dataverse/file.json", |value| {
         value["data"]["dataFile"]["persistentId"] = "hdl:1902.1/123/file".into();
     });
     let recorded = Recorded::default().on(url, 200, body);
@@ -211,7 +212,7 @@ fn a_handle_can_name_a_file() {
 
 #[test]
 fn a_numeric_file_id_is_checked_against_the_database_id() {
-    let body = changed_file(|value| {
+    let body = changed("dataverse/file.json", |value| {
         value["data"]["dataFile"]["id"] = 1.into();
         value["data"]["dataFile"]["persistentId"] = "6867336".into();
     });

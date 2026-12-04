@@ -133,6 +133,44 @@ pub(super) fn lines(asked: &Mutex<Vec<String>>) -> Vec<String> {
         .collect()
 }
 
+/// a client that carries the requests `send` shapes to a local server. it installs the crypto
+/// provider itself, since fetchloom installs it only when it first goes online.
+pub(super) fn transport() -> reqwest::Client {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+/// a server on this machine that redirects to each of `locations` in turn, then answers.
+pub(super) fn redirects(locations: &[impl AsRef<str>]) -> (Url, Arc<Mutex<Vec<String>>>) {
+    let mut responses: Vec<_> = locations
+        .iter()
+        .map(|location| reply("302 Found", &[("Location", location.as_ref())], b""))
+        .collect();
+    responses.push(reply("200 OK", &[], b""));
+    serve(responses)
+}
+
+/// the value of the header `name` in each request the server took.
+pub(super) fn heard(asked: &Mutex<Vec<String>>, name: &str) -> Vec<Option<String>> {
+    asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|head| {
+            head.lines().find_map(|line| {
+                let (field, value) = line.split_once(':')?;
+                field
+                    .eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_owned())
+            })
+        })
+        .collect()
+}
+
 /// a whole response that closes its connection: the status, `headers` and the length of `body`,
 /// then `body`.
 pub(super) fn reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {

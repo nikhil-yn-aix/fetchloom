@@ -1,5 +1,5 @@
-//! helpers the unit tests of many modules share: a runtime to block on, and objects to put in a
-//! cache and damage in the ways a person's tools can.
+//! helpers the unit tests of many modules share: a runtime to block on, objects to put in a
+//! cache and damage in the ways a person's tools can, and an output that prints nothing.
 
 use std::fs;
 use std::future::Future;
@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use crate::cache::{Cache, Stored};
+use crate::output::{Level, Output, Style};
 
 /// runs `future` to completion on a new single-thread runtime.
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
@@ -15,6 +16,19 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
         .build()
         .unwrap()
         .block_on(future)
+}
+
+/// an output with no color, no terminal and no json, which shows at `level`.
+pub(crate) fn plain_output(level: Level) -> Output {
+    let style = Style {
+        color: false,
+        unicode: false,
+        interactive: false,
+        watched: false,
+        links: false,
+        accessible: false,
+    };
+    Output::new(style, level, false, false)
 }
 
 /// whether the volume under `dir` can hardlink. FAT32 and exFAT cannot.

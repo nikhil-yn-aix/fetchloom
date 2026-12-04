@@ -1998,7 +1998,7 @@ fn sum_up(output: &Output, status: &Status) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::{Level, Style};
+    use crate::output::Level;
 
     /// files of a person's own roll up to the highest folder only they fill, as a derivatives
     /// folder in a dataset's does. a file beside pinned files, or in a folder that also holds one,
@@ -2057,19 +2057,7 @@ mod tests {
 
     #[test]
     fn sync_is_suggested_for_repairable_differences_but_not_for_personal_edits() {
-        let output = Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        );
+        let output = crate::test_support::plain_output(Level::Quiet);
         let clean = Status::default();
         assert!(!clean.needs_sync());
         assert!(!sum_up(&output, &clean));

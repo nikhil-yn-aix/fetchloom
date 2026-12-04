@@ -2328,19 +2328,7 @@ mod tests {
     /// the stop is asked before `Stopping` is written, and every other line waits for `Stopping`.
     #[test]
     fn a_line_told_once_the_stop_is_seen_follows_stopping() {
-        let output = Output::new(
-            crate::output::Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Normal,
-            false,
-            false,
-        );
+        let output = crate::test_support::plain_output(Level::Normal);
         let stop = Stop::default();
         std::thread::scope(|scope| {
             let work = scope.spawn(|| {

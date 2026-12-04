@@ -13,7 +13,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::access::{self, ALL, Access, Origins};
-use super::recorded::{Recorded, fixture_bytes};
+use super::recorded::Recorded;
 use super::{Listing, Reference, Remote};
 use crate::account::Account;
 use crate::error::{Error, Kind};
@@ -593,10 +593,9 @@ fn walks() -> Vec<Row> {
 
 /// kaggle's answer about titanic as an account that accepted its rules gets it.
 fn entered() -> Vec<u8> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&fixture_bytes("kaggle/titanic-competition.json")).unwrap();
-    value["userHasEntered"] = true.into();
-    serde_json::to_vec(&value).unwrap()
+    super::recorded::changed("kaggle/titanic-competition.json", |value| {
+        value["userHasEntered"] = true.into();
+    })
 }
 
 /// whether `url`, which a resolve asked, is one its reference's source or the source it led to

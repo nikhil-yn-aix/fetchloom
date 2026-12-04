@@ -12,7 +12,7 @@ pub(super) mod rename;
 mod room;
 pub(super) mod unpack;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
@@ -712,6 +712,49 @@ impl<'a> Loop<'a> {
                     crate::suggested::command(&format!("lock --upgrade {}", dataset.name))
                 ));
             }
+        }
+    }
+
+    /// warns of each dataset that a new data.lock pins to other bytes than the files this machine
+    /// placed for it, when data.lock was missing. the sync goes on, as an upgrade does, and
+    /// replaces them.
+    pub(super) fn warn_repinned(
+        &self,
+        manifest: &Manifest,
+        survey: &Survey,
+        before: &Before,
+        plan: &plan::Plan<'_>,
+    ) {
+        if before.existed {
+            return;
+        }
+        let mut changed: BTreeMap<&str, Vec<&str>> = BTreeMap::default();
+        for target in &plan.targets {
+            let differs = survey.state.files.get(&target.path).is_some_and(|placed| {
+                !placed.output && placed.dataset == target.dataset && placed.sha256 != target.sha256
+            });
+            if differs {
+                changed
+                    .entry(target.dataset)
+                    .or_default()
+                    .push(&target.path);
+            }
+        }
+        for (name, paths) in changed {
+            self.context.output.warn_detailed(
+                Warning::LockRepinned,
+                &format!(
+                    "{} was missing, and {name} now pins other bytes than {} holds",
+                    lock::FILE,
+                    plan::folder(manifest, name)
+                ),
+                Some(&format!(
+                    "`{}` brings the old pins back, and `{}` then puts those bytes in data/",
+                    crate::suggested::git(&self.project.root, &format!("checkout {}", lock::FILE)),
+                    crate::suggested::command("sync")
+                )),
+                paths,
+            );
         }
     }
 
@@ -3009,19 +3052,7 @@ mod tests {
     }
 
     fn context() -> Context {
-        let mut context = Context::new(Output::new(
-            Style {
-                color: false,
-                unicode: false,
-                interactive: false,
-                watched: false,
-                links: false,
-                accessible: false,
-            },
-            Level::Quiet,
-            false,
-            false,
-        ));
+        let mut context = Context::new(crate::test_support::plain_output(Level::Quiet));
         context.offline = Offline::Flag;
         context
     }
