@@ -12,6 +12,8 @@ The steps are requirements, setup, a smoke run, a pilot, the real run and teardo
 - A local SSD for `FL_BENCH_ROOT` (default `/srv/fl-bench`) with at least 30 GiB free. Setup refuses a rotational or network-attached disk, because every fsync inside the test filesystems ends in an fsync of an image file on that disk.
 - Nothing else running. Dropping page caches affects the whole machine.
 
+`python3 bench/lab.py check` lists everything this machine still lacks, all at once, and changes nothing. Setup runs the same check and refuses until it passes.
+
 ### Packages
 
 On Ubuntu 24.04 the smoke run used these pins:
@@ -38,6 +40,16 @@ apt-get install -y coreutils-from-gnu
 ```
 
 Its `python3` is newer than 3.12, and that is the one that runs the scripts. Don't point them at a uv-installed Python: uv's prebuilt CPython is built against an old glibc, so its `posix_spawn` can't start a new session, which the runner needs. uv still provides the 3.12 the measured clients need; the sync command below downloads it when the system has none.
+
+On Fedora (checked on 44), the packages have the same names, except that `ip` comes in `iproute` and `tc` in `iproute-tc`:
+
+```sh
+dnf install -y nginx aria2 curl rsync git-annex git iproute iproute-tc ethtool \
+  xfsprogs e2fsprogs unzip openssl python3 time
+systemctl disable --now nginx
+```
+
+SELinux can stay enforcing. Fedora's root filesystem is btrfs, which copies and compresses data on every write; setup turns that off for `FL_BENCH_ROOT` itself, so the test images behave like plain files.
 
 ### The AWS CLI
 
@@ -159,6 +171,8 @@ python3 bench/run.py --fetchloom "$benchmark_binary" --control --comparators com
   --profiles lan --scenarios s3 --fs ext4 --seed 1729 --cpus 4-7 --server-cpus 2-3 \
   --out "$FL_BENCH_ROOT/results/full/lab-apart"
 ```
+
+Results never name the machine. Every record and log the scripts write says `~`, `<user>`, `<host>`, `<kernel>`, `<model>` and `<machine-id>` where it would give the home folder, the people, the host name, the kernel, the CPU and disk models or the machine id, and each script checks its whole folder as it ends. `python3 bench/private.py <folder>` does the same for results an older harness wrote, and `render.py` refuses a folder that still names a machine.
 
 Every invocation needs a fresh `--out` folder. A run may come in parts, one `--profiles` or `--scenarios` slice for each folder under one results root; the renderer combines them as long as no case is measured twice. `--only-tools fetchloom,curl` narrows the clients, and `--services` the live services. A failed command, a timeout or a wrong hash is a failed record, never a short timing.
 
