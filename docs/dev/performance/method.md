@@ -6,7 +6,7 @@ This page explains what the benchmark in `bench/` measures, the rules that keep 
 
 For the jobs researchers do with data, how does fetchloom compare with the tools they use today, with the same checked result and the same politeness to servers, on home broadband, a poor connection and a local network?
 
-There is one fetchloom: the release build at the freeze. The lab (`bench/run.py`) answers the question against a local nginx on shaped links. `bench/live.py` sets fetchloom beside each service's own tool on the real services. Only nine *headline* cases (below) are allowed to make a claim. Everything else describes what happened.
+There is one fetchloom: the release build. The lab (`bench/run.py`) answers the question against a local nginx on shaped links. `bench/live.py` sets fetchloom beside each service's own tool on the real services. Only nine *headline* cases (below) are allowed to make a claim. Everything else describes what happened.
 
 ## The cases
 

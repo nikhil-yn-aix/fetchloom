@@ -644,7 +644,7 @@ mod tests {
             "  help:\n        `fetchloom sync --force data/iris/iris.csv` discards your edit",
             "wider than the line, the command runs on, and the terminal wraps it"
         );
-        let mirror = "/datadisk/fl-perf/qa-ux/p8-gate/homes/newcomer/mirror";
+        let mirror = "/mnt/lab/shared/projects/sample/homes/newcomer/mirror";
         assert_eq!(
             fit(
                 &format!(
@@ -788,7 +788,7 @@ mod tests {
             )
         );
         let command =
-            "`fetchloom settings set data_links /datadisk/lab/p5-adversary/work/victim/dir`";
+            "`fetchloom settings set data_links /mnt/lab/shared/classrooms/work/survey/dir`";
         assert_eq!(
             fit(
                 &format!(

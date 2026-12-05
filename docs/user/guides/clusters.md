@@ -27,16 +27,16 @@ To use that cache in every shell and job without `export`, save it with `fetchlo
 If the project has to stay in home, make its `data` folder a link to a folder on scratch. fetchloom won't place files through a link it wasn't told about, because a cloned project's link could aim anywhere:
 
 ```text
-$ ln -s /scratch/ada/p18-data data
+$ ln -s /scratch/ada/study-data data
 $ fetchloom sync
-error: ~/p18/data is a link to /scratch/ada/p18-data, which no folder in data_links holds, so fetchloom places nothing through it
-  help: check where it leads, since a cloned project's link can aim anywhere; if you made it to keep data on another disk, list that folder with `fetchloom settings set data_links /scratch/ada/p18-data`
+error: ~/study/data is a link to /scratch/ada/study-data, which no folder in data_links holds, so fetchloom places nothing through it
+  help: check where it leads, since a cloned project's link can aim anywhere; if you made it to keep data on another disk, list that folder with `fetchloom settings set data_links /scratch/ada/study-data`
 ```
 
 Do what the help says, with the cache on scratch too, and files are linked again. This scratch disk was XFS, so the files were cloned; a disk that can't clone says `linked to the cache` instead:
 
 ```text
-$ fetchloom settings set data_links /scratch/ada/p18-data
+$ fetchloom settings set data_links /scratch/ada/study-data
 $ FETCHLOOM_CACHE=/scratch/ada/fetchloom-cache fetchloom sync
 Downloading 3 files · 16.6 KiB
  Downloaded 3 files · 16.6 KiB in 109 ms

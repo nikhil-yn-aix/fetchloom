@@ -467,7 +467,7 @@ async fn find(
     }
     let mut candidates = result.candidates;
     for candidate in &mut candidates {
-        candidate.time = expected(context, candidate);
+        candidate.time = estimate_download_time(context, candidate);
     }
     if candidates.is_empty() {
         return Err(Error::new(
@@ -483,9 +483,13 @@ async fn find(
     })
 }
 
-/// about how long `candidate`'s listed size takes from the first of its hosts with a remembered
-/// speed, as [`estimate::time`](crate::net::estimate::time) plans it. none without either.
-fn expected(context: &Context, candidate: &Candidate) -> Option<crate::net::estimate::Time> {
+/// about how long `candidate`'s listed size takes, as [`estimate::time`](crate::net::estimate::time)
+/// plans it. its first host sets the pacing and the requests at once; the throughput is the
+/// remembered speed of the first host that has one, which can be another. none without a size or a speed.
+fn estimate_download_time(
+    context: &Context,
+    candidate: &Candidate,
+) -> Option<crate::net::estimate::Time> {
     use crate::net::estimate;
     let size = candidate.size?;
     let hosts: Vec<&str> = candidate.reference.access().files.hosts().collect();

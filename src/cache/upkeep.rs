@@ -1341,8 +1341,8 @@ mod tests {
     }
 
     /// works out what freeing one object after another in the scan's order would free of `cache`
-    /// at `now` with `grace`, without freeing anything. a sweep once did it that way, before it
-    /// went a fan folder at a time. it returns the removed and the kept, each as a count and bytes,
+    /// at `now` with `grace`, without freeing anything. it is the sequential reference the batched
+    /// sweep's test compares with. it returns the removed and the kept, each as a count and bytes,
     /// then the paths removed.
     fn freed_in_turn(
         cache: &Cache,

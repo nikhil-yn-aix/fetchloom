@@ -720,7 +720,8 @@ def _program(windows: bool = sys.platform == "win32") -> str:
     """the fetchloom program to run, or FileNotFoundError pointing at the install steps.
 
     this is the one installed with this package, else the one in the interpreter's scripts folder,
-    its base interpreter's or the user's, else the first on PATH that :func:`_on_path` accepts.
+    its base interpreter's or the user's, each when it is a runnable file, else the first on PATH that
+    :func:`_on_path` accepts.
     """
     name = "fetchloom.exe" if windows else "fetchloom"
     package = Path(__file__).resolve().parent
@@ -745,7 +746,7 @@ def _program(windows: bool = sys.platform == "win32") -> str:
         sysconfig.get_path("scripts", sysconfig.get_preferred_scheme("user")),
     ])
     for folder in folders:
-        if folder and Path(folder, name).is_file():
+        if folder and _runnable(str(Path(folder, name))):
             return str(Path(folder, name))
     found = _on_path(windows)
     if found is None:
@@ -770,9 +771,14 @@ def _on_path(windows: bool) -> str | None:
         if not _absolute(folder, windows):
             continue
         program = paths.join(folder, name)
-        if os.path.isfile(program) and os.access(program, os.X_OK):
+        if _runnable(program):
             return program
     return None
+
+
+def _runnable(program: str) -> bool:
+    """whether ``program`` is a file this user may run."""
+    return os.path.isfile(program) and os.access(program, os.X_OK)
 
 
 def _absolute(folder: str, windows: bool) -> bool:

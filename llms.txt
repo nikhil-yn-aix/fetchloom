@@ -8,6 +8,7 @@
 - [Scripts and CI](https://nikhil-yn-aix.github.io/fetchloom/user/guides/scripts-and-ci/): `--json`, exit codes, `--locked`, the GitHub Action and coding agents
 - [JSON output](https://nikhil-yn-aix.github.io/fetchloom/user/reference/json-output/): the envelope, error kinds and each command's fields
 - [Exit codes](https://nikhil-yn-aix.github.io/fetchloom/user/reference/exit-codes/): each code and kind, and what to do
+- [Python and R helpers](https://nikhil-yn-aix.github.io/fetchloom/user/reference/python-and-r/): find, sync and download data from Python and R code
 
 ## Start
 

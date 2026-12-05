@@ -13,7 +13,7 @@ $ fetchloom add http://127.0.0.1:8765/survey.bin
 Downloading survey.bin · 24.0 MiB · under 10 s left
 warning: the connection to 127.0.0.1 broke partway through the file. trying survey.bin again in 394 ms (try 2, more while the file keeps coming)
  Downloaded survey.bin · 24.0 MiB in 955 ms
-    Started a project in ~/p4
+    Started a project in ~/survey
       Added survey, its files are in data/survey
 ```
 

@@ -20,7 +20,7 @@ The dataset takes its name from the link. `--as <name>` picks another, which is 
 ```text
 $ fetchloom add zenodo:3608990 --dry-run
   Resolving zenodo:3608990
-      Would start a project in ~/p8
+      Would start a project in ~/study
    Resolved zenodo:3608990 · DatasetIris · 1 file · 4.1 KiB · license cc-by-4.0
       Would pin iris, new in data.lock: zenodo:3608990 · DatasetIris · 1 file · 4.1 KiB
       Would fetch iris/iris.csv · 4.1 KiB
@@ -50,7 +50,7 @@ Many datasets hold more than you need. `--select` keeps only files that match, a
 ```text
 $ fetchloom add geo:GSE60450 --select "matrix/*" --dry-run
   Resolving geo:GSE60450
-      Would start a project in ~/p8
+      Would start a project in ~/study
    Resolved geo:GSE60450 · 1 of 6 files
       Would pin gse60450, new in data.lock: geo:GSE60450 · 1 file · size unknown
       Would fetch gse60450/matrix/GSE60450_series_matrix.txt.gz · size unknown

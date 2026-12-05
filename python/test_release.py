@@ -236,7 +236,6 @@ class GateDocumentation(unittest.TestCase):
             "python3 -m unittest discover -s bench",
         ]
         cases = [
-            (".github/pull_request_template.md", "", None),
             ("docs/dev/README.md", "run the full gate:", "\n## "),
         ]
         for path, start, end in cases:
@@ -259,3 +258,6 @@ class GateDocumentation(unittest.TestCase):
         for name, text in (("the WSL gate section", wsl), ("the CI table", ci)):
             with self.subTest(name=name):
                 self.assertIn("(README.md#the-full-gate)", text, f"{name} does not link to the gate")
+        template = (ROOT / ".github/pull_request_template.md").read_text(encoding="utf-8")
+        self.assertIn("docs/dev/README.md#the-full-gate", template)
+        self.assertNotIn("cargo clippy", template, "the template copies commands of the gate")

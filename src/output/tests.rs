@@ -1396,7 +1396,7 @@ fn a_wait_for_another_program_counts_on_a_terminal() {
 /// live line counting under them.
 #[test]
 fn a_wait_too_long_for_a_line_is_told_whole_and_counts_below() {
-    let owner = "/datadisk/fl-perf/qa-ux/p5-adversary/work/conc/cc/.fetchloom/owner";
+    let owner = "/mnt/lab/shared/projects/classroom-1/work/conc/cc/.fetchloom/owner";
     let text = format!(
         "for `fetchloom sync` (windows, pid 4242, started 2026-11-19T02:00:00Z) working in this project; if that process is gone, delete {owner}"
     );

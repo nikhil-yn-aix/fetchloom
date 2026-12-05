@@ -129,8 +129,8 @@ runs:
           fi
         } | digest)
         # fetchloom's own cache folder, as FETCHLOOM_CACHE, the settings file or its default names it
-        cache=$(fetchloom -C="$PROJECT" --json settings |
-          sed -n 's/.*{"name":"cache","value":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\\/g')
+        settings=$(fetchloom -C="$PROJECT" --json settings)
+        cache=$(printf '%s' "$settings" | jq -j '.result.settings[] | select(.name == "cache") | .value | strings')
         case $cache in
           '')
             echo "::error::fetchloom did not say where its cache folder is"

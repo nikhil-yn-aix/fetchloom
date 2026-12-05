@@ -19,7 +19,7 @@ $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
   hint: scripts can find it with `fetchloom path iris`
 ```
 
-Commit `data.toml` and `data.lock`, and leave `data/` out; fetchloom writes a `.gitignore` for it. A teammate who clones the project runs `fetchloom sync` and gets the same bytes, checked against the lock. Code asks for a path instead of hardcoding one: `fetchloom path iris` prints it, and so does `fetchloom.path("iris")` from Python.
+Commit `data.toml`, `data.lock` and `data.lock.d` when it exists (see [Teams](https://nikhil-yn-aix.github.io/fetchloom/user/guides/teams/)), and leave `data/` out; fetchloom writes a `.gitignore` for it. A teammate who clones the project runs `fetchloom sync` and gets the same bytes, checked against the lock. Code asks for a path instead of hardcoding one: `fetchloom path iris` prints it, and so does `fetchloom.path("iris")` from Python.
 
 fetchloom reads links and DOIs; Hugging Face, Kaggle, Zenodo, figshare, Dataverse, Dryad, Mendeley Data and OSF; ENA, GEO, DANDI and OpenNeuro; arXiv and Semantic Scholar; GitHub and GitLab releases; Google Drive and Dropbox; and S3, Google Cloud Storage and Azure Blob Storage. `fetchloom get <link>` downloads once, with no project. [Sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/) shows how to write each.
 

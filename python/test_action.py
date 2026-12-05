@@ -26,7 +26,7 @@ STAND_IN = """#!/bin/sh
 printf '%s\\n' "$*" >> "$ANSWERS/asked"
 case " $* " in
   " --version ") echo "fetchloom 0.1.0" ;;
-  *" settings "*) cat "$ANSWERS/settings.json" ;;
+  *" settings "*) cat "$ANSWERS/settings.json"; exit "$(cat "$ANSWERS/settings.code")" ;;
   *" push "*)
     if grep -q ' sync ' "$ANSWERS/asked"; then answer=push-after; else answer=push; fi
     cat "$ANSWERS/$answer.json"
@@ -42,7 +42,7 @@ esac
 
 # every program a step of the action runs by name, each planted as a bait
 PROGRAMS = ["bash", "cat", "chmod", "cp", "curl", "cut", "echo", "env", "fetchloom", "find", "grep", "head",
-            "ls", "mkdir", "mv", "printf", "rm", "sed", "sh", "sha256sum", "shasum", "sort", "tail", "tar", "test",
+            "jq", "ls", "mkdir", "mv", "printf", "rm", "sed", "sh", "sha256sum", "shasum", "sort", "tail", "tar", "test",
             "tr"]
 
 
@@ -132,11 +132,13 @@ def holds(condition, context):
 class CacheTests(unittest.TestCase):
     def walk(self, cache=None, visibility="public", push=None, push_after=None, push_code=0,
              push_after_code=None, projects=(PROJECT,), hit=False, planted=False, project="project",
-             mirrors=""):
+             mirrors="", cache_folder=None, settings_code=0):
         """the action's run with the ``cache`` input, in a repository of ``visibility``, fetchloom
         answering push --dry-run with ``push`` and exit code ``push_code`` before a sync, and with
         ``push_after`` and ``push_after_code`` once one ran, each the same as before unless given,
         and its cache serving ``projects``; with ``hit``, github's cache holds the run's exact key.
+        ``cache_folder`` is the folder fetchloom's settings name as the cache, and ``settings_code``
+        the exit code of the settings command.
 
         with ``planted``, the stand-in comes as the binary input names it, through the install
         step and GITHUB_PATH, and the workspace and the project hold a bait for every program the
@@ -146,8 +148,9 @@ class CacheTests(unittest.TestCase):
         for made in (answers, tools, temp):
             made.mkdir()
         nothing = asking()
-        files = {"settings.json": document("settings", {"settings": [{"name": "cache", "value": str(folder / "cache"),
+        files = {"settings.json": document("settings", {"settings": [{"name": "cache", "value": cache_folder or str(folder / "cache"),
                                                                        "origin": "default"}]}),
+                 "settings.code": str(settings_code),
                  "push.json": push or nothing, "push.code": str(push_code),
                  "push-after.json": push_after or push or nothing,
                  "push-after.code": str(push_code if push_after_code is None else push_after_code),
@@ -189,6 +192,7 @@ class CacheTests(unittest.TestCase):
             if step.get("uses", "").startswith("actions/cache/restore@"):
                 run["restored"] = (expanded(step["with"]["key"], context),
                                    expanded(step["with"]["restore-keys"], context))
+                run["path"] = expanded(step["with"]["path"], context)
                 outputs["cache-hit"] = "true" if hit else ""
             elif step.get("uses", "").startswith("actions/cache/save@"):
                 run["saved"].append(expanded(step["with"]["key"], context))
@@ -337,6 +341,19 @@ class CacheTests(unittest.TestCase):
                 self.assertEqual(run["baits"], [])
                 self.assertEqual(run["asked"][0], "--version")
                 self.assertIn(f"-C={run['project']} sync --locked --yes", run["asked"])
+
+    def test_a_cache_folder_with_quotes_and_backslashes_reaches_the_cache_action_whole(self):
+        # a regex over the json would cut the value at its first escaped quote
+        for named in ('/cache with "quotes"', '/back\\slash \\"both\\"'):
+            with self.subTest(named=named):
+                run = self.walk(cache="always", cache_folder=named)
+                self.assertIsNone(run["failed"])
+                self.assertEqual(run["path"], named)
+
+    def test_a_settings_command_that_fails_fails_the_run(self):
+        run = self.walk(cache="always", settings_code=2)
+        self.assertEqual(run["failed"][0], "name the cache after data.lock")
+        self.assertEqual(run["saved"], [])
 
     def test_each_project_keeps_a_cache_of_its_own(self):
         # a restore takes the newest cache whose key starts with restore-keys, so a start two

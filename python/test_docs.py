@@ -241,13 +241,18 @@ class DocumentationLinks(unittest.TestCase):
         self.assertEqual(missing, [], "SUMMARY.md does not list these pages")
 
     def test_llms_txt_names_only_pages_the_summary_lists(self):
-        """llms.txt is a hand-kept index of absolute addresses, each page one the site's navigation holds."""
+        """llms.txt is a hand-kept index of absolute addresses, each a page the site's navigation holds. the one
+        other file it may name is the agent skill, which the site publishes as a copy beside llms.txt."""
         docs = (ROOT / "docs").resolve()
-        named = {file.resolve() for _, link in links(ROOT / "llms.txt") if link.startswith(build_site.SITE_URL)
-                 for file in [site_file(link)[0]] if file and file.is_relative_to(docs)}
+        files = {file.resolve() for _, link in links(ROOT / "llms.txt") if link.startswith(build_site.SITE_URL)
+                 for file in [site_file(link)[0]] if file}
+        named = {file for file in files if file.is_relative_to(docs)}
         self.assertTrue(named, "llms.txt names no docs page")
         outside = sorted(page.relative_to(docs).as_posix() for page in named - listed(docs / "SUMMARY.md"))
         self.assertEqual(outside, [], "llms.txt names pages SUMMARY.md does not list")
+        skill = (ROOT / "skills/fetchloom/SKILL.md").resolve()
+        self.assertEqual(sorted(file.relative_to(ROOT).as_posix() for file in files - named - {skill}), [],
+                         "llms.txt names a file that is neither a docs page nor the agent skill")
 
 
 def listed(index):

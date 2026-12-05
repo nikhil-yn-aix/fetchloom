@@ -1038,7 +1038,7 @@ class ProgramDiscovery(unittest.TestCase):
 
         with patch.object(fetchloom, "__file__", str(root / package / "__init__.py")):
             with patch.object(fetchloom.sysconfig, "get_path", side_effect=scripts):
-                with patch.object(Path, "is_file", lambda path: path in available):
+                with patch.object(fetchloom, "_runnable", lambda program: Path(program) in available):
                     with patch.object(fetchloom, "_on_path", side_effect=on_path):
                         return fetchloom._program(windows)
 
@@ -1115,6 +1115,20 @@ class ProgramDiscovery(unittest.TestCase):
             finally:
                 os.chdir(here)
 
+    @unittest.skipIf(os.name == "nt", "windows has no executable bit")
+    def test_a_program_that_cannot_run_beside_the_package_leaves_the_one_on_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            beside, installed = Path(root, "source", "bin"), Path(root, "installed")
+            for folder in [beside, installed]:
+                folder.mkdir(parents=True)
+                (folder / "fetchloom").write_text("")
+            (beside / "fetchloom").chmod(0o644)
+            (installed / "fetchloom").chmod(0o755)
+            with patch.dict(os.environ, {"PATH": str(installed)}), \
+                 patch.object(fetchloom, "__file__", str(Path(root, "source", "fetchloom", "__init__.py"))), \
+                 patch.object(fetchloom.sysconfig, "get_path", return_value=""):
+                self.assertEqual(fetchloom._program(), str(installed / "fetchloom"))
+
     def test_windows_counts_a_path_folder_absolute_only_with_a_drive_or_share_and_a_root(self):
         # as rust's Path::is_absolute reads windows paths, which python 3.12 and 3.13 read apart
         folders = ["\\tools", "C:tools", "tools", "", "C:\\tools", "\\\\lab\\share\\tools", "D:/tools"]
@@ -1144,8 +1158,7 @@ class ProgramDiscovery(unittest.TestCase):
     def test_user_scripts_follow_the_interpreters_preferred_scheme(self):
         with patch.object(fetchloom.sysconfig, "get_preferred_scheme", return_value="custom_user") as preferred:
             with patch.object(fetchloom.sysconfig, "get_path", return_value="") as get_path:
-                with patch.object(Path, "is_file", return_value=False), \
-                     patch.object(fetchloom, "_on_path", return_value="from-path"):
+                with patch.object(fetchloom, "_on_path", return_value="from-path"):
                     self.assertEqual(fetchloom._program(), "from-path")
         preferred.assert_called_once_with("user")
         get_path.assert_any_call("scripts", "custom_user")
