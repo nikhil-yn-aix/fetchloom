@@ -37,7 +37,7 @@ env:
 
 jobs:
   ci:
-    needs: [verified, quality, docs, clippy, test, macos-build, macos-fs, windows, windows-build, windows-fs, snapshots, artifacts, action, r]
+    needs: [verified, quality, docs, clippy, test, macos-build, macos-fs, windows, windows-build, windows-fs, snapshots, artifacts, bench-lab, action, r]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -57,7 +57,7 @@ jobs:
               print(f"ci passed on this commit in {verified['outputs'].get('run')}")
               left_out = set(results)
           else:
-              left_out = {'artifacts', 'action', 'r'} if os.environ['SCOPE'] == 'tests' else set()
+              left_out = {'artifacts', 'bench-lab', 'action', 'r'} if os.environ['SCOPE'] == 'tests' else set()
           for name, result in results.items():
               print(f"{name}: {result['result']}")
           if not results or any(result['result'] != 'success'
@@ -206,6 +206,77 @@ jobs:
     needs: verified
     if: ${{ !cancelled() && !failure() && needs.verified.outputs.found != 'true' && inputs.scope != 'tests' }}
     uses: $/.github/workflows/artifacts.yml
+
+  # the benchmark lab for real: setup, its own checks, a small smoke run of every client with the
+  # musl build, and its results checked for anything that names the runner. a tmpfs holds the lab,
+  # since the runner's disk says it spins and nothing here is timed
+  bench-lab:
+    needs: [verified, artifacts]
+    if: ${{ !cancelled() && !failure() && needs.verified.outputs.found != 'true' && inputs.scope != 'tests' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      FL_BENCH_ROOT: /srv/fl-mem/lab
+      FL_BENCH_VENV: /opt/fl-bench/venv
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.PIN_UV }}
+          checksum: ${{ env.PIN_UV_SHA256 }}
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-x86_64-unknown-linux-musl
+          path: ${{ runner.temp }}/packages
+      - name: install the lab's packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends nginx aria2 rsync git-annex ethtool xfsprogs time
+          sudo systemctl disable --now nginx
+      - name: set up the lab and run its checks and a smoke run
+        run: |
+          tar -xzf "$RUNNER_TEMP"/packages/fetchloom-*-x86_64-unknown-linux-musl.tar.gz -C "$RUNNER_TEMP"
+          binary=$(echo "$RUNNER_TEMP"/fetchloom-*-x86_64-unknown-linux-musl/fetchloom)
+          as_root() { sudo env PATH="$PATH" FL_BENCH_ROOT="$FL_BENCH_ROOT" FL_BENCH_VENV="$FL_BENCH_VENV" "$@"; }
+          sudo mkdir -p /srv/fl-mem
+          sudo mount -t tmpfs -o size=40g tmpfs /srv/fl-mem
+          as_root python3 bench/lab.py check
+          as_root python3 bench/lab.py setup
+          export TMPDIR="$FL_BENCH_ROOT/scratch"
+          as_root TMPDIR="$TMPDIR" UV_PROJECT_ENVIRONMENT="$FL_BENCH_VENV" uv sync --project bench --locked --python 3.12
+          as_root TMPDIR="$TMPDIR" FL_BENCH_LAB_CHECKS=1 python3 -m unittest discover -s bench -p 'test_*.py'
+          as_root TMPDIR="$TMPDIR" python3 bench/run.py --fetchloom "$binary" --quick --control \
+            --profiles lan --scenarios s1,s3,s5 --fs ext4 --out "$FL_BENCH_ROOT/results/quick/lab-ext4"
+          as_root TMPDIR="$TMPDIR" python3 bench/run.py --fetchloom "$binary" --quick \
+            --profiles lan --scenarios s5 --fs xfs --out "$FL_BENCH_ROOT/results/quick/lab-xfs"
+          as_root TMPDIR="$TMPDIR" python3 bench/offline.py --fetchloom "$binary" --out "$FL_BENCH_ROOT/results/full/offline"
+          as_root python3 bench/private.py "$FL_BENCH_ROOT/results"
+          # the seal's own word is not enough: nothing may name this runner's home, host or kernel
+          if sudo grep -rlF --include='*.json' --include='*.jsonl' --include='*.log' \
+               -e "$HOME" -e "$(hostname)" -e "$(uname -r)" "$FL_BENCH_ROOT/results"; then
+            echo "::error::the results above name the runner"
+            exit 1
+          fi
+          as_root python3 bench/render.py "$FL_BENCH_ROOT/results/quick"
+      - name: keep the results of a failed run
+        if: failure()
+        run: sudo cp -a "$FL_BENCH_ROOT/results" "$RUNNER_TEMP/bench-results" && sudo chown -R "$(id -u)" "$RUNNER_TEMP/bench-results"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-lab-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bench-results
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: tear down, set up again and tear down
+        run: |
+          as_root() { sudo env PATH="$PATH" FL_BENCH_ROOT="$FL_BENCH_ROOT" FL_BENCH_VENV="$FL_BENCH_VENV" "$@"; }
+          as_root python3 bench/lab.py teardown
+          as_root python3 bench/lab.py setup
+          as_root python3 bench/lab.py teardown
 
   # the crate has no code that differs by processor, so the arm64 runners would lint what the x86_64
   # ones of their system already lint. the mac lints inside its test job below, since github gives
