@@ -66,7 +66,7 @@ aws --version
 
 ## Build the measured executable
 
-The real benchmark measures the release build from GitHub's release workflow. To smoke-test the harness with your own build, run this from the repository root as your normal user:
+The real benchmark measures the Linux musl build CI makes for the commit, the same workflow a release builds with: download `packages-x86_64-unknown-linux-musl` from that commit's CI run. Code that changes only `bench/` needs no new build. To smoke-test the harness with your own build, run this from the repository root as your normal user:
 
 ```sh
 cargo build --locked --release --target-dir target
@@ -88,7 +88,10 @@ python3 bench/lab.py setup
 export TMPDIR="$FL_BENCH_ROOT/scratch"
 UV_PROJECT_ENVIRONMENT="$FL_BENCH_VENV" uv sync --project bench --locked --python 3.12
 python3 -m unittest discover -s bench -p 'test_*.py'
+FL_BENCH_LAB_CHECKS=1 FL_BENCH_LIVE_CHECKS=1 python3 -m unittest discover -s bench -p 'test_*.py'
 ```
+
+The second test run adds the checks that need the lab set up and the public services reachable.
 
 Setup creates the network namespace `flb-srv` with a veth pair, a private CA, nginx, and two 12 GiB sparse ext4 and xfs images mounted under `FL_BENCH_ROOT`. It turns off segmentation offloads on the veth ends and fails if any stays on. It never edits `/etc/hosts` or the system trust store, and it replaces only a lab that carries its own ownership marker. [How the benchmark works](../docs/dev/performance/method.md#what-the-lab-changes-on-the-machine) lists what the lab changes on the machine.
 
