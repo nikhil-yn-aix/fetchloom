@@ -160,9 +160,8 @@ impl Held {
             }
         };
         let published = (|| {
-            // flushed before it gets its name, so a power cut leaves a whole record for the next
-            // command to take over, never an empty one. only a person can tell an empty one from
-            // another OS's paused writer
+            // flushed before it gets its name, so a power cut leaves a whole record, never an
+            // empty one, which only a person can tell from another OS's paused writer
             fill(file, record)?;
             // windows and WSL do not share OS locks, so an empty reservation could be
             // reclaimed while its writer is still publishing
@@ -511,9 +510,8 @@ impl Project {
         #[cfg(debug_assertions)]
         crate::stop::hold("FETCHLOOM_TEST_HOLD_LOCK_READ");
         let mut lock = read(&text);
-        // a reader holds nothing, and a writer replaces data.lock before it sweeps the lists the
-        // old one named. so a list that vanished under the first text is looked for again under
-        // the text that replaced it
+        // a writer replaces data.lock before it sweeps the lists the old one named, so a list that
+        // vanished under the first text is looked for again under its replacement
         let missed = lock.as_ref().map_or(true, |lock| !lock.waiting.is_empty());
         if missed
             && let Ok(Some(now)) = self.lock_text()
@@ -2462,7 +2460,7 @@ mod tests {
         };
         for (here, waits) in [
             (folder(os, &named(os, "cc")), true),
-            (folder(os, "/datadisk/ada/cc"), false),
+            (folder(os, "/srv/ada/cc"), false),
         ] {
             let record = serde_json::to_vec(&serde_json::json!({
                 "os": other,

@@ -826,8 +826,8 @@ mod tests {
         }
     }
 
-    /// an id too long for its row at 40 columns broke at the terminal's edge and went on at the
-    /// first column: it goes on under itself instead, and its facts below it.
+    /// an id too long for its row at 40 columns goes on under itself, not at the first column, and
+    /// its facts below it.
     #[test]
     fn a_reference_too_long_for_its_row_goes_on_under_itself() {
         let reference = "hf:datasets/Hebrish/Irish-English-Sentences";

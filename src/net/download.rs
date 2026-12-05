@@ -796,9 +796,8 @@ impl Net {
             };
             return recalled(record, Origin::Cache, on);
         }
-        // a repository answers alike for all its files: one asked without the key its source
-        // wants goes first, and its refusal holds for the rest, so they spend none of the
-        // requests the host allows an address
+        // a repository answers alike for all its files: one asked without the key goes first, and
+        // its refusal holds for the rest, so they spend none of the host's requests per address
         let first = self.keyless_turn(&fetch.from).await?;
         let told = |event: Event| {
             if let Some(first) = &first
@@ -1836,9 +1835,8 @@ impl Net {
         let lap = tokio::time::sleep(window);
         tokio::pin!(lap);
         let (mut since, mut moved) = (Instant::now(), 0u64);
-        // the idle deadline moves with every chunk without touching the timer, which is reset
-        // only when it fires early. while bytes wait to be recorded, the timer is for the nearer
-        // `settle`, a second after the last one came
+        // the idle deadline moves with every chunk without touching the timer, which is reset only
+        // when it fires early. while bytes wait to be recorded the timer is for the nearer `settle`
         let mut idle = tokio::time::Instant::now() + self.idle;
         let mut settle: Option<tokio::time::Instant> = None;
         let quiet = tokio::time::sleep_until(idle);

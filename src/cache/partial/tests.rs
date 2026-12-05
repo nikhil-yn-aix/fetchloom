@@ -2,16 +2,9 @@
 
 use super::super::tests::{cache, fat};
 use super::*;
-use crate::test_support::{hardlinks, seal, store};
+use crate::test_support::{hardlinks, owned, seal, store};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom};
-
-fn owned(cache: &Cache, url: &str) -> Partial {
-    match cache.claim(url).unwrap() {
-        Claim::Owned(partial) => partial,
-        Claim::Busy => panic!("nothing else holds {url}"),
-    }
-}
 
 #[test]
 fn a_saved_partial_resumes_and_hashes_the_whole_file() {

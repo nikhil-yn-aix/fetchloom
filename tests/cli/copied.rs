@@ -780,7 +780,7 @@ fn a_changed_file_of_a_copied_zip_folder_brings_the_zip_again() -> Result {
     Ok(())
 }
 
-/// w4: an edit sync told of, in a project then copied as `rsync -a` copies it, is a file fetchloom
+/// an edit sync told of, in a project then copied as `rsync -a` copies it, is a file fetchloom
 /// did not place in the copy. its first sync there tells of it with the help a kept edit gets, as
 /// the state the copy brought told of that very edit, and the next one says nothing more, as of any
 /// such file, once for each way it looks.
@@ -809,7 +809,7 @@ fn a_told_edit_in_a_copied_project_is_told_once_as_an_edit() -> Result {
     Ok(())
 }
 
-/// w4 where the copy's first sync writes its own state before it places anything, as when a
+/// the same where the copy's first sync writes its own state before it places anything, as when a
 /// marker the copy brought is gone: the edit the copied state told of keeps a kept edit's words in
 /// the real run, as the dry run shows them, since the copied state is read with the copy's first
 /// look and not again.

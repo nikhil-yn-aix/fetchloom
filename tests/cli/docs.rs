@@ -12,6 +12,8 @@ use crate::support::{Result, Sandbox, json, text};
 /// the options each command family accepts, and the global ones, as `help --json` teaches them.
 struct Cli {
     global: BTreeSet<String>,
+    /// the global options that take a value, by each of their names.
+    valued: BTreeSet<String>,
     families: BTreeMap<String, BTreeSet<String>>,
     commands: Vec<(String, Vec<String>)>,
 }
@@ -32,6 +34,15 @@ fn cli() -> Result<Cli> {
         names
     };
     let global = names(&result["options"]);
+    let valued = names(&serde_json::Value::Array(
+        result["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|option| option["value"].is_string())
+            .cloned()
+            .collect(),
+    ));
     let mut families: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut commands = Vec::new();
     for command in result["commands"].as_array().into_iter().flatten() {
@@ -49,6 +60,7 @@ fn cli() -> Result<Cli> {
     }
     Ok(Cli {
         global,
+        valued,
         families,
         commands,
     })
@@ -198,6 +210,20 @@ fn options_in(span: &str) -> Vec<&str> {
         .collect()
 }
 
+/// the words of a `fetchloom ...` span from its command on, past the global options before it and
+/// the values those take.
+fn after_global_options<'a>(cli: &Cli, words: &'a [&'a str]) -> &'a [&'a str] {
+    let mut at = 1;
+    while let Some(word) = words.get(at).filter(|word| word.starts_with('-')) {
+        at += if !word.contains('=') && cli.valued.contains(*word) {
+            2
+        } else {
+            1
+        };
+    }
+    &words[at.min(words.len())..]
+}
+
 /// an agent that reads only its skill or llms.txt must not meet a command or option fetchloom lacks.
 /// the spans checked are `fetchloom ...` ones, bare options and commands' own words, so another
 /// tool's flags, as in `sha256sum -c`, are left alone.
@@ -220,16 +246,17 @@ fn the_agent_guides_name_only_real_commands_and_options() -> Result {
             };
             let mut own = None;
             if first == "fetchloom" {
+                let spoken = after_global_options(&cli, &words);
                 let command = [2, 1].into_iter().find_map(|count| {
-                    let name = words.get(1..=count)?.join(" ");
+                    let name = spoken.get(..count)?.join(" ");
                     cli.commands.iter().find(|(known, _)| *known == name)
                 });
                 let invented = match command {
-                    None => words.get(1).is_some_and(plain),
+                    None => spoken.first().is_some_and(plain),
                     Some((name, _)) => {
                         let subcommands = format!("{name} ");
                         !name.contains(' ')
-                            && words.get(2).is_some_and(plain)
+                            && spoken.get(1).is_some_and(plain)
                             && cli
                                 .commands
                                 .iter()

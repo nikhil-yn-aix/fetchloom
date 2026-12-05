@@ -1,4 +1,5 @@
-//! a data.lock fetchloom cannot use: the advice each error gives, and that following it works.
+//! what a run that cannot go on says and leaves: a data.lock fetchloom cannot use, a stopped copy,
+//! an import missing offline, and that the advice each error gives works.
 
 use std::fmt::Write as _;
 use std::fs;

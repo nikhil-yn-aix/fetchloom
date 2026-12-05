@@ -1,5 +1,6 @@
-//! exports: the checksums of the files a project places and the links of the files it downloads,
-//! for other tools, read from data.lock and the cache without asking any server.
+//! exports: the checksums of the files a project places, the links of the files it downloads and
+//! citations of its datasets, for other tools, read from data.lock and the cache, with no request
+//! for the first two.
 
 use std::fs;
 use std::process::Command;

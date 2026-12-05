@@ -113,4 +113,4 @@ The project is empty again. The cache keeps its copy in case another project wan
 
 ## Where next
 
-[How it works](../concepts/how-it-works.md) explains why `data.toml`, `data.lock` and sync are separate. [Add data](../guides/add-data.md) covers other kinds of links. [Commands](../commands/README.md) lists everything fetchloom does.
+[How it works](../concepts/how-it-works.md) explains why `data.toml`, `data.lock` and sync are separate. [Add data](../guides/add-data.md) covers other kinds of links. [Commands](../commands/README.md) lists everything fetchloom does. [Workflows](../workflows/README.md) has a full path for each kind of user.

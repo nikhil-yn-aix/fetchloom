@@ -1233,7 +1233,7 @@ fn a_told_edit_moved_with_its_data_folder_is_followed() -> Result {
     Ok(())
 }
 
-/// w1: an output its pipeline wrote again, changing one file and adding another, which sync told
+/// an output its pipeline wrote again, changing one file and adding another, which sync told
 /// of and left whole, moves with its data folder onto scratch keeping its times. both files are
 /// the person's, as a told edit is, so the link's first follow takes the folder, and sync, an add
 /// and path work through it. pinned again, the files are the pin's, and their records go.

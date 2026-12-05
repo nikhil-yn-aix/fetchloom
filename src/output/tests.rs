@@ -707,9 +707,9 @@ fn report_rows_follow_stdout_alone() {
     json.report("Missing", "data/iris/iris.csv");
 }
 
-/// a status row once broke inside `data.lock` at an 80-column terminal, which got each row whole.
-/// at a terminal a row wraps between words under its verb, as a story line does, and a script
-/// reading a pipe still gets each row on one line.
+/// at an 80-column terminal a status row never breaks inside `data.lock`. at a terminal a row
+/// wraps between words under its verb, as a story line does, and a script reading a pipe still
+/// gets each row on one line.
 #[test]
 fn a_row_wraps_at_a_terminals_width_and_stays_whole_in_a_pipe() {
     let style = |watched| Style {
@@ -1268,8 +1268,8 @@ fn telling(interactive: bool) -> Output {
     output
 }
 
-/// a resized terminal once got every later line wrapped for the width the run began at, which the
-/// terminal then broke inside words. each line wraps at the width the terminal has as it is told.
+/// a resized terminal must not leave later lines wrapped for the width the run began at. each line
+/// wraps at the width the terminal has as it is told.
 #[test]
 fn a_line_wraps_at_the_width_the_terminal_has_as_it_is_told() {
     use std::sync::atomic::{AtomicUsize, Ordering};

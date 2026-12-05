@@ -88,4 +88,4 @@ Offline can't search or look up a dataset `data.lock` doesn't pin. A [mirror](te
 
 ## Where next
 
-[Clusters](clusters.md) shows offline jobs. [Teams](teams.md) shows mirrors. [Troubleshooting](../troubleshooting.md) covers errors you might meet.
+[Clusters](clusters.md) shows offline jobs. [Teams](teams.md) shows mirrors. [Troubleshooting](../troubleshooting.md) covers errors you might meet. The [poor connection workflow](../workflows/poor-connection.md) runs it from a dropped download to a trip with no network.

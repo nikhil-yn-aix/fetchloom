@@ -3,7 +3,7 @@
 //! network's tables read these, and [`Scoped`] holds a resolver to them.
 //!
 //! a key goes with every request to its host, so an answer that carried a key must be read only by
-//! reviewed code: every reader here is an adapter in this crate (the code map leads to the page on sources).
+//! reviewed code: every reader here is an adapter in this crate.
 
 use std::future::Future;
 use std::time::Duration;

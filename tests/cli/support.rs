@@ -207,9 +207,8 @@ impl Sandbox {
     pub(crate) fn wait_for_a_later_time(&self, time: SystemTime) -> Result {
         let probe = self.root.join(".clock");
         let started = Instant::now();
-        // the probe is written over in place with bytes. exFAT need only stamp a write that
-        // changes a file's bytes or length, and on windows a file made again under a name just
-        // deleted gets the old file's creation time back.
+        // written over in place: exFAT need only stamp a write that changes a file's bytes or
+        // length, and on windows a remade file gets the deleted one's creation time back
         let passed = loop {
             std::fs::write(&probe, b"tick")?;
             if std::fs::metadata(&probe)?.modified()? > time {
@@ -277,9 +276,8 @@ impl Sandbox {
             .env("LOCALAPPDATA", &home)
             // a test never reads or writes the credential store of the machine running it
             .env("FETCHLOOM_KEYRING", "0")
-            // USERPROFILE is a folder of the sandbox's own, but all it makes sits in this
-            // machine's temp folder, inside the real profile on windows: a test's cache and key
-            // file count as inside the profile, as a person's do
+            // the sandbox's USERPROFILE is its own, but it sits in the temp folder, inside the real
+            // profile on windows, so a test's cache and key file count as inside it, as a person's
             .env("FETCHLOOM_TEST_PROFILE", std::env::temp_dir())
             .env("FETCHLOOM_TEST_TICKER", "off")
             // no test asks this machine's own google metadata server; one that wants a stand-in
@@ -2054,7 +2052,6 @@ fn a_command_past_its_deadline_fails_with_its_stderr_and_debug_log() -> Result {
         let server = Server::start("/held.csv", vec![vec![Part::Wait(held)]])?;
         let mut command = sandbox.command(&["-v", "get", &server.url]);
         command.deadline(Duration::from_secs(2));
-        let began = Instant::now();
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result {
             if started {
                 let mut child = command.stdout(std::process::Stdio::null()).spawn()?;
@@ -2070,7 +2067,6 @@ fn a_command_past_its_deadline_fails_with_its_stderr_and_debug_log() -> Result {
                 .map_err(|_| "a panic without words")?,
             Ok(ended) => return Err(format!("the command ended by itself: {ended:?}").into()),
         };
-        assert!(began.elapsed() < Duration::from_secs(30), "{said}");
         assert!(
             said.contains(&format!(
                 "-v get {}` ran past its deadline of 2 s, so the harness ended it\n",

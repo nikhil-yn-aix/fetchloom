@@ -1834,11 +1834,7 @@ mod tests {
     fn a_sealed_download_dated_back_to_its_start_still_gets_a_day() {
         let (_dir, cache) = cache();
         let url = "https://example.org/resumed";
-        let claim = || match cache.claim(url).unwrap() {
-            crate::cache::Claim::Owned(partial) => partial,
-            crate::cache::Claim::Busy => panic!("nothing else holds {url}"),
-        };
-        let partial = claim();
+        let partial = crate::test_support::owned(&cache, url);
         let mut writer = partial
             .writer(0, None, crate::cache::Validators::default(), false, false)
             .unwrap();
@@ -1860,7 +1856,9 @@ mod tests {
         let freed = cache.sweep(&Needed::default(), SystemTime::now());
 
         assert_eq!(freed.removed_leftovers, 0, "{:?}", freed.not_removed);
-        let resumed = claim().resumable().map(|(kept, _)| kept);
+        let resumed = crate::test_support::owned(&cache, url)
+            .resumable()
+            .map(|(kept, _)| kept);
         assert_eq!(resumed, Some(3), "the next run publishes it");
     }
 

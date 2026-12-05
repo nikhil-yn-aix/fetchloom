@@ -45,9 +45,9 @@ python3 -m unittest discover -s bench
 typos
 ```
 
-`typos` is [typos-cli](https://github.com/crate-ci/typos), a spell checker for source; install it with `cargo install typos-cli --locked`. `.typos.toml` holds its word list. This is the one list of gate commands: [CONTRIBUTING.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CONTRIBUTING.md) and [AGENTS.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/AGENTS.md) link here instead of copying it.
+The two Python test commands need Python 3.11 or later, because the tests use `tomllib` and `hashlib.file_digest`; CI uses 3.12 on Ubuntu 24.04. The Python package itself supports 3.10. `typos` is [typos-cli](https://github.com/crate-ci/typos), a spell checker for source; install it with `cargo install typos-cli --locked`. `.typos.toml` holds its word list. This is the one list of gate commands: [CONTRIBUTING.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CONTRIBUTING.md) and [AGENTS.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/AGENTS.md) link here instead of copying it.
 
-CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesystems and the installed packages. [Testing and releasing](testing-and-releasing.md#ci-lanes) lists the lanes. On Windows, the [WSL gate](testing-and-releasing.md#wsl-gate) runs the Linux half. To build the docs site, run `uv run --locked --project docs-site python python/build_site.py`; [uv](https://docs.astral.sh/uv/) is needed for that and nothing else.
+CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesystems and the installed packages. [Testing and releasing](testing-and-releasing.md#ci-lanes) lists the lanes. On Windows, the [WSL gate](testing-and-releasing.md#wsl-gate) runs the Linux half. To build the docs site, run `uv run --locked --project docs-site python python/build_site.py`; [uv](https://docs.astral.sh/uv/) is needed for that, not for the build and test gate. The [benchmark setup](https://github.com/nikhil-yn-aix/fetchloom/blob/main/bench/README.md#setup) uses it too, to provision the tools it measures.
 
 ## Repo map
 

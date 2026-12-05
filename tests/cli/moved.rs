@@ -147,9 +147,8 @@ fn a_moved_project_whose_cache_was_cleaned_still_matches() -> Result {
     let server = Server::start("/files/dataset.zip", vec![file(&zip, "\"z1\"")])?;
     let added = sandbox.run(&["add", &server.url])?;
     assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
-    // a file as new as the state is hashed before it is trusted, as on a clock as coarse as fat's
-    // or a reflink placed within the state's own tick. dating the state back to the oldest file
-    // makes every file that new, so the settled sync below must hash them and still plan nothing
+    // a file as new as the state is hashed before it is trusted, as on fat's coarse clock: dating
+    // the state back to the oldest file makes every file that new, and the sync must plan nothing
     let state = sandbox.work().join(".fetchloom").join("state");
     let oldest = modified_times(&sandbox.work().join("data"))?
         .into_iter()

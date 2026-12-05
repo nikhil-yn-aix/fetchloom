@@ -49,7 +49,7 @@ pub(super) struct Report {
     /// the files the push set out to write, lacked or damaged on the mirror, and their bytes.
     planned: u64,
     planned_bytes: u64,
-    /// the files written, and their bytes.
+    /// the files written, and their bytes; on `--dry-run`, the files that would be.
     copied: u64,
     copied_bytes: u64,
     /// the files found there after one look each, and left as they were.

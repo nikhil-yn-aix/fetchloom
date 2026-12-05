@@ -98,7 +98,7 @@ Each dataset has `name`, `ref`, `resolved`, `files`, `bytes`, `folder`, `title`,
 
 ### push
 
-- `planned`, `copied`, `present`, each with a `_bytes` twin.
+- `planned`, `copied`, `present`, each with a `_bytes` twin. With `--dry-run`, `copied` and `copied_bytes` count what would be copied, since nothing is written.
 - `replaced`, `trees` and `asks`: the datasets that need a decision before they are copied.
 
 ### get

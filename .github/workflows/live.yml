@@ -14,7 +14,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 4
-  RUST_TEST_THREADS: 4
 
 jobs:
   live:
@@ -46,6 +45,8 @@ jobs:
           # the workflow's own token: github answers it 1,000 requests an hour, where a runner's
           # shared address gets 60 without one
           GH_TOKEN: ${{ github.token }}
+          # not job-wide: the cache action keys on RUST* variables, which ci's jobs lack
+          RUST_TEST_THREADS: 4
         run: |
           mkdir -p target/live
           cargo test --locked -- --ignored --nocapture live_ 2>&1 | tee target/live/rust.log

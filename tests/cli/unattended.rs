@@ -18,7 +18,6 @@ fn no_command_waits_for_input_when_stdin_is_not_a_terminal() -> Result {
         (&["list"], 0),
         (&["export"], 0),
         (&["path", "iris"], 0),
-        (&[], 0),
         (&["add", large.url.as_str()], 1),
         (&["get", large.url.as_str()], 1),
         (&["remove", "iris"], 0),

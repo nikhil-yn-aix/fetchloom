@@ -1,4 +1,5 @@
-//! project-lock handoff and independent projects sharing one cache.
+//! runs that overlap: one waiting for another in a project, and independent projects sharing one
+//! cache.
 
 use std::fs;
 

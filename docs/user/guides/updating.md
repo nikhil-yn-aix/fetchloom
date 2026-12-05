@@ -74,4 +74,4 @@ Commit `data.lock`, and your teammates get the same update with their next `sync
 
 ## Where next
 
-[Teams](teams.md) covers review and merges. [Scripts and CI](scripts-and-ci.md) runs `audit --check` and `lock --check` in a pipeline. [How it works](../concepts/how-it-works.md) explains why `data.lock` exists.
+[Teams](teams.md) covers review and merges. [Scripts and CI](scripts-and-ci.md) runs `audit --check` and `lock --check` in a pipeline. [How it works](../concepts/how-it-works.md) explains why `data.lock` exists. [Update a dataset](../workflows/update-a-dataset.md) walks the whole path once.

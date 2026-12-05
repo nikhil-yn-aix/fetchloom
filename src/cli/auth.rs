@@ -1708,7 +1708,7 @@ mod tests {
         );
     }
 
-    /// a refusal's line never says its verb twice, as `Refused 127.0.0.1 refused access` did.
+    /// a refusal's line never says its verb twice, as in `Refused 127.0.0.1 refused access`.
     #[test]
     fn a_refusal_line_says_its_verb_once() {
         assert_eq!(

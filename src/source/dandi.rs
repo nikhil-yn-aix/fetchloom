@@ -7,7 +7,7 @@ use std::fmt;
 use serde::Deserialize;
 use url::Url;
 
-use super::{Access, Listing, Reference, Remote, Unavailable, invalid, malformed};
+use super::{Access, Listing, Reference, Remote, Unavailable, invalid, is_uuid, malformed};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::net::{Api, Response};
@@ -355,14 +355,6 @@ fn location(url: &Url) -> Option<String> {
         .find(|(key, _)| key == "location")
         .map(|(_, value)| value.trim_matches('/').to_owned())
         .filter(|folder| !folder.is_empty())
-}
-
-/// a UUID as dandi gives blobs and assets, which a URL path carries as it is.
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 #[derive(Deserialize)]

@@ -242,7 +242,7 @@ pub(crate) const LIMIT: usize = 3;
 pub(crate) const MOST: usize = 12;
 
 /// how long the other sites may take once one answered a search of every site, so the search ends
-/// in about 3 s: of 24 new search words, five sites answered within 3.1 s and dandi within 4.6 s,
+/// in about 3 s: of 24 search words, five sites answered within 3.1 s and dandi within 4.6 s,
 /// while ENA missed even 10 s in 13 of 16 searches.
 const GRACE: Duration = Duration::from_secs(3);
 

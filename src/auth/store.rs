@@ -523,7 +523,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("token");
         fs::write(&path, "old").unwrap();
-        // the name the writer once used for its staging file means nothing now
+        // a file planted under a fixed staging name is neither used nor replaced
         fs::write(folder.path().join(".token.fetchloom-new"), "planted").unwrap();
         #[cfg(unix)]
         {

@@ -842,9 +842,8 @@ fn a_partial_sync_puts_back_what_verify_found_changed() -> Result {
     let state = sandbox.work().join(".fetchloom").join("state");
     let placed = sandbox.work().join("data/one/one.csv");
     let time = fs::metadata(&placed)?.modified()?;
-    // fat and exfat can give the state the time of the files written just before it. a sync then
-    // hashes them, and calls a change it finds an edit, which stays; a sync a tick later settles
-    // them, writing the state again, after which only --verify reads them
+    // fat and exfat can stamp the state with the time of the files just before it: a sync hashes
+    // them and keeps a change as an edit, and one a tick later settles them, so only --verify reads
     fs::File::options()
         .write(true)
         .open(&state)?

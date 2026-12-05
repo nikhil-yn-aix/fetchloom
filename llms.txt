@@ -17,6 +17,10 @@
 - [How it works](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/how-it-works/): why `data.toml`, `data.lock` and sync are separate
 - [Cache and placement](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/cache-and-placement/): the shared cache, and reflink, hardlink or copy
 
+## Workflows
+
+- [Workflows](https://nikhil-yn-aix.github.io/fetchloom/user/workflows/): one full path for each kind of user
+
 ## Guides
 
 - [Add data](https://nikhil-yn-aix.github.io/fetchloom/user/guides/add-data/): links, data sites, choosing files, archives

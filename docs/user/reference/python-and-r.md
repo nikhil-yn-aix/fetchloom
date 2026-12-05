@@ -89,7 +89,7 @@ table <- read.csv(fetchloom::download("https://example.org/data.csv", "data.csv"
 
 The arguments mean what the Python keywords mean. `download()` is Python's `get()`; a function named `get` would hide `base::get`.
 
-A failure stops with a condition of class `fetchloom_error`, holding `kind` (`NA` when no JSON came back), `message`, `details`, `help`, `code` and `result`. Each warning is an R warning of class `fetchloom_warning`. A missing `fetchloom` program is the exception: it raises a plain R error, so keep a general `error` handler beside the class one.
+A failure stops with a condition of class `fetchloom_error`, holding `kind` (`NA` when no JSON came back), `message`, `details`, `help`, `code` and `result`. When no JSON came back, the message only says the program exited with that code. R prints the program's stderr to the console as it runs and doesn't keep it in the condition. Each warning is an R warning of class `fetchloom_warning`. A missing `fetchloom` program is the exception: it raises a plain R error, so keep a general `error` handler beside the class one.
 
 ```r
 tryCatch(
@@ -101,4 +101,4 @@ tryCatch(
 
 ## Where next
 
-[Scripts and CI](../guides/scripts-and-ci.md) shows `--json` for work the helpers don't cover. [Exit codes](exit-codes.md) lists the kinds an error carries. [path](../commands/path.md), [sync](../commands/sync.md) and [get](../commands/get.md) are the commands behind them.
+[Scripts and CI](../guides/scripts-and-ci.md) shows `--json` for work the helpers don't cover. [Exit codes](exit-codes.md) lists the kinds an error carries. [path](../commands/path.md), [sync](../commands/sync.md) and [get](../commands/get.md) are the commands behind them. [Use datasets from Python, R and notebooks](../workflows/python-r-notebooks.md) shows them in use.

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
-use super::{Access, Listing, Reference, Remote, Unavailable, invalid, malformed};
+use super::{Access, Listing, Reference, Remote, Unavailable, invalid, is_uuid, malformed};
 use crate::digest::Sha256;
 use crate::error::{Error, Kind};
 use crate::name::LONGEST_PATH;
@@ -364,12 +364,6 @@ fn dataset_id(text: &str) -> Option<String> {
 /// a version number, counted from 1.
 fn version_number(text: &str) -> Option<u64> {
     text.parse::<u64>().ok().filter(|version| *version > 0)
-}
-
-/// a UUID as mendeley gives files and folders: hex digits and dashes, which a URL query or path
-/// carries as they are.
-fn is_uuid(text: &str) -> bool {
-    text.len() == 36 && text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 /// the files listed so far, and the entries without bytes to download.

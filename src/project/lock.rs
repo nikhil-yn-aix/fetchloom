@@ -1557,9 +1557,8 @@ fn parse_only(text: &str, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Parsed>, Er
             entry.name()
         )));
     }
-    // each part holds at least one file, except the single part of an empty list. so a list with
-    // more parts than that was not written by fetchloom, and comparing its names would first
-    // build as many expected names as the lock claims
+    // each part holds a file, except the single part of an empty list, so more parts than that
+    // were not written by fetchloom, and comparing names would build as many as the lock claims
     for entry in &parsed {
         let Parsed::Source(_, Some(listed)) = entry else {
             continue;
@@ -1574,9 +1573,8 @@ fn parse_only(text: &str, keep: &dyn Fn(&str) -> bool) -> Result<Vec<Parsed>, Er
             )));
         }
     }
-    // a downloaded dataset's words stay as written, so writing data.lock again keeps them, and the
-    // output escapes them when it shows them. a dataset not downloaded keeps its written words
-    // apart, so only the copy in its pin is escaped here
+    // a downloaded dataset's words stay as written, and the output escapes them when it shows them.
+    // a dataset not downloaded keeps its written words apart, so only the pin's copy is escaped
     for entry in &mut parsed {
         if let Parsed::Stated(Stated { pin: locked, .. }) = entry {
             for words in [&mut locked.title, &mut locked.license, &mut locked.doi]

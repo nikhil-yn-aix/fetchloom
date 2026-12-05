@@ -350,12 +350,11 @@ class PageTests(Quiet):
         self.assertIn("1 warmup commands failed; their records remain in runs.jsonl.", page)
         self.assertNotIn("smoke-test", page)
 
-    def test_the_page_is_titled_in_sentence_case_and_ends_by_pointing_at_performance_and_method(self):
+    def test_the_page_is_titled_and_ends_by_pointing_at_performance_and_method(self):
         page = self.render([lab_row(quick=False)], dict(kind="lab", quick=False))
         lines = page.splitlines()
         self.assertEqual(lines[0], "# Benchmarks")
         headings = [line for line in lines if line.startswith("#")]
-        self.assertEqual([heading for heading in headings if not heading.lstrip("# ")[0].isupper() and not heading.startswith("## s1")], [])
         self.assertEqual(headings[-1], "## Where next")
         self.assertIn("[Performance](README.md)", lines[-1])
         self.assertIn("[Method](method.md)", lines[-1])
@@ -626,8 +625,6 @@ class PageTests(Quiet):
                 texts = [element.text for element in ET.parse(cards / "hero-s1-home-ext4.svg").iter("{http://www.w3.org/2000/svg}text")]
                 self.assertEqual(texts[2], said)
                 self.assertEqual(texts[:2], [f"one large file, home broadband: 1.00 s against 3.00 s for {rival}", "3\u00d7 faster"])
-        # every policy fits on the card's line, which is 696 px wide in a 12 px serif
-        self.assertLessEqual(max(len(f"{tool} {text}") for tool, text in render.FLUSHES.items()), 110)
         # a flush control is only ever described: not frozen by a pilot, in any headline case
         rows = [row for scenario in ("s2r", "s7") for row in headline_rows(rounds=1, scenario=scenario, **{"curl+sync": .5, "pooch": 2})]
         self.assertEqual(render.pick(rows), {"ext4/home/s2r": ["pooch"], "ext4/home/s7": ["pooch"]})

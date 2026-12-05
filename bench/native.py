@@ -231,7 +231,7 @@ def defender():
     return dict(real_time_protection=state)
 
 
-def digest(path):
+def sha256_file(path):
     hasher = hashlib.sha256()
     with Path(path).open("rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
@@ -325,7 +325,7 @@ def main(argv=None):
                for key, sides in raw.items()}
     report = dict(machine=dict(platform=f"{platform.system()} {platform.machine()}", python=sys.version.split()[0],
                                filesystem=filesystem(root), defender=defender()),
-                  binaries={label: dict(sha256=digest(path)) for label, path in binaries.items()},
+                  binaries={label: dict(sha256=sha256_file(path)) for label, path in binaries.items()},
                   settings=dict(scenarios=args.scenarios, rounds=args.rounds, seed=args.seed,
                                 sizes={name: specs[name] for name in args.scenarios}),
                   seconds=raw, summary=summary)

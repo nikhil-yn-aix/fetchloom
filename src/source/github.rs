@@ -351,7 +351,7 @@ impl Repo {
             return Ok((super::git::inside(whole.entries, folder), remaining));
         }
         // the folders still to list, by their tree's id and path, and whether to ask for one
-        // whole first, which the top folder no longer needs
+        // whole first, which the top folder does not need
         let mut pending = vec![(commit.to_owned(), String::new(), false)];
         let mut entries: Vec<Entry> = Vec::new();
         while let Some((tree, path, whole)) = pending.pop() {

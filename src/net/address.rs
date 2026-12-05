@@ -3,7 +3,7 @@
 //! tampered lock cannot reach into a local network.
 
 #[cfg(test)]
-mod classification;
+mod classification_tests;
 #[cfg(test)]
 mod proxy_tests;
 mod reach;
@@ -1024,7 +1024,7 @@ pub(crate) fn is_metadata(ip: IpAddr) -> bool {
     }
 }
 
-// IPv6 documentation classification is still unstable in std
+// std has no stable check for IPv6 documentation addresses
 fn documentation(ip: Ipv6Addr) -> bool {
     let [first, second, ..] = ip.segments();
     (first == 0x2001 && second == 0x0db8) || (first == 0x3fff && second & 0xf000 == 0)

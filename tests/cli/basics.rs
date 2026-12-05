@@ -352,9 +352,10 @@ fn a_palette_recolors_output_and_a_typo_only_warns() -> Result {
     Ok(())
 }
 
-/// `help --json` describes every command in one call, for a script or an agent to read.
+/// `help --json` describes the commands in one call, for a script or an agent to read; this checks
+/// a representative few.
 #[test]
-fn help_json_teaches_every_command_in_one_call() -> Result {
+fn help_json_teaches_representative_commands_in_one_call() -> Result {
     let sandbox = Sandbox::new()?;
     let output = sandbox.run(&["help", "--json"])?;
     assert!(output.status.success(), "{}", text(&output.stderr)?);

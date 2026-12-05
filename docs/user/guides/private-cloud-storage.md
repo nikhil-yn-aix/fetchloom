@@ -77,4 +77,4 @@ A path on your machine never leaves it. Your repository shares each dataset's re
 
 ## Where next
 
-[Environment](../reference/environment.md) lists every setting and key variable. [Troubleshooting](../troubleshooting.md) covers `auth.required` and other errors. [Teams](teams.md) shows a mirror, which keeps private data inside your own storage.
+[Environment](../reference/environment.md) lists every setting and key variable. [Troubleshooting](../troubleshooting.md) covers `auth.required` and other errors. [Teams](teams.md) shows a mirror, which keeps private data inside your own storage. [Machine learning](../workflows/machine-learning.md) uses sign-in for gated datasets.

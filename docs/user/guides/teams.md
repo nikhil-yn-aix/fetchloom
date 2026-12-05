@@ -78,4 +78,4 @@ A team that would rather not share write access can share a mirror instead: ever
 
 ## Where next
 
-[Updating](updating.md) shows how to move a dataset forward. [Clusters](clusters.md) covers shared disks and quotas. [Scripts and CI](scripts-and-ci.md) runs sync in a pipeline.
+[Updating](updating.md) shows how to move a dataset forward. [Clusters](clusters.md) covers shared disks and quotas. [Scripts and CI](scripts-and-ci.md) runs sync in a pipeline. [Reproduce a paper](../workflows/reproduce-a-paper.md) is a teammate's first clone and sync.

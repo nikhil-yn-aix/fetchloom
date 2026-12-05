@@ -48,7 +48,7 @@ Run the owning test first and read the diff, then `cargo insta review` ([cargo-i
 | `artifacts` | Builds the six packaged targets and runs the installed-artifact journeys |
 | `action`, `r` | `action.yml` on three systems; `R CMD check` for `r/` |
 
-[cargo-nextest](https://nexte.st) is a test runner; `cargo test` runs the same tests. The `test` lane covers Ubuntu x86_64 and arm64, Windows arm64 and macOS arm64. It runs a failing test once more and still reports a pass-on-retry as failed (`flaky-result = "fail"`). A test that runs for six 30-second periods is killed (`slow-timeout` in `.config/nextest.toml`): a hang guard, not a speed assertion. `python/ci_tests.py` proves nextest ran exactly the tests Cargo lists. The weekly lanes (`deep.yml` on Tuesdays: coverage, fuzzing, links, workflow audits, mutation tests; `live.yml` on Mondays) are outside the required result.
+[cargo-nextest](https://nexte.st) is a test runner; `cargo test` runs the same tests. The `test` lane covers Ubuntu x86_64 and arm64, Windows arm64 and macOS arm64. macOS Intel has no test lane: `artifacts` builds it and runs the installed-artifact journeys on an Intel runner. The `test` lane runs a failing test once more and still reports a pass-on-retry as failed (`flaky-result = "fail"`). A test that runs for six 30-second periods is killed (`slow-timeout` in `.config/nextest.toml`): a hang guard, not a speed assertion. `python/ci_tests.py` proves nextest ran exactly the tests Cargo lists. The weekly lanes (`deep.yml` on Tuesdays: coverage, fuzzing, links, workflow audits, mutation tests; `live.yml` on Mondays) are outside the required result.
 
 ## Filesystems
 
@@ -103,9 +103,9 @@ Most use no credentials; the few that do skip and say so without them. `live.yml
 
 ## Releasing
 
-`Cargo.toml` owns the version. A tag `vX.Y.Z` starts `.github/workflows/release.yml`, which rejects a tag that disagrees with Cargo.
+`Cargo.toml` owns the version, and two files carry a copy by hand: `r/DESCRIPTION` and `CITATION.cff`. A tag `vX.Y.Z` starts `.github/workflows/release.yml`, which rejects a tag that disagrees with Cargo.
 
-1. **Prepare.** Set the Cargo version and refresh `Cargo.lock`. Update the install text and CHANGELOG in the same commit, since PyPI and crates.io freeze README.md as each version's description. Wait for `ci` on that commit.
+1. **Prepare.** Set the Cargo version and refresh `Cargo.lock`, then set the same version in `r/DESCRIPTION` and `CITATION.cff`. Update the install text and CHANGELOG in the same commit, since PyPI and crates.io freeze README.md as each version's description. Wait for `ci` on that commit.
 2. **Tag.** `git tag vX.Y.Z && git push origin vX.Y.Z`, with the version `Cargo.toml` holds.
 3. **Build.** The reusable `artifacts.yml` builds six targets (Linux, Windows and macOS, on x86_64 and arm64), runs the installed-artifact journeys, and checks linkage. Then `attest` writes `SHA256SUMS` and a build-provenance attestation. `release` creates a **draft** GitHub release with every file.
 4. **Check the draft.** Download every file, check the sums, and check that `release.yml` built each from the tag on a GitHub-hosted runner:

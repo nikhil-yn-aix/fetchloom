@@ -284,8 +284,7 @@ impl Shards {
         let json = serde_json::to_vec(record).map_err(io::Error::other)?;
         let (records, entries) = names(shard);
         // windows locks keep other handles off what they cover and refuse one opened to append.
-        // none of these files is opened through a link, nor through a link put where `urls/` was,
-        // since a line holds text a server chose
+        // no file here is opened through a link, since a line holds text a server chose
         let urls = self.folder(root, true)?;
         let held = urls.open_or_make(&format!("{shard:x}.lock"))?;
         match lock(&held) {

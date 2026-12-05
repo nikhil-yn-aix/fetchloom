@@ -1235,10 +1235,9 @@ mod tests {
         ),
     ];
 
-    /// `add iris` at 80 columns once listed `zenodo:23233774` and `geo:GSE318345` with no title,
-    /// since one long hugging face id set the column, and the titles came and went with known
-    /// download times. now at 80 and 100 columns every match with a title keeps it, the column
-    /// narrowing and the times giving way first, and every line fits.
+    /// at 80 and 100 columns every match with a title keeps it, even with one long hugging face id
+    /// beside `zenodo:23233774` and `geo:GSE318345`: the column narrows and the times give way
+    /// first, and every line fits.
     #[test]
     fn titles_stay_at_eighty_and_a_hundred_columns() {
         use crate::net::estimate::{Bound, Time};
@@ -1404,9 +1403,8 @@ mod tests {
         );
     }
 
-    /// at 80 columns a zenodo match beside a paper with a 40-hex reference once narrowed the column
-    /// to the short reference and left the paper none of its title. now a title with no room
-    /// beside its reference goes under it.
+    /// at 80 columns a zenodo match beside a paper with a 40-hex reference narrows the column to the
+    /// short reference. a title with no room beside its reference goes under it.
     #[test]
     fn a_paper_past_a_narrowed_column_keeps_its_title_under_it() {
         let candidate = |reference: &str, title: &str, byline: Option<&str>| Candidate {

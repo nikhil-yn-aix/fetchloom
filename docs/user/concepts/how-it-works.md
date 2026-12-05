@@ -92,7 +92,7 @@ error: labels/labels.csv is not the file data.lock records
   help: to keep the pinned bytes, someone who has them runs `fetchloom push --to <folder>`, then you run this command again with `--mirror <folder>`. if the new bytes are intended, run `fetchloom lock --upgrade labels`
 ```
 
-Before giving up on a file, fetchloom asks your mirrors, then the site for a fresh link, then Software Heritage and the Wayback Machine, and takes only bytes that hash to the pin. (This example's host is on the same machine, so no archive was asked.) If you need the data to outlive its host, keep a copy: [teams](../guides/teams.md#mirrors) shows `push`, and [updating](../guides/updating.md) shows `audit`, which asks every source whether your pinned files are still there.
+Before giving up on a file, fetchloom asks your mirrors, then the site for a fresh link, then Software Heritage and the Wayback Machine, and takes only bytes that hash to the pin. (This example's host is on the same machine, so no archive was asked.) If you need the data to outlive its host, keep a copy: [teams](../guides/teams.md#mirrors) shows `push`, and [updating](../guides/updating.md) shows `audit`, which asks every source whether your pinned files are still there. [Keep data reachable](../workflows/keep-data-reachable.md) puts the steps in order, for a paper.
 
 ## When not to use fetchloom
 

@@ -27,7 +27,7 @@ mod urls;
 #[cfg(test)]
 mod link_tests;
 #[cfg(test)]
-mod privacy;
+mod privacy_tests;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};

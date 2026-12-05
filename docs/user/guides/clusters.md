@@ -83,4 +83,4 @@ On a disk that gives no locks at all (Lustre mounted `noflock`, or NFS whose loc
 
 ## Where next
 
-[Teams](teams.md) shows one cache for a whole lab. [Poor connections](poor-connections.md) covers resuming. [Environment](../reference/environment.md) lists every setting named here.
+[Teams](teams.md) shows one cache for a whole lab. [Poor connections](poor-connections.md) covers resuming. [Environment](../reference/environment.md) lists every setting named here. The [lab cluster workflow](../workflows/lab-cluster.md) sets up a shared cache and a mirror in order.

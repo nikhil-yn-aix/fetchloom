@@ -2,6 +2,21 @@
 
 This page installs fetchloom, checks that it runs and shows how to remove it again.
 
+## Supported systems
+
+Both tiers are supported, and a bug on either gets fixed. The tiers say how much of it a person has run on that system.
+
+| Tier | System | How it's checked |
+|---|---|---|
+| 1 | Linux x86_64 | CI builds and tests every change, and a person has used it by hand. |
+| 1 | Windows x86_64 | CI builds and tests every change, and a person has used it by hand. |
+| 2 | macOS Apple Silicon | CI builds and tests every change. Not yet tried by hand. |
+| 2 | Linux arm64 | CI builds and tests every change. Not yet tried by hand. |
+| 2 | Windows arm64 | CI builds and tests every change. Not yet tried by hand. |
+| 2 | macOS Intel | CI builds every change and runs the built program through its install checks on an Intel Mac. The test suite doesn't run there. Not yet tried by hand. |
+
+The Linux programs are static, so they don't depend on your distribution's libraries. The macOS programs need macOS 11 or later.
+
 ## Linux and macOS
 
 ```sh

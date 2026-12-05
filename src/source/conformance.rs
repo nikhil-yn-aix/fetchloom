@@ -804,17 +804,10 @@ fn subjects() -> Vec<Subject> {
     rows().into_iter().map(Subject::of).collect()
 }
 
-/// findings in sources other builders are changing, handed to them: the property, the row, a
-/// part of the change and the start of the problem. a fix deletes its line, which the property
-/// then holds. a line no finding matches fails, so it cannot outlive its fix.
-const HANDED_OFF: [(&str, &str, &str, &str); 0] = [];
-
 /// what a property found wrong, one line each, told together so one run shows them all.
 struct Found {
     property: &'static str,
     problems: Vec<String>,
-    /// which lines of [`HANDED_OFF`] a finding matched.
-    handed: [bool; HANDED_OFF.len()],
 }
 
 impl Found {
@@ -822,21 +815,10 @@ impl Found {
         Found {
             property,
             problems: Vec::new(),
-            handed: [false; HANDED_OFF.len()],
         }
     }
 
     fn add(&mut self, subject: &Subject, change: &str, problem: &str) {
-        let handed = HANDED_OFF.iter().position(|(property, row, part, start)| {
-            *property == self.property
-                && *row == subject.text
-                && change.contains(part)
-                && problem.starts_with(start)
-        });
-        if let Some(line) = handed {
-            self.handed[line] = true;
-            return;
-        }
         self.problems.push(format!(
             "{}: {}: {}",
             subject.text,
@@ -845,14 +827,7 @@ impl Found {
         ));
     }
 
-    fn none(mut self) {
-        for (line, (property, row, part, _)) in HANDED_OFF.iter().enumerate() {
-            if *property == self.property && !self.handed[line] {
-                self.problems.push(format!(
-                    "{row}: {part}: handed off, and no longer found: delete its line"
-                ));
-            }
-        }
+    fn none(self) {
         assert!(
             self.problems.is_empty(),
             "{}: {} problems\n{}",

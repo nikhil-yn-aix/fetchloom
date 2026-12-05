@@ -86,7 +86,7 @@ fn replaced(page: &str, heading: &str, body: &str) -> String {
 }
 
 /// the description and the examples render as written: a roff paragraph is filled and justified,
-/// which fused the `more:` and `docs:` lines and ran each example's comment into its command.
+/// which would fuse the `more:` and `docs:` lines and run each example's comment into its command.
 #[test]
 fn the_description_and_examples_keep_their_lines() {
     let page = rendered();

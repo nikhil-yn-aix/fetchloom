@@ -44,4 +44,4 @@ A project whose `data.toml` is gone stops being registered, so its files become 
 
 ## Where next
 
-[Cache and placement](../concepts/cache-and-placement.md) says why one drive matters. [Clusters](../guides/clusters.md) covers shared caches and quotas. [Environment](../reference/environment.md) has `FETCHLOOM_CACHE` and `cache_budget`.
+[Cache and placement](../concepts/cache-and-placement.md) says why one drive matters. [Clusters](../guides/clusters.md) covers shared caches and quotas. [Environment](../reference/environment.md) has `FETCHLOOM_CACHE` and `cache_budget`. [Free disk space](../workflows/free-space.md) puts `drop`, `remove` and `cache gc` in order.

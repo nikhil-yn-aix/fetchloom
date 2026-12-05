@@ -1434,10 +1434,10 @@ fn zenodo_record() -> Result<Routes> {
     ])
 }
 
-/// zenodo answers in its own form, so its records pin as they always have: the same resolved
-/// reference, license id, DOI, access and links in data.lock, CC0 as zenodo's `cc-zero`.
+/// zenodo answers in its own form, so a record pins its resolved reference, license id (CC0 as
+/// zenodo's `cc-zero`), DOI, access, and each file's size, checksums and link in data.lock.
 #[test]
-fn a_zenodo_record_pins_as_it_always_has() -> Result {
+fn a_zenodo_record_pins_its_metadata_and_file_pins() -> Result {
     let sandbox = Sandbox::new()?;
     let routes = zenodo_record()?;
     let output = command(

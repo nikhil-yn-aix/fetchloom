@@ -4,18 +4,11 @@ use std::fs;
 use std::io::Write;
 
 use super::{Cache, Claim, Validators};
-use crate::test_support::hardlinks;
+use crate::test_support::{hardlinks, owned};
 
 /// the name every file of the download of `url` shares in `partial/`.
 fn key(url: &str) -> String {
     crate::digest::sha256(url.as_bytes()).hex()
-}
-
-fn owned(cache: &Cache, url: &str) -> super::Partial {
-    match cache.claim(url).unwrap() {
-        Claim::Owned(partial) => partial,
-        Claim::Busy => panic!("nothing else holds {url}"),
-    }
 }
 
 #[test]

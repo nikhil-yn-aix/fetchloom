@@ -166,9 +166,8 @@ fn unset_variables_keep_the_defaults() {
 /// the buffers and the local workers a room takes leave the base a run holds beside them, so
 /// together they fit the room. this holds for every room from the base plus two workers' share up
 /// to 1 GiB, with the static build's base. it also holds at the room a 48 MiB container left a
-/// run that unpacked a 3,001-file archive: 34.1 MiB, with one worker and 3 MiB of buffers, where
-/// the run used to take 24 workers and 17 MiB and the kernel ended it. a room past 540 MiB
-/// budgets as it always did.
+/// run that unpacked a 3,001-file archive: 34.1 MiB, with one worker and 3 MiB of buffers, not 24
+/// workers and 17 MiB, which the kernel ends. a room past 540 MiB budgets the same way.
 #[test]
 fn a_small_room_sizes_buffers_and_workers_past_the_base() {
     let base = crate::project::lock::base(true);

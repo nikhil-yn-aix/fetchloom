@@ -13,7 +13,7 @@ $ fetchloom push --to /mnt/lab/fetchloom
 
 Anyone then asks that mirror before the data sites, with `--mirror /mnt/lab/fetchloom` or the `mirrors` setting. fetchloom asks mirrors before data sites, and checks every file against its pin, so a mirror can't change your bytes.
 
-Files come from the cache, then from your data folder, and are downloaded when neither has them. `--dry-run` says what would be downloaded, copied or already there.
+Files come from the cache, then from your data folder, and are downloaded when neither has them. `--dry-run` says what would be downloaded, copied or already there. Its JSON counters, `copied` and `copied_bytes` included, are what would be copied.
 
 ## Gotchas
 

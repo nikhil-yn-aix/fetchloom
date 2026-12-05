@@ -103,7 +103,7 @@ impl Competition {
         }
     }
 
-    /// lists the competition's data files as kaggle sends them now.
+    /// lists the competition's data files as kaggle sends them.
     pub(in crate::source) async fn resolve(&self, api: &impl Api) -> Result<Listing, Error> {
         let about = self.about(api).await?;
         let named = self.named(&about.reference)?;

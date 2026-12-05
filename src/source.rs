@@ -1432,6 +1432,15 @@ fn refused_name(reference: &str, path: &str, because: &str) -> Error {
     .help("ask the dataset's owner to rename it, then run the same command again")
 }
 
+/// a UUID as a source gives files, folders and assets: hex digits and dashes, which a URL path or
+/// query carries as they are.
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
 /// whether a top-level file only describes a dataset: a readme, a license or citation, or git's
 /// own files.
 fn is_about(path: &str) -> bool {

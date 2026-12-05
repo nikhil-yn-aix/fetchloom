@@ -1,8 +1,7 @@
 //! the marker beside a dataset's files, and what fetchloom owns in a project: its datasets' folders,
-//! and nothing beside them. a file
-//! outside every dataset's folder is the person's alone, which git sees, never counted, listed or
-//! touched, and one a person puts inside a dataset's own folder, which its .gitignore hides from
-//! git, is theirs too, kept, and listed as extra.
+//! and nothing beside them. a file outside every dataset's folder is the person's alone, which git
+//! sees, never counted, listed or touched, and one a person puts inside a dataset's own folder,
+//! which its .gitignore hides from git, is theirs too, kept, and listed as extra.
 
 use std::fs;
 
@@ -187,7 +186,7 @@ fn ignored_line(folder: &str) -> String {
     )
 }
 
-/// a1 in a clean root: the add keeps data/iris out of git with a .gitignore of its own there and
+/// in a clean root, the add keeps data/iris out of git with a .gitignore of its own there and
 /// never writes the root's, so git sees what a pipeline writes beside the datasets, and status
 /// counts none of it.
 #[test]
@@ -237,7 +236,7 @@ fn a_clean_root_leaves_git_all_but_the_dataset_folders() -> Result {
     Ok(())
 }
 
-/// a1 in a cookiecutter root, whose .gitignore hides all of data/: an add at a terminal says once
+/// in a cookiecutter root, whose .gitignore hides all of data/, an add at a terminal says once
 /// which line hides the person's own files too, as theirs to keep or take out, and leaves the file
 /// as it was. a run with no terminal, as in CI, never says it. status never counts the template's
 /// .gitkeep files, and once the person takes the line out git sees them, never the dataset's files.
@@ -320,7 +319,7 @@ fn a_root_rule_hiding_the_data_folder_is_explained_once() -> Result {
     Ok(())
 }
 
-/// a1 in a project an older fetchloom set up: `/data/` in .gitignore, the files placed, no
+/// in a project an older fetchloom set up, with `/data/` in .gitignore, the files placed, no
 /// dataset folder kept out of git by a file of its own. the next sync makes each one, and with no
 /// terminal, as a script runs it, says nothing of the line; the sync after says nothing at all.
 #[test]
@@ -357,8 +356,8 @@ fn an_upgraded_project_gets_its_folders_marked_and_the_line_explained() -> Resul
     Ok(())
 }
 
-/// b1: git tracks a file of the person's beside the datasets. the add warns of nothing and keeps
-/// only data/iris out of git, and the line the old warning asked for changes nothing either.
+/// git tracks a file of the person's beside the datasets. the add warns of nothing and keeps
+/// only data/iris out of git, and a .gitignore line for it added by hand changes nothing either.
 #[test]
 fn files_git_tracks_beside_the_datasets_raise_no_warning() -> Result {
     let sandbox = Sandbox::new()?;
@@ -395,7 +394,7 @@ fn files_git_tracks_beside_the_datasets_raise_no_warning() -> Result {
     Ok(())
 }
 
-/// b6: the person ignores data/ but takes data/processed back, git's way to commit one folder
+/// the person ignores data/ but takes data/processed back, git's way to commit one folder
 /// there. sync leaves those rules as written, so the table stays in `git status`.
 #[test]
 fn a_persons_rules_for_the_data_folder_stay_as_written() -> Result {
@@ -927,7 +926,7 @@ fn a_shared_folder_too_full_to_name_gets_no_wildcard() -> Result {
     Ok(())
 }
 
-/// n3: results/, an output's folder the person keeps in git with its tables committed, gets no
+/// results/, an output's folder the person keeps in git with its tables committed, gets no
 /// .gitignore at its first pin, which would hide the next table from git. the add says once that
 /// git keeps it and fetchloom pins it too, and a sync or a pin again says nothing more of it. a
 /// folder git holds only a .gitkeep, a .keep or a .gitignore in, at any depth, is not kept in git
@@ -1065,7 +1064,7 @@ fn a_clone_asks_git_before_it_marks_an_outputs_folder() -> Result {
     Ok(())
 }
 
-/// m4: a teammate's clone holds git's copy of an output's file the author pinned again without
+/// a teammate's clone holds git's copy of an output's file the author pinned again without
 /// committing it: status names it as git's copy, not as a file nothing tracks.
 #[test]
 fn status_names_gits_copy_of_an_outputs_file() -> Result {
@@ -1105,7 +1104,7 @@ fn status_names_gits_copy_of_an_outputs_file() -> Result {
     Ok(())
 }
 
-/// n8: a pipeline that deletes its output's folder before it writes it again, as `rm -rf` before
+/// a pipeline that deletes its output's folder before it writes it again, as `rm -rf` before
 /// a rerun does, gets the folder's .gitignore back from the next sync, as it was, with no line:
 /// the add said it once for the folder, and neither the sync nor its dry run says it again.
 #[test]
@@ -1183,7 +1182,7 @@ fn kept_line(folder: &str) -> String {
     )
 }
 
-/// m3: each pin reads again whether git keeps an output's folder. figures/, where git held only a
+/// each pin reads again whether git keeps an output's folder. figures/, where git held only a
 /// .gitkeep at the first pin, gets its .gitignore then. once the person takes it out and commits a
 /// figure there, the next pin leaves the folder to git and says so once, so a new figure shows in
 /// git. when git lets go of the figure, a pin gives the folder its .gitignore back, said again,

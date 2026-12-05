@@ -151,7 +151,7 @@ fn force_restores_pinned_bytes_in_a_file_renamed_in_another_case() -> Result {
     clean_alias(&sandbox, &server)
 }
 
-/// the file is respelled first, then the lock.
+/// a file respelled in another unicode form, then data.lock to match it, still matches its pin.
 #[test]
 fn a_name_in_another_unicode_form_still_matches_its_pin() -> Result {
     let sandbox = Sandbox::new()?;

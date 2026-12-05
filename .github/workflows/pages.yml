@@ -15,8 +15,9 @@ on:
       - 'python/build_site.py'
       - 'python/check_site.py'
       - 'python/transcript.py'
-      # the pin the header and the favicon draw
+      # the pin the header and the favicon draw, and the purpose the link card shows
       - 'src/output.rs'
+      - 'src/cli/args.rs'
   release:
     types: [published]
   workflow_dispatch:
@@ -53,7 +54,7 @@ jobs:
       - name: install the site's toolchain
         run: uv sync --locked --project docs-site
       - name: build the docs and agent exports
-        run: uv run --locked --project docs-site python python/build_site.py
+        run: uv run --no-sync --project docs-site python python/build_site.py
       - name: check the addresses fetchloom prints, heading ids and requests
         run: python3 python/check_site.py site
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

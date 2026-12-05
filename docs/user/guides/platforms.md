@@ -1,6 +1,6 @@
 # Platforms
 
-This page covers what differs on Windows, macOS and on drives that can't link files, and why, so a surprise has an explanation.
+This page covers what differs on Windows, macOS and on drives that can't link files, and why, so a surprise has an explanation. [Install](../start/install.md#supported-systems) lists the systems fetchloom supports.
 
 The commands are the same everywhere; the disk underneath differs. Reflinks and hardlinks depend on the filesystem, and some systems add quirks, from antivirus to cloud sync.
 

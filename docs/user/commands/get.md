@@ -32,4 +32,4 @@ $ fetchloom get https://huggingface.co/datasets/scikit-learn/iris/resolve/main/I
 
 ## Where next
 
-[Add data](../guides/add-data.md) covers links and archives. [Sources](../reference/sources.md) lists what a reference can be. [search](search.md) finds the reference to give it.
+[Add data](../guides/add-data.md) covers links and archives. [Sources](../reference/sources.md) lists what a reference can be. [search](search.md) finds the reference to give it. [Quick download](../workflows/quick-download.md) shows it in a full run.

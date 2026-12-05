@@ -6,7 +6,7 @@ use std::future::Future;
 use std::io::Write as _;
 use std::path::Path;
 
-use crate::cache::{Cache, Stored};
+use crate::cache::{Cache, Claim, Partial, Stored};
 use crate::output::{Level, Output, Style};
 
 /// runs `future` to completion on a new single-thread runtime.
@@ -82,6 +82,14 @@ pub(crate) fn store(cache: &Cache, bytes: &[u8]) -> Stored {
     let mut object = cache.new_object().unwrap();
     object.write_all(bytes).unwrap();
     object.seal(true).unwrap().publish(cache).unwrap()
+}
+
+/// the download of `url`, claimed; the test fails when another process holds it.
+pub(crate) fn owned(cache: &Cache, url: &str) -> Partial {
+    match cache.claim(url).unwrap() {
+        Claim::Owned(partial) => partial,
+        Claim::Busy => panic!("nothing else holds {url}"),
+    }
 }
 
 /// writes `bytes` over the object at `path`, as an edit through a hardlink someone made

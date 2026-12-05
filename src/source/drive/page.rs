@@ -182,8 +182,8 @@ mod tests {
 
     #[test]
     fn a_file_shared_with_some_people_names_what_its_owner_can_do() {
-        // drive sends a file shared only inside one organization to its sign-in page. the page is
-        // trimmed to its first kilobyte of 927
+        // drive sends a file shared only inside one organization to its sign-in page. the fixture is
+        // the first kilobyte of that page
         let sign_in = url(
             "https://accounts.google.com/v3/signin/identifier?continue=https://drive.usercontent.google.com/download?id%3D15J0eCL77fHbItA249epT3i2iOx4VwJGI%26export%3Ddownload%26confirm%3Dt&followup=https://drive.usercontent.google.com/download?id%3D15J0eCL77fHbItA249epT3i2iOx4VwJGI%26export%3Ddownload%26confirm%3Dt&passive=1209600&service=wise&flowName=WebLiteSignIn&flowEntry=ServiceLogin",
         );

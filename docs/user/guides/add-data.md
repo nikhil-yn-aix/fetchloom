@@ -97,4 +97,4 @@ fetchloom refuses an archive that would write outside its folder, holds a link o
 
 ## Where next
 
-[Sources](../reference/sources.md) lists every kind of reference. [Private cloud storage](private-cloud-storage.md) covers data behind a login. [Teams](teams.md) covers sharing a project.
+[Sources](../reference/sources.md) lists every kind of reference. [Private cloud storage](private-cloud-storage.md) covers data behind a login. [Teams](teams.md) covers sharing a project. [Start a project](../workflows/start-a-project.md) and [quick download](../workflows/quick-download.md) show it in a full run.

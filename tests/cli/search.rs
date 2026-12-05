@@ -1,4 +1,5 @@
-//! catalog discovery and safe unattended behavior against local catalog responses.
+//! `search`: what each catalog answers, how matches show at a terminal and in a pipe, and the
+//! refusals when no person can choose or a word is a path, against servers on this machine.
 #![cfg(debug_assertions)]
 
 use crate::support::{Fetchloom, Result, Sandbox, Server, command_help, json, reply, text};

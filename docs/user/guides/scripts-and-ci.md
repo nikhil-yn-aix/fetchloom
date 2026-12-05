@@ -89,4 +89,4 @@ An agent runs fetchloom the way a script does. `fetchloom help agents` summarize
 
 ## Where next
 
-[Updating](updating.md) shows `audit --check` for a weekly job. [Reference](../reference/README.md) lists every setting and exit code. [Python and R](../reference/python-and-r.md) has helpers that wrap this JSON.
+[Updating](updating.md) shows `audit --check` for a weekly job. [Reference](../reference/README.md) lists every setting and exit code. [Python and R](../reference/python-and-r.md) has helpers that wrap this JSON. [CI and scripts](../workflows/ci-and-scripts.md) and [coding agents](../workflows/coding-agents.md) walk through a job and an agent.

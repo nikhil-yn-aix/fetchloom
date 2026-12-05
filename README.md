@@ -47,6 +47,7 @@ Python 3.10 or later can use `pip install fetchloom`, which adds the Python help
 |---|---|
 | Install it and make a first project | [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/), [First project](https://nikhil-yn-aix.github.io/fetchloom/user/start/first-project/) |
 | Know why `data.toml`, `data.lock` and sync are separate | [How it works](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/how-it-works/) |
+| See the ways people use it | [Workflows](https://nikhil-yn-aix.github.io/fetchloom/user/workflows/) |
 | Do one task: teams, clusters, a bad connection, CI | [User guide](https://nikhil-yn-aix.github.io/fetchloom/user/) |
 | Look up a command, a setting, an exit code or a JSON field | [Commands](https://nikhil-yn-aix.github.io/fetchloom/user/commands/), [Reference](https://nikhil-yn-aix.github.io/fetchloom/user/reference/) |
 | Fix an error | [Troubleshooting](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/) |
