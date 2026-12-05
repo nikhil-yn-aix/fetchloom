@@ -233,6 +233,58 @@ def exclusive(path=None):
     return lock
 
 
+# what setup and the lab's runs call; live runs also need the aws cli and the venv's clients
+PROGRAMS = ("ip", "tc", "ethtool", "nginx", "openssl", "mkfs.ext4", "mkfs.xfs", "mount", "umount", "findmnt", "lsblk",
+            "unshare", "chattr", "curl", "aria2c", "rsync", "git", "git-annex", "unzip", "tar", "cp", "sha256sum", "sync")
+# GNU time, which reports each command's own usage
+TIME = Path("/usr/bin/time")
+# the images are sparse, but a full run's caches, results and fixtures fill them
+FREE_GIB = 30
+
+
+def starts_sessions():
+    """whether this python can start a new session in posix_spawn, as every measured command needs."""
+    try:
+        os.waitpid(os.posix_spawn("/bin/true", ["true"], {}, setsid=True), 0)
+        return True
+    except (OSError, TypeError, ValueError, NotImplementedError):
+        return False
+
+
+def requirements(cgroup=Path("/sys/fs/cgroup")):
+    """every reason this machine cannot hold the lab, all at once; none when it can."""
+    search = os.pathsep.join([os.environ.get("PATH", ""), "/usr/sbin", "/sbin"])
+    problems = []
+    missing = [name for name in PROGRAMS if not shutil.which(name, path=search)]
+    if missing:
+        problems.append(f"missing programs: {', '.join(missing)}; bench/README.md lists the packages")
+    if not TIME.exists():
+        problems.append(f"GNU time is missing at {TIME}; install the time package")
+    if "cp" not in missing and "GNU coreutils" not in subprocess.run(["cp", "--version"], capture_output=True, text=True).stdout:
+        problems.append("cp is not GNU coreutils, which the cp and sha256sum baselines need; on Ubuntu 26.04 install coreutils-from-gnu")
+    try:
+        controllers = set((cgroup / "cgroup.controllers").read_text().split())
+    except OSError:
+        problems.append("cgroup v2 is not mounted at /sys/fs/cgroup")
+    else:
+        lacking = [name for name in ("cpu", "memory", "io") if name not in controllers]
+        if lacking:
+            problems.append(f"cgroup v2 lacks the {', '.join(lacking)} controller")
+    if not starts_sessions():
+        problems.append(f"{sys.executable} cannot start a session in posix_spawn; run the scripts with the system python3")
+    path = ROOT
+    while not path.exists():
+        path = path.parent
+    free = shutil.disk_usage(path).free / 1024 ** 3
+    if free < FREE_GIB:
+        problems.append(f"{path} has {free:.0f} GiB free; the lab needs {FREE_GIB} GiB")
+    return problems
+
+
+def filesystem_type(path):
+    return subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", str(path)], text=True).strip()
+
+
 def require_root():
     if os.geteuid() != 0:
         raise SystemExit("the lab needs root for namespaces, mounts and drop_caches")
@@ -787,6 +839,11 @@ def setup(cpus=None):
     and loop-mounted ext4 and xfs images; refuses what it did not make and undoes itself on failure or
     when stopped. the machine's own hosts file and trust store are left alone."""
     require_root()
+    problems = requirements()
+    if problems:
+        raise SystemExit("this machine cannot hold the lab yet:\n- " + "\n- ".join(problems))
+    if not shutil.which("aws", path=os.environ.get("PATH")):
+        print("the aws cli is missing: live runs of awsopendata will fail until it is installed", file=sys.stderr)
     require_local_disk()
     if (ROOT / "owned.json").exists() and teardown():
         raise SystemExit("the lab already there could not be removed")
@@ -809,6 +866,9 @@ def setup(cpus=None):
 
 def build_lab(cpus):
     """the lab's files, network and mounts, in the order teardown undoes them backwards."""
+    if filesystem_type(ROOT) == "btrfs":
+        # the images inherit it: no copy or compression under every write and fsync inside them
+        call(["chattr", "+C", ROOT])
     for name in ("www", "cert", "fs", "images", "prepared", "results", "scratch", "home", "cache"):
         (ROOT / name).mkdir(exist_ok=True)
     (ROOT / "www" / "health").write_text("fl-bench\n")
@@ -939,10 +999,19 @@ def teardown(keep_logs=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("setup", "teardown", "profile"))
+    parser.add_argument("action", choices=("check", "setup", "teardown", "profile"))
     parser.add_argument("--profile", choices=PROFILES, default="lan")
     parser.add_argument("--cpus", type=cpu_choice, default=os.environ.get("FL_BENCH_CPUS", ""))
     args = parser.parse_args()
+    if args.action == "check":
+        problems = requirements()
+        try:
+            require_local_disk()
+        except SystemExit as refused:
+            problems.append(str(refused))
+        for line in problems:
+            print(line, file=sys.stderr)
+        return 1 if problems else 0
     if args.action == "setup":
         setup(args.cpus)
     elif args.action == "teardown":

@@ -32,7 +32,7 @@ LONGER_ROUNDS = 15
 LINK_DROP = (10, 10)
 # s14 kills the tool once this share of its file has reached the client's end of the link
 KILL_SHARE = .5
-TIME = "/usr/bin/time"
+TIME = str(lab.TIME)
 # how often an interruption counted from a command's own anchor looks for it
 POLL = .01
 # a command measured in a cgroup waits here until it is in it, so everything it starts is there too

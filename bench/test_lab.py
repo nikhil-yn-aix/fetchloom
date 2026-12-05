@@ -502,8 +502,9 @@ class DiskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "owned.json").write_text("{}")
             with mock.patch.object(lab, "ROOT", Path(folder)), mock.patch.object(lab, "require_root"), \
+                 mock.patch.object(lab, "requirements", return_value=[]), \
                  mock.patch.object(lab, "require_local_disk", side_effect=SystemExit("refused")), \
-                 mock.patch.object(lab, "teardown") as teardown, self.assertRaises(SystemExit):
+                 mock.patch.object(lab, "teardown") as teardown, self.assertRaisesRegex(SystemExit, "refused"):
                 lab.setup()
             teardown.assert_not_called()
 
@@ -580,6 +581,38 @@ class LabHelperTests(unittest.TestCase):
                     lab.drop_caches([root / "gone.bin"])
 
 
+class RequirementTests(unittest.TestCase):
+    def found(self, programs=None, cp="cp (GNU coreutils) 9.4\n", controllers="cpuset cpu io memory pids\n", spawns=True, free=50):
+        programs = set(lab.PROGRAMS) | {"aws"} if programs is None else programs
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        cgroup = Path(folder.name)
+        if controllers is not None:
+            (cgroup / "cgroup.controllers").write_text(controllers)
+        with mock.patch.object(lab.shutil, "which", side_effect=lambda name, path=None: f"/usr/bin/{name}" if name in programs else None), \
+             mock.patch.object(lab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, cp, "")), \
+             mock.patch.object(lab, "TIME", Path(folder.name) / "time" if "time" not in programs else Path(sys.executable)), \
+             mock.patch.object(lab, "starts_sessions", return_value=spawns), \
+             mock.patch.object(lab.shutil, "disk_usage", return_value=mock.Mock(free=free * 1024 ** 3)):
+            return lab.requirements(cgroup)
+
+    def test_a_ready_machine_has_nothing_missing(self):
+        self.assertEqual(self.found(set(lab.PROGRAMS) | {"aws", "time"}), [])
+
+    def test_every_gap_is_named_at_once(self):
+        found = self.found(set(lab.PROGRAMS) - {"tc", "git-annex"}, cp="cp (uutils coreutils) 0.2\n",
+                           controllers="cpu memory\n", spawns=False, free=10)
+        self.assertEqual(len(found), 6, found)
+        for said in ("missing programs: tc, git-annex", "GNU time", "GNU coreutils", "io", "posix_spawn", "GiB free"):
+            self.assertTrue(any(said in line for line in found), (said, found))
+
+    def test_a_machine_without_cgroup_v2_says_so(self):
+        self.assertIn("cgroup v2", " ".join(self.found(set(lab.PROGRAMS) | {"time"}, controllers=None)))
+
+    def test_this_python_starts_sessions(self):
+        self.assertTrue(lab.starts_sessions())
+
+
 class LabLifecycleTests(unittest.TestCase):
     """setup, teardown and profiles, with the machine paths moved to a scratch folder and ip and tc
     stood in."""
@@ -603,7 +636,8 @@ class LabLifecycleTests(unittest.TestCase):
             return shown[argv[-2]] if argv[-5:-2] == ["qdisc", "show", "dev"] else networks
         with mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "LEGACY_CA", self.ca), \
              mock.patch.object(lab, "HOSTS", self.hosts), mock.patch.object(lab, "SYSTEM_BUNDLE", self.system_roots), \
-             mock.patch.object(lab, "require_root"), \
+             mock.patch.object(lab, "require_root"), mock.patch.object(lab, "requirements", return_value=[]), \
+             mock.patch.object(lab, "filesystem_type", return_value="ext4"), \
              mock.patch.object(lab.subprocess, "check_output", side_effect=show), \
              mock.patch.object(lab.subprocess, "run", return_value=subprocess.CompletedProcess([], link, "", "")):
             yield
@@ -851,6 +885,34 @@ class LabLifecycleTests(unittest.TestCase):
             lab.setup()
         self.assertEqual(disable.call_args_list, [mock.call([], lab.CLIENT), mock.call(["ip", "netns", "exec", lab.NS], lab.SERVER)])
         self.assertEqual(json.loads((self.root / "owned.json").read_text()), {"image_gib": lab.IMAGE_GIB, "offloads": state})
+
+    def test_setup_on_btrfs_turns_off_copy_on_write_before_it_makes_the_images(self):
+        steps = []
+
+        def call(argv, **_):
+            self.make_ca(argv)
+            steps.append(argv[:2])
+            if "nginx" in argv:
+                raise RuntimeError("stop here")
+
+        for kind, first in (("btrfs", [["chattr", "+C"]]), ("ext4", [])):
+            with self.subTest(kind):
+                self.fresh()
+                steps.clear()
+                with self.machine(), mock.patch.object(lab, "require_local_disk"), mock.patch.object(lab, "call", side_effect=call), \
+                     mock.patch.object(lab, "teardown"), mock.patch.object(lab, "disable_offloads", return_value={}), \
+                     mock.patch.object(lab, "filesystem_type", return_value=kind), self.assertRaisesRegex(RuntimeError, "stop here"):
+                    lab.setup()
+                self.assertEqual(steps[:len(first) + 1], [*first, ["openssl", "req"]])
+                self.assertEqual(steps.count(["chattr", "+C"]), len(first))
+
+    def test_setup_names_everything_the_machine_lacks_before_it_changes_anything(self):
+        with self.machine(), mock.patch.object(lab, "require_local_disk"), mock.patch.object(lab, "call") as call, \
+             mock.patch.object(lab, "requirements", return_value=["missing programs: tc", "cp is not GNU coreutils"]), \
+             self.assertRaisesRegex(SystemExit, "(?s)missing programs: tc.*cp is not GNU coreutils"):
+            lab.setup()
+        call.assert_not_called()
+        self.assertFalse(self.root.exists())
 
     def test_a_run_reads_the_veths_offloads_as_they_are_now_and_refuses_one_left_on(self):
         off = {"tcp-segmentation-offload": "off", "generic-segmentation-offload": "off", "generic-receive-offload": "off",
