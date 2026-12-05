@@ -797,9 +797,26 @@ class HelperTests(unittest.TestCase):
                              ["curl\t8.5.0", "wget\tnot installed", "aria2\tnot installed"])
         with mock.patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, "", " locked \n")):
             self.assertEqual(run.native_versions(("curl",)), ["native package inventory unavailable: locked"])
-        with mock.patch.object(run.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory", "dpkg-query")):
+        with mock.patch.object(run.subprocess, "run", side_effect=FileNotFoundError(2, "No such file or directory", "rpm")):
             self.assertEqual(run.native_versions(("curl",)),
-                             ["native package inventory unavailable: [Errno 2] No such file or directory: 'dpkg-query'"])
+                             ["native package inventory unavailable: [Errno 2] No such file or directory: 'rpm'"])
+
+    def test_a_system_without_dpkg_reads_its_packages_from_rpm_by_their_own_names(self):
+        asked = []
+
+        def answer(argv, **_):
+            asked.append(argv)
+            if argv[0] == "dpkg-query":
+                raise FileNotFoundError(2, "No such file or directory", "dpkg-query")
+            return subprocess.CompletedProcess(argv, 1, "nginx\t1.28.0-1.fc44\niproute\t6.14.0-1.fc44\n"
+                                                        "package aria2 is not installed\n", "")
+        with mock.patch.object(run.subprocess, "run", side_effect=answer):
+            self.assertEqual(run.native_versions(("nginx", "iproute2", "aria2")),
+                             ["nginx\t1.28.0-1.fc44", "iproute2\t6.14.0-1.fc44", "aria2\tnot installed"])
+        self.assertEqual(asked[1][-3:], ["nginx", "iproute", "aria2"])
+        with mock.patch.object(run.subprocess, "run", side_effect=[FileNotFoundError(2, "gone", "dpkg-query"),
+                                                                   subprocess.CompletedProcess([], 1, "", "rpmdb open failed\n")]):
+            self.assertEqual(run.native_versions(("curl",)), ["native package inventory unavailable: rpmdb open failed"])
 
     def test_an_executable_that_changes_while_it_is_hashed_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:

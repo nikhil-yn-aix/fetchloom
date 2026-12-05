@@ -396,13 +396,19 @@ def repo_head():
     return "unavailable"
 
 
+# rpm's names for the packages debian names otherwise
+RPM_NAMES = {"iproute2": "iproute"}
+
+
 def native_versions(packages=("nginx", "aria2", "curl", "git-annex", "git", "iproute2",
                               "python3", "xfsprogs", "e2fsprogs", "unzip", "openssl", "time", "rsync", "coreutils", "ethtool")):
-    """each package with its installed debian version or not installed; a note when dpkg cannot
-    answer."""
+    """each package with its installed version or not installed, from dpkg, or from rpm on a system without
+    dpkg; a note when neither can answer."""
     try:
         result = subprocess.run(["dpkg-query", "-W", "-f=${Package}\t${db:Status-Status}\t${Version}\n",
                                  *packages], capture_output=True, text=True)
+    except FileNotFoundError:
+        return rpm_versions(packages)
     except OSError as error:
         return [f"native package inventory unavailable: {error}"]
     if result.returncode not in (0, 1):
@@ -413,6 +419,20 @@ def native_versions(packages=("nginx", "aria2", "curl", "git-annex", "git", "ipr
         if status == "installed":
             installed[name] = version
     return [f"{name}\t{installed.get(name, 'not installed')}" for name in packages]
+
+
+def rpm_versions(packages):
+    """native_versions from rpm, which lists a missing package as a line of its own and counts them in its exit."""
+    names = [RPM_NAMES.get(name, name) for name in packages]
+    try:
+        result = subprocess.run(["rpm", "-q", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n", *names],
+                                capture_output=True, text=True)
+    except OSError as error:
+        return [f"native package inventory unavailable: {error}"]
+    if result.returncode and not result.stdout:
+        return [f"native package inventory unavailable: {result.stderr.strip()}"]
+    installed = dict(line.split("\t", 1) for line in result.stdout.splitlines() if "\t" in line)
+    return [f"{name}\t{installed.get(rpm, 'not installed')}" for name, rpm in zip(packages, names)]
 
 
 def python_packages():
