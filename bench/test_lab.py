@@ -18,8 +18,6 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
-import urllib.error
-import urllib.request
 
 import lab
 import run
@@ -222,12 +220,13 @@ class LabServerTests(unittest.TestCase):
         path.write_text("fl-bench\n")
         try:
             os.utime(path, (time.time() - 3600, time.time() - 3600))
-            request = urllib.request.Request("https://lab.flb/if-modified-since",
-                                             headers={"If-Modified-Since": formatdate(time.time() - 60, usegmt=True)})
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with self.assertRaises(urllib.error.HTTPError) as caught:
-                opener.open(request, timeout=5).close()
-            self.assertEqual(caught.exception.code, 304)
+            # the lab's name resolves only inside a run's own namespace, and only its own ca vouches for the server
+            status = subprocess.check_output(
+                ["curl", "-sS", "-o", os.devnull, "-w", "%{http_code}", "--max-time", "5", "--noproxy", "*",
+                 "--cacert", lab.ROOT / "cert" / "ca.crt", "--resolve", f"{lab.HOST}:443:{lab.SERVER_ADDRESS}",
+                 "-H", f"If-Modified-Since: {formatdate(time.time() - 60, usegmt=True)}",
+                 f"https://{lab.HOST}/if-modified-since"], text=True)
+            self.assertEqual(status, "304")
         finally:
             path.unlink()
 
