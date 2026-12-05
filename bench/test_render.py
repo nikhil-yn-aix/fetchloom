@@ -625,6 +625,8 @@ class PageTests(Quiet):
                 texts = [element.text for element in ET.parse(cards / "hero-s1-home-ext4.svg").iter("{http://www.w3.org/2000/svg}text")]
                 self.assertEqual(texts[2], said)
                 self.assertEqual(texts[:2], [f"one large file, home broadband: 1.00 s against 3.00 s for {rival}", "3\u00d7 faster"])
+        # the card draws each policy on one line, 696 px wide in a 12 px serif
+        self.assertLessEqual(max(len(f"{tool} {text}") for tool, text in render.FLUSHES.items()), 110)
         # a flush control is only ever described: not frozen by a pilot, in any headline case
         rows = [row for scenario in ("s2r", "s7") for row in headline_rows(rounds=1, scenario=scenario, **{"curl+sync": .5, "pooch": 2})]
         self.assertEqual(render.pick(rows), {"ext4/home/s2r": ["pooch"], "ext4/home/s7": ["pooch"]})

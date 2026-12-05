@@ -1,6 +1,6 @@
 # fetchloom
 
-> fetchloom is uv for research data. `data.toml` lists a project's datasets, `data.lock` records each file's size and checksum (SHA-256 once downloaded), and one shared cache keeps each file once. `fetchloom sync` places the same bytes in `data/` on every machine. For scripts and agents, pass `--json`: stdout is then one JSON document. Write `fetchloom`, never `fl`.
+> fetchloom is uv for research data: it puts the exact data a project needs onto any machine with one command. `data.toml` lists a project's datasets, `data.lock` records each file's size and checksum (SHA-256 once downloaded), and one shared cache keeps each file once. `fetchloom sync` places the same bytes in `data/` on every machine. For scripts and agents, pass `--json`: stdout is then one JSON document. Write `fetchloom`, never `fl`.
 
 ## For agents
 

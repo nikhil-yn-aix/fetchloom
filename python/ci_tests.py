@@ -54,7 +54,7 @@ def stdout_of(command):
                           text=True, encoding="utf-8").stdout
 
 
-def options(args):
+def nextest_source(args):
     """nextest's source of tests: the archive ``--archive`` names, else a locked build."""
     if args.archive:
         return ["--archive-file", str(args.archive.resolve()), "--extract-to", str(ROOT),
@@ -65,7 +65,7 @@ def options(args):
 def listing(args, filters=()):
     """nextest's JSON list of the tests ``args`` selects, narrowed by nextest ``filters``."""
     return json.loads(stdout_of(["cargo-nextest", "nextest", "list", "--profile", "ci",
-                                 "--message-format", "json", *options(args), *filters]))
+                                 "--message-format", "json", *nextest_source(args), *filters]))
 
 
 def libtest(binary, filters=(), ignored=False):
@@ -137,7 +137,7 @@ def run(args):
     (folder / "selected.json").write_text(json.dumps(sorted(actual), indent=2), encoding="utf-8")
     print(f"{args.scope}: {len(actual)} selected tests match cargo/libtest", flush=True)
     command = ["cargo-nextest", "nextest", "run", "--profile", "ci", "--no-tests", "fail",
-               *options(args), *filters]
+               *nextest_source(args), *filters]
     env = dict(os.environ, INSTA_UPDATE="no", INSTA_FORCE_PASS="0", INSTA_WORKSPACE_ROOT=str(ROOT))
     references = folder / "snapshot-references.txt"
     references.write_text("", encoding="utf-8")

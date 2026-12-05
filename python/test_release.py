@@ -235,20 +235,13 @@ class GateDocumentation(unittest.TestCase):
             "python3 -m unittest discover -s python",
             "python3 -m unittest discover -s bench",
         ]
-        cases = [
-            ("docs/dev/README.md", "run the full gate:", "\n## "),
-        ]
-        for path, start, end in cases:
-            text = (ROOT / path).read_text(encoding="utf-8")
-            if start:
-                text = text.split(start, 1)[1]
-            if end:
-                # a renamed heading would widen the span, so the bound heading must be there
-                self.assertTrue(end in text, f"{path} lacks {end.strip()}")
-                text = text.split(end, 1)[0]
-            for command in required:
-                with self.subTest(path=path, command=command):
-                    self.assertTrue(command in text, f"{path} lacks {command}")
+        text = (ROOT / "docs/dev/README.md").read_text(encoding="utf-8").split("run the full gate:", 1)[1]
+        # a renamed heading would widen the span, so the bound heading must be there
+        self.assertIn("\n## ", text, "docs/dev/README.md lacks the heading after the gate")
+        text = text.split("\n## ", 1)[0]
+        for command in required:
+            with self.subTest(command=command):
+                self.assertIn(command, text, f"docs/dev/README.md lacks {command}")
 
     def test_the_other_pages_send_readers_to_the_gate_instead_of_copying_it(self):
         """one list of commands cannot drift from itself; a copy can, so the pages that run the gate link to it."""

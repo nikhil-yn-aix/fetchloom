@@ -9,8 +9,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from build_site import page_url
-from test_docs import anchors
+from build_site import anchors, page_url
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE_URL = "https://nikhil-yn-aix.github.io/fetchloom"

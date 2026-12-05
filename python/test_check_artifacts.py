@@ -59,7 +59,7 @@ class InventoryTests(unittest.TestCase):
             (dist / name).write_bytes(data)
             files[name] = hashlib.sha256(data).hexdigest()
 
-        def symlink(dist, files):
+        def symlink(dist):
             outside = dist.parent / 'outside.tar.gz'
             outside.write_bytes((dist / archive).read_bytes())
             (dist / archive).unlink()
@@ -108,7 +108,7 @@ class InventoryTests(unittest.TestCase):
                 json.dumps({'ok': True, 'version': VERSION, 'commit': 'c' * 40})), 'source package did not pass'),
         ]
         if os.name != 'nt':
-            cases.append(('link', self.TARGET, lambda dist, proofs, d: symlink(dist, d['files']), f'missing or changed asset: {archive}'))
+            cases.append(('link', self.TARGET, lambda dist, proofs, d: symlink(dist), f'missing or changed asset: {archive}'))
         for case, target, change, said in cases:
             with self.subTest(case), tempfile.TemporaryDirectory() as directory:
                 dist, proofs = self.make(Path(directory))

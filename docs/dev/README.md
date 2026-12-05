@@ -70,7 +70,7 @@ CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesy
 | `build.rs` | Stamps the commit a build came from into `--version -v`. |
 | `pyproject.toml` | Builds the Python wheels with maturin, which ships the executable inside them. |
 | `action.yml`, `install.sh`, `install.ps1` | The GitHub Action, and the installers for Linux and macOS and for Windows. |
-| `README.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `llms.txt`, `CITATION.cff`, `LICENSE` | The front door, the change loop, release notes, the index for language models, citation data and the Apache-2.0 license. |
+| `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CHANGELOG.md`, `llms.txt`, `CITATION.cff`, `LICENSE` | The front door, the change loop, the rules a coding agent working on the repository needs, release notes, the index for language models, citation data and the Apache-2.0 license. |
 
 ### Modules in `src/`
 

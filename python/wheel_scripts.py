@@ -22,7 +22,7 @@ def add_scripts(wheel: Path) -> None:
     """write ``SCRIPTS`` into ``wheel``'s entry_points.txt and RECORD, replacing the wheel.
 
     raises ValueError when the wheel has no single RECORD or already has entry points, which
-    would mean maturin now writes them itself.
+    would mean maturin writes them itself.
     """
     with zipfile.ZipFile(wheel) as source:
         members = [(info, source.read(info)) for info in source.infolist()]

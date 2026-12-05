@@ -42,8 +42,9 @@ clap_complete = "4.6"
 # them on today, but the code must not depend on that
 console = { version = "0.16", default-features = false, features = ["ansi-parsing", "std", "unicode-width"] }
 fastrand = "2.5"
-# zlib-rs picks its avx2 inflate at run time only with runtime_detection, which sevenz-rust2's
-# defaults turn on today; without it every gzip and zip member took a third longer to inflate
+# zlib-rs picks its avx2 inflate at run time only with runtime_detection, which flate2's defaults
+# turn on and sevenz-rust2's deflate feature keeps today; without it every gzip and zip member took a
+# third longer to inflate
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 # signs requests to the private S3 buckets the s3_buckets setting lists, with sha2. it is already
 # in the tree on linux, under keyring's secret service store

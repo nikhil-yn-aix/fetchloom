@@ -138,7 +138,7 @@ def noise_reference(noise):
     if not isinstance(results, list):
         raise ValueError("the noise file must be ab.py --json output of a quiet a/a run")
     reference = {r["case"]: r for r in results if r.get("variant") == AA}
-    # a file from before ab.py's exact intervals holds bootstrap ones, which undercover and would read as no width
+    # an older ab.py wrote bootstrap intervals, which undercover and would read here as no width
     if any("interval_95_median_ratio" not in r.get("metrics", {}).get("wall", {}) for r in reference.values()):
         raise ValueError("the noise file was written by an older ab.py, with bootstrap intervals; regenerate it from the raw "
                          "rounds of the quiet a/a run with the current ab.py")
@@ -150,7 +150,7 @@ def compare_noise(quiet, loaded, noise, *, effect=.03, noise_multiple=2, rounds=
     no reasons against it."""
     reference = noise_reference(noise)
     sides = [{r["case"]: r for r in records if r["variant"] == AA}
-                 for records in (quiet, loaded)]
+             for records in (quiet, loaded)]
     results = []
     for key in cases:
         if key not in reference:

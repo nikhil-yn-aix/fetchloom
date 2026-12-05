@@ -74,8 +74,8 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(printed.getvalue(), table + '\n')
 
     def test_a_binary_that_linked_a_plain_library_fails(self):
-        # run 43177722472's export, cut to its src/main.rs and src/lib.rs records: the binary ran,
-        # but around a library built without instrumentation
+        # an export cut to its src/main.rs and src/lib.rs records: the binary ran, but around a
+        # library built without instrumentation
         fixture = ROOT / 'tests/fixtures/coverage/plain-library.json'
         document = json.loads(fixture.read_text(encoding='utf-8'))
         with self.assertRaisesRegex(AssertionError, 'src/lib.rs'):

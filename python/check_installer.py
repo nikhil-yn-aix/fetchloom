@@ -31,7 +31,7 @@ if sys.platform == 'win32':
 
 
 @contextlib.contextmanager
-def user_path():
+def user_registry():
     """on windows, yield the user's registry key and the saved Path and FETCHLOOM_INSTALL values.
 
     it puts both values back afterwards. elsewhere it yields None.
@@ -85,7 +85,7 @@ def check(args):
     archive = args.dist / archive_name(args.target, args.version)
     body = archive.read_bytes()
     sums = f'{hashlib.sha256(body).hexdigest()}  {archive.name}\n'.encode()
-    with tempfile.TemporaryDirectory(prefix='fetchloom-install-', dir=os.environ.get('RUNNER_TEMP')) as directory, user_path() as registry:
+    with tempfile.TemporaryDirectory(prefix='fetchloom-install-', dir=os.environ.get('RUNNER_TEMP')) as directory, user_registry() as registry:
         root = Path(directory)
         home = root / 'home with spaces'
         home.mkdir()

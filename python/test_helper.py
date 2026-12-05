@@ -198,10 +198,8 @@ class HelperOptions(unittest.TestCase):
         self.assertEqual((raised.exception.kind, raised.exception.code), ("data.not_ready", 1))
         self.assertEqual(raised.exception.details, error["details"])
 
-    # the words of the cli's own case table, quoted as it quotes them, and one that opens and
-    # closes on a single quote, which then stands outside the quotes. on windows a word no quoting
-    # keeps literal there is withheld, shown as "<file>" for a path to a file and "<name>"
-    # otherwise, and so is one holding the marks fetchloom puts around a withheld word, everywhere
+    # the cli's own case table, as posix and as windows quote each word. on windows a word no quoting keeps literal is
+    # withheld, shown as "<file>" for a path to a file and "<name>" otherwise, as is one holding fetchloom's marks
     QUOTED = [
         ("plain", "plain", "plain"),
         ("", '""', '""'),
@@ -1158,7 +1156,9 @@ class ProgramDiscovery(unittest.TestCase):
     def test_user_scripts_follow_the_interpreters_preferred_scheme(self):
         with patch.object(fetchloom.sysconfig, "get_preferred_scheme", return_value="custom_user") as preferred:
             with patch.object(fetchloom.sysconfig, "get_path", return_value="") as get_path:
-                with patch.object(fetchloom, "_on_path", return_value="from-path"):
+                # no folder near the package holds one, as when the helper runs from a checkout
+                with patch.object(fetchloom, "_runnable", return_value=False), \
+                     patch.object(fetchloom, "_on_path", return_value="from-path"):
                     self.assertEqual(fetchloom._program(), "from-path")
         preferred.assert_called_once_with("user")
         get_path.assert_any_call("scripts", "custom_user")

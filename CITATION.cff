@@ -1,7 +1,7 @@
 cff-version: 1.2.0
-message: "if you use fetchloom in your research, cite it with the metadata in this file."
+message: "If you use fetchloom in your research, please cite it with the metadata in this file."
 title: fetchloom
-abstract: "put the exact data a project needs onto any machine with one command"
+abstract: "fetchloom puts the exact data a project needs onto any machine with one command."
 type: software
 authors:
   - given-names: "Nikhil"

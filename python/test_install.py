@@ -36,6 +36,12 @@ def tool_folders():
     return folders
 
 
+def installer_environment():
+    """this environment without the user's fetchloom settings and proxies."""
+    return {name: value for name, value in os.environ.items()
+            if not name.upper().startswith("FETCHLOOM_") and not name.upper().endswith("_PROXY")}
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -103,15 +109,13 @@ class LocalRelease(unittest.TestCase):
         return executable
 
     def install(self, modify_path=False, path=None, url=None, version="0.1.0"):
-        env = {name: value for name, value in os.environ.items()
-               if not name.upper().startswith("FETCHLOOM_") and not name.upper().endswith("_PROXY")}
+        env = installer_environment()
         env.update(HOME=str(self.home), FETCHLOOM_DOWNLOAD_URL=url or self.url, NO_PROXY="127.0.0.1",
                    PATH=os.pathsep.join(self.tools if path is None else path))
         if not modify_path:
             env["FETCHLOOM_NO_MODIFY_PATH"] = "1"
         return subprocess.run(["sh", str(ROOT / "install.sh"), *filter(None, [version])], env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-
 
 
 class InstallerChecks(LocalRelease):
@@ -230,7 +234,6 @@ class InstallerChecks(LocalRelease):
         self.assertIn("install curl", result.stderr)
         self.assertFalse((self.home / "downloaded").exists())
         self.assertEqual(self.bin.read_bytes(), b"previous installation\n")
-
 
     def test_plain_http_is_taken_only_from_this_machine(self):
         executable = self.package()
@@ -380,8 +383,7 @@ class PowerShellDownloadUrl(unittest.TestCase):
     def run_installer(self, url):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
-        env = {name: value for name, value in os.environ.items()
-               if not name.upper().startswith("FETCHLOOM_") and not name.upper().endswith("_PROXY")}
+        env = installer_environment()
         env.update(LOCALAPPDATA=home.name, FETCHLOOM_DOWNLOAD_URL=url, FETCHLOOM_NO_MODIFY_PATH="1")
         result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                                  "-File", str(ROOT / "install.ps1")], env=env, stdin=subprocess.DEVNULL,
@@ -439,8 +441,7 @@ class PowerShellRelease(unittest.TestCase):
 
     def installer(self, version="0.1.0"):
         """the command that runs install.ps1 against this release, and its environment."""
-        env = {name: value for name, value in os.environ.items()
-               if not name.upper().startswith("FETCHLOOM_") and not name.upper().endswith("_PROXY")}
+        env = installer_environment()
         env.update(LOCALAPPDATA=str(self.local), FETCHLOOM_DOWNLOAD_URL=self.url, FETCHLOOM_NO_MODIFY_PATH="1",
                    NO_PROXY="127.0.0.1")
         command = [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",

@@ -101,6 +101,7 @@ runs:
       id: key
       shell: bash
       env:
+        CACHE: ${{ inputs.cache }}
         PROJECT: ${{ inputs.project }}
       run: |
         set -eu
@@ -109,6 +110,14 @@ runs:
         PATH=$absolute
         if [ ! -d "$PROJECT" ]; then
           echo "::error::the project input names $PROJECT, which is not a folder"
+          exit 1
+        fi
+        # with no cache kept, no later step reads a key
+        if [ "$CACHE" = never ]; then
+          exit 0
+        fi
+        if ! command -v jq > /dev/null; then
+          echo "::error::the cache needs jq, which github's runners have; install it on this runner, or set the cache input to never"
           exit 1
         fi
         if command -v sha256sum > /dev/null; then
@@ -130,7 +139,13 @@ runs:
         } | digest)
         # fetchloom's own cache folder, as FETCHLOOM_CACHE, the settings file or its default names it
         settings=$(fetchloom -C="$PROJECT" --json settings)
-        cache=$(printf '%s' "$settings" | jq -j '.result.settings[] | select(.name == "cache") | .value | strings')
+        cached='.result.settings[] | select(.name == "cache") | .value | strings'
+        # a line break would split the output record that hands the folder on
+        if printf '%s' "$settings" | jq -e "[$cached | test(\"[\\r\\n]\")] | any" > /dev/null; then
+          echo "::error::fetchloom's cache folder has a line break in its name, which github's cache cannot take"
+          exit 1
+        fi
+        cache=$(printf '%s' "$settings" | jq -j "$cached")
         case $cache in
           '')
             echo "::error::fetchloom did not say where its cache folder is"

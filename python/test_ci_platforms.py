@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_COMMAND = r'''
-import json, os, plistlib, re, signal, subprocess, sys
+import json, os, plistlib, signal, subprocess, sys
 from pathlib import Path
 root = Path(os.environ['CI_TEST_ROOT'])
 settings = json.loads((root / 'settings.json').read_text())

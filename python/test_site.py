@@ -202,7 +202,7 @@ class Pin(Folder):
             add_pin(root, self.folder())
 
     def test_the_repository_prints_the_head_the_site_draws(self):
-        self.assertEqual(build_site.pin(build_site.ROOT), "\u2022")
+        self.assertEqual(build_site.pin_head(build_site.ROOT), "\u2022")
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "pillow comes with the site's toolchain")
     def test_the_browsers_icons_and_link_card_come_in_the_sizes_they_ask_for(self):

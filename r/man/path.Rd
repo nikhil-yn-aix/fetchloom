@@ -37,6 +37,6 @@ plain error that says how to install it.
 }
 \examples{
 \dontrun{
-iris <- read.csv(fetchloom::path("iris/iris.csv"))
+iris <- read.csv(fetchloom::path("iris/Iris.csv"))
 }
 }

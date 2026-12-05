@@ -59,10 +59,10 @@ class NativeIntegrityTests(unittest.TestCase):
         try:
             for name in ("home", "cache", "scratch"):
                 (work / name).mkdir()
-            binary = os.environ.get("FL_BENCH_FETCHLOOM", "/home/fl/bin/fetchloom")
-            env = tools.Tool(binary).env(work)
+            # the native client checks its own sha256s; no fetchloom runs here
+            env = tools.Tool(None).env(work)
             env["KAGGLEHUB_CACHE"] = str(work / "cache" / "kaggle")
-            result = run.measure(live.command(dataset["tool"], dataset, work, Path(binary)),
+            result = run.measure(live.command(dataset["tool"], dataset, work, None),
                                  work, env, work / "log", 120)
             self.assertFalse(result["timeout"])
             self.assertEqual(result["exit_code"], 1)

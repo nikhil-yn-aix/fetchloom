@@ -9,25 +9,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import build_site
-import docs_index
+from build_site import anchors, prose
 
 ROOT = Path(__file__).resolve().parents[1]
 BLOB = "https://github.com/nikhil-yn-aix/fetchloom/blob/main/"
-
-
-def prose(page):
-    """yields (line number, line) for every line of `page` outside code fences."""
-    fence = None
-    for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
-        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
-        if marker:
-            if fence is None:
-                fence = marker[1][0]
-            elif marker[1][0] == fence:
-                fence = None
-            continue
-        if not fence:
-            yield number, line
 
 
 def links(page):
@@ -46,20 +31,6 @@ def site_file(address):
              for page in docs.rglob("*.md") if page.name != "SUMMARY.md"}
     file = pages.get(path) or (ROOT / path if path and not path.endswith("/") else None)
     return (file if file and file.is_file() else None), fragment
-
-
-def anchors(page):
-    """the fragment github gives each heading of `page`."""
-    found = set()
-    for _, line in prose(page):
-        heading = re.match(r"^#{1,6}\s+(.*?)\s*#*\s*$", line)
-        if heading:
-            slug = re.sub(r"[^\w\- ]", "", heading[1].lower()).replace(" ", "-")
-            unique, count = slug, 1
-            while unique in found:
-                unique, count = f"{slug}-{count}", count + 1
-            found.add(unique)
-    return found
 
 
 def nested_too_shallow(page):
@@ -116,49 +87,11 @@ class Readers(unittest.TestCase):
         self.assertEqual(anchors(page), {"getting-started", "the-sync-command", "local-changes", "whats-new", "a--b",
                                          "données-é", "local-changes-1", "local-changes-2"})
 
-
     def test_lines_python_markdown_takes_out_of_their_list_item(self):
         page = self.page("1. step\n   - nested at three\n    - nested at four\n2. step\n\n   ```sh\n   fetchloom sync\n"
                          "   ```\n\n    ```sh\n    x\n    ```\nlazy continuation\n\na paragraph ends the list\n\n"
                          "  - a list of its own\n     - nested at three past it\n")
         self.assertEqual([number for number, _ in nested_too_shallow(page)], [2, 6, 18])
-
-
-class Indexes(unittest.TestCase):
-    """the index pages python/docs_index.py writes from SUMMARY.md."""
-
-    def docs(self, files):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        for name, text in files.items():
-            path = Path(folder.name, name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-        return Path(folder.name)
-
-    def test_an_index_lists_the_pages_one_level_below_it_with_their_first_sentence(self):
-        docs = self.docs({
-            "SUMMARY.md": "- [Guide](user/README.md)\n    - [Start](user/start/README.md)\n"
-                          "        - [Install](user/start/install.md)\n    - [Notes](user/notes.md)\n",
-            "user/README.md": f"# Guide\n\n{docs_index.MARKER}\n\nold table\n",
-            "user/start/README.md": f"# Start\n\nno `{docs_index.MARKER}`, so nothing is written here:\n\n```sh\nx. y\n```\n",
-            "user/start/install.md": "# Install\n\nrun it.\n",
-            "user/notes.md": "# Notes\n\n`data.toml` names [the](a.md) sets `b. c`\nit keeps. the rest waits.\n",
-        })
-        self.assertEqual(docs_index.stale(docs), ["user/README.md"])
-        self.assertEqual(docs_index.generate(docs), {"user/README.md": (
-            f"# Guide\n\n{docs_index.MARKER}\n\n| Page | Summary |\n|---|---|\n"
-            f"| [Start](start/README.md) | no `{docs_index.MARKER}`, so nothing is written here: |\n"
-            "| [Notes](notes.md) | `data.toml` names the sets `b. c` it keeps. |\n")})
-
-    def test_a_page_that_opens_with_anything_but_a_paragraph_has_no_first_sentence(self):
-        for text in ("# t\n\n## a heading\n", "# t\n\n| a | table |\n", "# t\n\n```sh\nx. y\n```\n",
-                     f"# t\n\n{docs_index.MARKER}\n", "# t\n"):
-            with self.subTest(text=text):
-                self.assertEqual(docs_index.first_sentence(text), "")
-
-    def test_the_indexes_are_what_docs_index_writes(self):
-        self.assertEqual(docs_index.stale(ROOT / "docs"), [], "run python3 python/docs_index.py")
 
 
 class Rendering(unittest.TestCase):

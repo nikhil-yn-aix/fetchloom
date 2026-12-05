@@ -66,7 +66,7 @@ class InstallerCheckTests(unittest.TestCase):
             # posix keeps what a timed-out run said as bytes, whatever text= asked for
             for stdout, stderr, said in [(b'downloading \xff', 'checking', 'downloading \ufffdchecking'), (None, None, '')]:
                 stopped = subprocess.TimeoutExpired(['sh', 'install.sh'], 90, output=stdout, stderr=stderr)
-                with self.subTest(said=said), patch.object(check_installer, 'user_path', contextlib.nullcontext), \
+                with self.subTest(said=said), patch.object(check_installer, 'user_registry', contextlib.nullcontext), \
                      patch.object(check_installer.subprocess, 'run', side_effect=stopped), self.assertRaises(RuntimeError) as raised:
                     check_installer.check(args)
                 self.assertEqual(str(raised.exception), 'the installer ran past 90 s:\n' + said)

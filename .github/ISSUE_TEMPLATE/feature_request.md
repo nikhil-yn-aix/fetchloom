@@ -1,11 +1,11 @@
 ---
-name: feature request
-about: something fetchloom should do that it does not do yet
+name: Feature request
+about: Something fetchloom should do that it doesn't do yet
 labels: enhancement
 ---
 
-what you are trying to do, and how you do it today:
+What you're trying to do, and how you do it today:
 
-what you would like fetchloom to do instead:
+What you'd like fetchloom to do instead:
 
-the source, dataset or platform it is about, if any:
+The data site, dataset or platform it's about, if any:

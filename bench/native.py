@@ -83,8 +83,8 @@ def manifest(base_url, scenario, names):
 
 
 class Quiet(http.server.SimpleHTTPRequestHandler):
-    # keep-alive, as real file servers do; http/1.0 would cost a new connection per file
     """serves files without logging each request."""
+    # keep-alive, as real file servers do; http/1.0 would cost a new connection per file
     protocol_version = "HTTP/1.1"
     # headers and body go out in separate writes; with nagle on, the client's delayed ack holds
     # the body back about 40 ms on every response

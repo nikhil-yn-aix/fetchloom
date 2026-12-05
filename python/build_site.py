@@ -34,13 +34,8 @@ MERMAID = ("https://registry.npmjs.org/@mermaid-js/tiny/-/tiny-12.3.0.tgz",
 # and seen from above, with no ascii form. the site's pins are the same pin from the side
 PIN = re.compile(r'const PIN: \(&str, &str\) = \("([^"]*)", "([^"]*)"\);')
 HEAD = "\u2022"
-# the pin from the side, leaning 45 degrees with its head up and to the right, on a grid of 16.
-# a Pin holds its head's middle and radius, its point, its needle's width across, how far before
-# the point the needle narrows, and whether the head shows the glint a glass head catches. the
-# needle runs along the diagonal where x plus y is 16, through the middle of each pixel it
-# crosses at 16 and 32 pixels, and the head covers whole pixels at both. as a typeface has optical
-# sizes, each size has its own drawing: one for 16 pixels and the header, one for 32, and a finer
-# one that glints, from the label up
+# the pin from the side on a grid of 16, leaning 45 degrees. each size has its own drawing, as a typeface has
+# optical sizes. a Pin holds the head's middle and radius, the point, the needle's width, where it narrows, and the glint
 Pin = collections.namedtuple("Pin", "head radius point across narrows glints")
 SIXTEEN = Pin((12, 4), 3, (1.5, 14.5), 1.25 / math.sqrt(2), 4.5, False)
 THIRTY_TWO = Pin((12, 4), 3, (1.25, 14.75), .75 / math.sqrt(2), 5.5, False)
@@ -132,7 +127,7 @@ def add_mermaid(site, cache):
     (folder / "mermaid.LICENSE.txt").write_bytes(licence)
 
 
-def pin(root):
+def pin_head(root):
     """the pin's head src/output.rs prints, which the site's pins draw from the side.
 
     it raises ValueError when src/output.rs prints no pin, or a head other than the round one the
@@ -211,7 +206,7 @@ def add_pin(root, site):
     the accent of the reader's colors. both are as 16 pixels draw it. pin-default.svg and
     pin-slate.svg are finer and glinting, and pin the home page's label in each color scheme.
     """
-    pin(root)
+    pin_head(root)
     colors = palette(root)
     light, dark = colors["default"]["accent"], colors["slate"]["accent"]
     style = f"<style>path{{fill:{light}}}@media (prefers-color-scheme:dark){{path{{fill:{dark}}}}}</style>"
@@ -318,7 +313,7 @@ def add_icons(root, site):
     of manifest.webmanifest, the large pin glinting on the dark sheet. preview.png is what a link
     to the site shows.
     """
-    pin(root)
+    pin_head(root)
     colors = palette(root)
     light, dark = colors["default"], colors["slate"]
     images = site / "assets/images"
@@ -517,6 +512,35 @@ def main():
     add_head(ROOT, SITE)
     add_mermaid(SITE, ROOT / "docs-site/.cache")
     export_agents(ROOT, SITE)
+
+
+def prose(page):
+    """yields (line number, line) for every line of `page` outside code fences."""
+    fence = None
+    for number, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if marker:
+            if fence is None:
+                fence = marker[1][0]
+            elif marker[1][0] == fence:
+                fence = None
+            continue
+        if not fence:
+            yield number, line
+
+
+def anchors(page):
+    """the fragment github gives each heading of `page`."""
+    found = set()
+    for _, line in prose(page):
+        heading = re.match(r"^#{1,6}\s+(.*?)\s*#*\s*$", line)
+        if heading:
+            slug = re.sub(r"[^\w\- ]", "", heading[1].lower()).replace(" ", "-")
+            unique, count = slug, 1
+            while unique in found:
+                unique, count = f"{slug}-{count}", count + 1
+            found.add(unique)
+    return found
 
 
 if __name__ == "__main__":

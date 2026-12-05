@@ -1,7 +1,5 @@
-# each helper runs `fetchloom --json --progress` and returns a path, or stops with a condition of
-# class fetchloom_error that holds the kind, details, help and exit code fetchloom gave. each
-# warning goes on as an R warning, and the progress lines a long download prints reach the console
-# as they come.
+# each helper runs `fetchloom --json --progress` and returns a path, or stops with a fetchloom_error
+# holding the error fetchloom gave. warnings become R warnings, and progress lines reach the console as they come.
 
 path <- function(name, project = ".", yes = FALSE, offline = FALSE, locked = FALSE) {
   name <- one_string(name, "name")
@@ -89,9 +87,8 @@ run <- function(arguments, project) {
   answer$result
 }
 
-# the fetchloom program in the first absolute folder of PATH that holds it, else where the
-# installers put it. on windows only fetchloom.exe counts: windows runs a .cmd or .bat through
-# cmd.exe, which would read a link or a path as commands
+# the fetchloom program in the first absolute folder of PATH that holds it, else where the installers put it.
+# on windows only fetchloom.exe counts: a .cmd or .bat runs through cmd.exe, which would read a link as commands
 program <- function() {
   windows <- .Platform$OS.type == "windows"
   name <- if (windows) "fetchloom.exe" else "fetchloom"
@@ -160,9 +157,8 @@ windows_word <- function(word) {
   paste0("\"", quoted, strrep("\\", 2L * backslashes), "\"")
 }
 
-# fetchloom's text as a person reads it at a terminal. the commands it suggests lose the flags this
-# package adds, and control and bidi characters become escapes, as the cli writes them. a name from
-# a cloned project or a server then cannot recolor the console or reorder its words.
+# fetchloom's text as a person reads it at a terminal: suggested commands lose the flags this package adds, and control
+# and bidi characters become escapes as in the cli, so a name from a server cannot recolor the console or reorder its words.
 shown <- function(text) {
   escaped(gsub("`fetchloom --json --progress ", "`fetchloom ", as.character(text), fixed = TRUE))
 }

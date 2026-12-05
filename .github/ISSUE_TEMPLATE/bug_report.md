@@ -1,15 +1,15 @@
 ---
-name: bug report
+name: Bug report
 about: fetchloom did something wrong or unexpected
 labels: bug
 ---
 
-the command you ran, from which folder:
+The command you ran, and from which folder:
 
-what you expected, and what happened instead (exit code and stderr):
+What you expected, and what happened instead (exit code and stderr):
 
-the `data.toml` and `data.lock` entries for the dataset, if any:
+The `data.toml` and `data.lock` entries for the dataset, if any:
 
-the output of `fetchloom --version -v`:
+The output of `fetchloom --version -v`:
 
-a debug log, if you can: see [collect a debug report](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/#collect-a-debug-report). logs hold no keys, but they do hold local paths, so read them first.
+A debug log, if you can: see [collect a debug report](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/#collect-a-debug-report). Logs hold no keys, but they can name local paths, links and file names, so read them before you post.

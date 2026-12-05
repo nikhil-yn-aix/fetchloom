@@ -428,7 +428,7 @@ class NoiseTests(unittest.TestCase):
         for noise in ([], dict(results={}), "results"):
             with self.subTest(noise=noise), self.assertRaisesRegex(ValueError, "the noise file must be ab.py --json output"):
                 island.noise_reference(noise)
-        # a file from before the exact intervals has only bootstrap ones, and is refused rather than read as having no width
+        # a file an older ab.py wrote has only bootstrap intervals, and is refused rather than read as having no width
         old = aa("ext4/lan/s2")
         old["metrics"]["wall"] = {key: value for key, value in old["metrics"]["wall"].items() if key != "interval_95_median_ratio"}
         old["metrics"]["wall"]["bootstrap_95_median_ratio"] = [.99, 1.01]

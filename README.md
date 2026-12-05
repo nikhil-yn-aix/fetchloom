@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml?query=branch%3Amain) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE)
 
-fetchloom is uv for research data. Put plainly, it keeps a receipt of exactly which data files your project used, and puts those same files in place on every machine that clones it.
+fetchloom is uv for research data. It keeps a receipt of exactly which data files your project uses, and with one command puts those same files in place on every machine that clones it.
 
 `data.toml` lists the datasets you want. `data.lock` is the receipt: what fetchloom found when it looked, and for every file its size and a checksum. Once downloaded, that is its SHA-256, a fingerprint of the file's bytes. (If you know a lockfile for Python packages, this is that, for datasets.) One shared cache keeps each file once, however many projects use it. It was built for home connections too: a download that dies at 90% picks up where it stopped.
 
@@ -39,7 +39,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://github.com/nikhil-yn-aix/fetc
 
 The installers check the download against the release's `SHA256SUMS`, add the program's folder to your `PATH`, and make `fl`, a short name for `fetchloom`, unless another program already uses it. `FETCHLOOM_NO_MODIFY_PATH=1` keeps them out of your shell profiles.
 
-Python 3.10 or later can use `pip install fetchloom`, which adds the Python helper. With Rust installed, `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom` builds it from source. Check it with `fetchloom --version`. The [install page](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each system and how to uninstall.
+Python 3.10 or later can use `pip install fetchloom`, which adds the Python helper. With Rust installed, `cargo install --locked fetchloom` builds it from source. Check it with `fetchloom --version`. The [install page](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each system, which ones are supported and how to uninstall.
 
 ## Docs
 

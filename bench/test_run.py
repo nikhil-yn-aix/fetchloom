@@ -636,7 +636,6 @@ class CleanupLockTests(unittest.TestCase):
             return module.main()
 
     def test_a_runner_the_lock_refuses_cleans_nothing_and_one_that_has_it_cleans_before_letting_go(self):
-        import live
         import offline
         locks = {"run": mock.patch.object(run, "whole_run", side_effect=RuntimeError("another benchmark is using the lab")),
                  "live": mock.patch.object(lab, "exclusive", side_effect=RuntimeError("another benchmark is using the lab")),

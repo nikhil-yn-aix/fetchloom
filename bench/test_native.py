@@ -148,8 +148,6 @@ class ProbeTests(unittest.TestCase):
 
 
 @unittest.skipIf(os.name == "nt", "stands in for fetchloom with a python script")
-
-
 class RoundTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -163,7 +161,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(str(raised.exception), f"{failing} -q sync in {self.root} exited 3: no route to host")
 
     def test_the_environment_names_the_cache_and_leaves_colour_to_fetchloom(self):
-        with mock.patch.dict(os.environ, {"NO_COLOR": "1", "FETCHLOOM_CACHE": "/home/me/.cache", "LANG": "C.UTF-8"}):
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1", "FETCHLOOM_CACHE": "/foreign/cache", "LANG": "C.UTF-8"}):
             env = native.environment(self.root / "cache", "http://127.0.0.1:4321")
         self.assertEqual((env["FETCHLOOM_CACHE"], env["LANG"], "NO_COLOR" in env), (str(self.root / "cache"), "C.UTF-8", False))
 
@@ -229,35 +227,30 @@ class TableTests(unittest.TestCase):
                           "zip | path | 1.000 | 1.000 | - | - | too few rounds"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RootTests(unittest.TestCase):
     """native.py deletes the src, www and work folders of its root, so it takes only a root that is
     new, empty or made by the same tool."""
 
     def test_a_folder_the_tool_did_not_make_is_refused_untouched(self):
-        for tool, main in [("native.py", native.main)]:
-            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as folder:
-                root = Path(folder)
-                for name in ["src", "www", "work"]:
-                    (root / name).mkdir()
-                    (root / name / "mine.txt").write_text("keep\n")
-                (root / "src" / "locked").mkdir()
-                (root / "src" / "locked").chmod(0o500)
-                try:
-                    with self.assertRaises(SystemExit) as stopped:
-                        main(["--baseline", "a", "--candidate", "b", "--root", str(root)])
-                    mode = stat.S_IMODE((root / "src" / "locked").stat().st_mode)
-                finally:
-                    (root / "src" / "locked").chmod(0o700)
-                self.assertEqual(str(stopped.exception),
-                                 f"refusing to use {root.resolve()}: it is not empty and {tool} did not make it. "
-                                 "give a new or empty folder")
-                self.assertEqual(sorted(path.relative_to(root).as_posix() for path in root.rglob("*")),
-                                 ["src", "src/locked", "src/mine.txt", "work", "work/mine.txt", "www", "www/mine.txt"])
-                self.assertEqual(mode, 0o500)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ["src", "www", "work"]:
+                (root / name).mkdir()
+                (root / name / "mine.txt").write_text("keep\n")
+            (root / "src" / "locked").mkdir()
+            (root / "src" / "locked").chmod(0o500)
+            try:
+                with self.assertRaises(SystemExit) as stopped:
+                    native.main(["--baseline", "a", "--candidate", "b", "--root", str(root)])
+                mode = stat.S_IMODE((root / "src" / "locked").stat().st_mode)
+            finally:
+                (root / "src" / "locked").chmod(0o700)
+            self.assertEqual(str(stopped.exception),
+                             f"refusing to use {root.resolve()}: it is not empty and native.py did not make it. "
+                             "give a new or empty folder")
+            self.assertEqual(sorted(path.relative_to(root).as_posix() for path in root.rglob("*")),
+                             ["src", "src/locked", "src/mine.txt", "work", "work/mine.txt", "www", "www/mine.txt"])
+            self.assertEqual(mode, 0o500)
 
     def test_an_empty_folder_becomes_the_tools_and_stays_so(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -267,3 +260,7 @@ class RootTests(unittest.TestCase):
             native.claim(root, "native.py")
             with self.assertRaises(SystemExit):
                 native.claim(root, "another.py")
+
+
+if __name__ == "__main__":
+    unittest.main()

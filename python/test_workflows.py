@@ -64,7 +64,6 @@ class WorkflowTests(unittest.TestCase):
                     with self.subTest(workflow=path.name, line=number):
                         self.assertRegex(line, r"^\s+ref: refs/(?:heads|tags)/")
 
-
     def test_release_packages_are_checked_before_they_are_published_or_signed(self):
         """each package's attestation is verified, which takes attestations: read, before pypi gets
         the wheels or the apt key signs the debian packages."""
@@ -105,7 +104,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(given), 1)
         self.assertRegex(given[0], r"\n        run: cargo publish --locked --no-verify(?: #[^\n]*)?\n")
 
-
     def test_packages_are_kept_before_unpinned_tools_install(self):
         """apt and brew install whatever version they hold, so in a build job such a step after the
         build comes after the packages are uploaded, when it can no longer change them."""
@@ -116,7 +114,6 @@ class WorkflowTests(unittest.TestCase):
         for install in installs:
             with self.subTest(install=install[0]):
                 self.assertGreater(install.start(), after.index("name: packages-"))
-
 
     def test_install_action_never_falls_back(self):
         """for a tool or version it has no checked release of, install-action otherwise turns to
@@ -129,7 +126,6 @@ class WorkflowTests(unittest.TestCase):
                     with self.subTest(workflow=path.name, line=number + 1):
                         self.assertIn(" " * 10 + "fallback: none", list(step))
 
-
     def test_a_weekly_run_audits_the_workflows_online(self):
         """ci.yml's zizmor runs offline, which leaves out the audits that ask github whether a
         pinned commit belongs to its action and whether an action has a known advisory."""
@@ -140,7 +136,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: github.event_name == 'schedule' ||", audit)
         self.assertIn("GH_TOKEN: ${{ github.token }}", audit)
         self.assertRegex(audit, r"\n        run: zizmor --strict-collection \.github action\.yml\n")
-
 
     def test_dependabot_updates_every_lockfile_a_week_after_each_release(self):
         """bench/uv.lock is left out: its pins are the tools the benchmark measures."""
@@ -160,7 +155,6 @@ class WorkflowTests(unittest.TestCase):
         for entry in entries:
             with self.subTest(entry=entry.split("\n", 1)[0]):
                 self.assertRegex(entry, r"\n    cooldown:\n      default-days: 7\n")
-
 
     def test_cargo_deny_refuses_yanked_crates(self):
         """cargo-deny only warns about a release its authors withdrew unless told to refuse it."""

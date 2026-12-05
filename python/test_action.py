@@ -132,13 +132,13 @@ def holds(condition, context):
 class CacheTests(unittest.TestCase):
     def walk(self, cache=None, visibility="public", push=None, push_after=None, push_code=0,
              push_after_code=None, projects=(PROJECT,), hit=False, planted=False, project="project",
-             mirrors="", cache_folder=None, settings_code=0):
+             mirrors="", cache_folder=None, settings_code=0, jq=True):
         """the action's run with the ``cache`` input, in a repository of ``visibility``, fetchloom
         answering push --dry-run with ``push`` and exit code ``push_code`` before a sync, and with
         ``push_after`` and ``push_after_code`` once one ran, each the same as before unless given,
         and its cache serving ``projects``; with ``hit``, github's cache holds the run's exact key.
         ``cache_folder`` is the folder fetchloom's settings name as the cache, and ``settings_code``
-        the exit code of the settings command.
+        the exit code of the settings command. without ``jq``, the runner has no jq.
 
         with ``planted``, the stand-in comes as the binary input names it, through the install
         step and GITHUB_PATH, and the workspace and the project hold a bait for every program the
@@ -180,6 +180,15 @@ class CacheTests(unittest.TestCase):
         context = {"inputs": inputs, "steps": {}, "runner": {"os": "Linux"},
                    "github": {"action_path": str(ROOT), "event": {"repository": {"visibility": visibility}}}}
         system = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)]
+        if not jq:
+            # every program of the system's PATH but jq, as on a runner that never installed it
+            programs = folder / "system"
+            programs.mkdir()
+            for entry in system:
+                for found in Path(entry).glob("*") if Path(entry).is_dir() else ():
+                    if found.name != "jq" and not os.path.lexists(programs / found.name):
+                        (programs / found.name).symlink_to(found)
+            system = [str(programs)]
         base = [".", "bin", "", *system] if planted else [str(tools), *system]
         added = folder / "path"
         added.write_text("", encoding="utf-8")
@@ -349,6 +358,21 @@ class CacheTests(unittest.TestCase):
                 run = self.walk(cache="always", cache_folder=named)
                 self.assertIsNone(run["failed"])
                 self.assertEqual(run["path"], named)
+
+    def test_a_cache_folder_with_a_line_break_fails_the_run(self):
+        # the output record that hands the folder on ends at a line break
+        for named in ("/cache\nwith a break", "/cache with a trailing break\n"):
+            with self.subTest(named=named):
+                run = self.walk(cache="always", cache_folder=named)
+                self.assertEqual(run["failed"][0], "name the cache after data.lock")
+                self.assertIn("line break", run["said"])
+
+    def test_a_runner_without_jq_runs_with_no_cache_and_says_why_otherwise(self):
+        run = self.walk(cache="never", jq=False)
+        self.assertIsNone(run["failed"])
+        run = self.walk(cache="always", jq=False)
+        self.assertEqual(run["failed"][0], "name the cache after data.lock")
+        self.assertIn("needs jq", run["said"])
 
     def test_a_settings_command_that_fails_fails_the_run(self):
         run = self.walk(cache="always", settings_code=2)

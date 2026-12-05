@@ -4,15 +4,14 @@ extend-exclude = ["tests/fixtures/**", "tests/cli/snapshots/**", "bench/fonts/**
 [default]
 # exact invalid inputs, byte samples and encoded names whose spelling is the test.
 extend-ignore-re = [
-    '"(?:--verison|sycn|verfiy|smal|claen|selct|exlcude|authenticat|seach|sarch|serach|saerch|serch|stauts|settigns|snyc|fasion mnist|--yse|--limt(?:=5)?|--sorce)"',
+    '"(?:--verison|sycn|verfiy|smal|selct|exlcude|authenticat|seach|sarch|serach|saerch|serch|stauts|settigns|snyc|fasion mnist|--yse|--limt(?:=5)?|--sorce)"',
     '`(?:fetchloom Serach iris|seach|--limt=5)`',
     '\\"(?:sycn|--verison)\\"',
-    'no dataset called \\?"?(?:smal|claen)',
+    'no dataset called \\?"?smal',
     '\b(?:selct|datsets|exculde)\s*=',
-    '"(?:abd|ond|fo|ba)"',
+    '"(?:abd|fo)"',
     '(?i)caf(?:\\u\{e9\}|\\xe9|%c3%a9|%e9)',
     '"mesures_e\\u\{301\}chantillon\.csv"',
-    'cursor=[A-Za-z0-9_+/=-]{64,}',
 ]
 
 [default.extend-identifiers]
