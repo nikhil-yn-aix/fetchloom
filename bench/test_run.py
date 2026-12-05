@@ -19,6 +19,7 @@ import fixtures
 import lab
 import render
 import live
+import private
 import run
 import stubs
 import tools
@@ -370,6 +371,16 @@ class MetadataWriteTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), previous)
             self.assertEqual(list(root.iterdir()), [path])
 
+    def test_what_a_run_writes_names_no_machine(self):
+        found = private.Machine(homes=("/home/ada",), users=("ada",), hosts=("ada-laptop",), kernel="6.17.9-300.fc44.x86_64",
+                                models=(), machine_id="")
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(private, "this_machine", return_value=found):
+            root = Path(folder)
+            run.write_metadata(root / "meta.json", dict(aws="aws-cli/2.43.3 Linux/6.17.9-300.fc44.x86_64"))
+            run.append(root / "runs.jsonl", dict(argv=["/home/ada/bin/fetchloom", "sync"], log="ada@ada-laptop"))
+            self.assertEqual(json.loads((root / "meta.json").read_text()), dict(aws="aws-cli/2.43.3 Linux/<kernel>"))
+            self.assertEqual(json.loads((root / "runs.jsonl").read_text()), dict(argv=["~/bin/fetchloom", "sync"], log="<user>@<host>"))
+
 
 class WarmTests(unittest.TestCase):
     def test_only_cold_scenarios_drop_the_page_cache(self):
@@ -625,9 +636,17 @@ class CleanupLockTests(unittest.TestCase):
                 events.append("cleanup")
         return mock.patch.object(lab, "guarded", side_effect=guarded)
 
+    @contextlib.contextmanager
+    def spy_seal(self, root):
+        try:
+            yield
+        finally:
+            self.events.append("sealed")
+
     def run_main(self, module, argv, **patches):
         stood = [mock.patch.object(sys, "argv", [module.__name__, "--fetchloom", "/unused", "--out", str(self.root / f"results-{module.__name__}"), *argv]),
                  mock.patch.object(lab, "ROOT", self.root), mock.patch.object(lab, "require_root"),
+                 mock.patch.object(private, "sealed", side_effect=self.spy_seal),
                  mock.patch.object(lab, "private_hosts"), mock.patch.object(lab, "profile"), self.spy_guard(),
                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())]
         with contextlib.ExitStack() as stack:
@@ -652,7 +671,7 @@ class CleanupLockTests(unittest.TestCase):
                     estimate=mock.patch.object(run, "estimate", return_value=0), write=mock.patch.object(run, "write_metadata"))
         self.events.clear()
         self.run_main(run, [], **runs)
-        self.assertEqual(self.events, ["lock taken", "guard entered", "cleanup", "lock released"])
+        self.assertEqual(self.events, ["lock taken", "guard entered", "sealed", "cleanup", "lock released"])
         for name, module, extra in (("live", live, dict(pin=mock.patch.object(lab, "pin_server", return_value={}),
                                                          metadata=mock.patch.object(run, "metadata", return_value=dict(tool_versions={})),
                                                          versions=mock.patch.object(live, "versions", return_value={}),
@@ -665,8 +684,8 @@ class CleanupLockTests(unittest.TestCase):
             with self.subTest(name, refused=False):
                 self.run_main(module, ["--services", "zenodo"] if name == "live" else [],
                               lock=mock.patch.object(lab, "exclusive", return_value=self.held_lock()), **extra)
-                # the lock is taken first and let go last, with the cleanup between
-                self.assertEqual(self.events, ["lock taken", "guard entered", "cleanup", "lock released"], name)
+                # the lock is taken first and let go last; the results are sealed before the cleanup
+                self.assertEqual(self.events, ["lock taken", "guard entered", "sealed", "cleanup", "lock released"], name)
 
 
 class DefaultMatrixTests(unittest.TestCase):

@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 import fixtures
 import lab
+import private
 import run
 import tools
 
@@ -410,7 +411,7 @@ def main():
         parser.error(f"write results under {lab.ROOT}")
     if not (lab.ROOT / "owned.json").exists():
         parser.error("run lab.py setup first")
-    with lab.exclusive(), lab.guarded([lab.ROOT / "fs" / "ext4" / "live-work"]):
+    with lab.exclusive(), lab.guarded([lab.ROOT / "fs" / "ext4" / "live-work"]), private.sealed(args.out):
         if (args.out / "runs.jsonl").exists():
             parser.error("output already contains runs")
         args.fs = ["ext4"]

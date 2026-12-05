@@ -19,6 +19,7 @@ import uuid
 
 import fixtures
 import lab
+import private
 import tools
 
 # measured rounds after one warmup: every arm runs ROUNDS, and in a headline case fetchloom, its
@@ -508,12 +509,13 @@ def metadata(args, adapters):
 
 
 def write_metadata(path, value):
-    """replaces the file whole, syncing it and its folder, so a crash leaves one whole file or the other."""
+    """replaces the file whole, syncing it and its folder, so a crash leaves one whole file or the other; it never
+    names the machine."""
     pending = path.with_suffix(path.suffix + ".new")
     try:
+        text = private.scrub(json.dumps(value, indent=2, allow_nan=False))
         with pending.open("w") as output:
-            json.dump(value, output, indent=2, allow_nan=False)
-            output.write("\n")
+            output.write(text + "\n")
             output.flush()
             os.fsync(output.fileno())
         pending.replace(path)
@@ -527,9 +529,9 @@ def write_metadata(path, value):
 
 
 def append(path, row):
-    """adds a row as one json line and syncs it, so a crash keeps every finished run."""
+    """adds a row as one json line and syncs it, so a crash keeps every finished run; it never names the machine."""
     with path.open("a") as f:
-        f.write(json.dumps(row) + "\n")
+        f.write(private.scrub(json.dumps(row)) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
@@ -960,7 +962,7 @@ def main():
     lab.require_root()
     # the lock comes first and goes last, so a runner the lock refuses never cleans up the other's link or work
     lock, adapters, cases = whole_run(parser, args)
-    with lock, lab.guarded([lab.ROOT / "fs" / filesystem / "work" for filesystem in args.fs]):
+    with lock, lab.guarded([lab.ROOT / "fs" / filesystem / "work" for filesystem in args.fs]), private.sealed(args.out):
         lab.private_hosts()
         server_cpus = lab.pin_server(args.server_cpus or args.cpus)
         meta = metadata(args, adapters)

@@ -717,6 +717,15 @@ class PageTests(Quiet):
         rendered.assert_called_once_with(Path("results").resolve(), Path(render.__file__).resolve().parent.parent)
 
 
+    def test_results_that_name_a_machine_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "runs.jsonl").write_text('{"argv": ["/home/grace/bin/fetchloom"]}\n')
+            with mock.patch.object(render, "render") as rendered, mock.patch.object(sys, "argv", ["render.py", folder]), \
+                 self.assertRaisesRegex(SystemExit, "/home/grace"):
+                render.main()
+            rendered.assert_not_called()
+
+
 class VerdictTests(unittest.TestCase):
     def judged(self, rows, scenario="s1", profile="home", filesystem="ext4", comparator=None, planned=10, level=render.FAMILY):
         runs = {}

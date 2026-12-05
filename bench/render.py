@@ -11,6 +11,7 @@ from statistics import median
 
 import ab
 import fixtures
+import private
 
 # what each network profile stands for, in words a reader knows from their own connection, in the
 # order the results lead with: the links most people have before the lab's own
@@ -1183,6 +1184,10 @@ def main():
     parser.add_argument("--comparators", action="store_true",
                         help="print, as json for run.py --comparators, the comparator each headline case of these pilot results freezes")
     args = parser.parse_args()
+    # the bench machine seals its results; this catches a folder that was never sealed, or a home it could not name
+    remaining = private.leaks(args.results.resolve())
+    if remaining:
+        raise SystemExit("these results name a machine; seal them on the machine that ran them:\n" + "\n".join(remaining[:20]))
     if args.comparators:
         rows, _ = load_results(args.results.resolve())
         print(json.dumps(pick(rows), indent=2, sort_keys=True))
