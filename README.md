@@ -1,12 +1,44 @@
-# fetchloom
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://nikhil-yn-aix.github.io/fetchloom/assets/images/pin-slate.svg">
+    <img src="https://nikhil-yn-aix.github.io/fetchloom/assets/images/pin-default.svg" alt="" width="80">
+  </picture>
+</p>
 
-[![ci](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml?query=branch%3Amain) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE)
+<h1 align="center">fetchloom</h1>
 
-fetchloom is uv for research data. It keeps a receipt of exactly which data files your project uses, and with one command puts those same files in place on every machine that clones it.
+<p align="center"><strong>Exact research data for every project, on every machine.</strong></p>
 
-`data.toml` lists the datasets you want. `data.lock` is the receipt: what fetchloom found when it looked, and for every file its size and a checksum. Once downloaded, that is its SHA-256, a fingerprint of the file's bytes. (If you know a lockfile for Python packages, this is that, for datasets.) One shared cache keeps each file once, however many projects use it. It was built for home connections too: a download that dies at 90% picks up where it stopped.
+<p align="center">
+  <a href="https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/nikhil-yn-aix/fetchloom/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://nikhil-yn-aix.github.io/fetchloom/"><img src="https://img.shields.io/badge/docs-read-296a42" alt="Docs"></a>
+  <a href="https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+</p>
 
-## An example
+<p align="center">
+  <a href="https://nikhil-yn-aix.github.io/fetchloom/user/start/first-project/">Get started</a> ·
+  <a href="https://nikhil-yn-aix.github.io/fetchloom/user/workflows/">Workflows</a> ·
+  <a href="https://nikhil-yn-aix.github.io/fetchloom/">Docs</a> ·
+  <a href="https://github.com/nikhil-yn-aix/fetchloom/blob/main/CHANGELOG.md">Changelog</a>
+</p>
+
+> [!NOTE]
+> The first release, 0.1.0, is coming soon. Until it's out, build fetchloom from source with `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom`.
+
+fetchloom is uv for research data. A paper says "data from Zenodo", a script downloads a link that later moves, and a teammate quietly ends up with different files. fetchloom ends that: it records exactly which files your project uses, and puts those same bytes in place on every laptop, cluster and CI runner that clones it.
+
+It's for researchers, labs and machine learning teams who need their results to rest on the same data everywhere.
+
+## Why fetchloom
+
+- **The same bytes everywhere.** `data.lock` pins every file by size and SHA-256. A clone runs `fetchloom sync` and gets exactly those files, checked as they arrive.
+- **Every data site, one tool.** Hugging Face, Kaggle, Zenodo, figshare, Dataverse, Dryad, OSF, GEO, ENA, DANDI, OpenNeuro, GitHub, S3, Google Cloud Storage, Azure, Google Drive, plain links and DOIs. [All sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/)
+- **Each file stored once.** One shared cache holds every file, and projects get them by reflink or hardlink, so ten projects using a dataset cost one copy.
+- **Built for real internet.** A download that dies at 90% picks up where it stopped. Mirrors and offline mode keep work going when a site is slow or gone.
+- **Ready for scripts and agents.** `--json` output, stable exit codes, Python and R helpers, a GitHub Action and an agent skill.
+- **One small program.** A single binary for Linux, macOS and Windows, with nothing else to install.
+
+## Quick start
 
 ```text
 $ mkdir iris-study
@@ -19,45 +51,33 @@ $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
   hint: scripts can find it with `fetchloom path iris`
 ```
 
-Commit `data.toml`, `data.lock` and `data.lock.d` when it exists (see [Teams](https://nikhil-yn-aix.github.io/fetchloom/user/guides/teams/)), and leave `data/` out; fetchloom writes a `.gitignore` for it. A teammate who clones the project runs `fetchloom sync` and gets the same bytes, checked against the lock. Code asks for a path instead of hardcoding one: `fetchloom path iris` prints it, and so does `fetchloom.path("iris")` from Python.
-
-fetchloom reads links and DOIs; Hugging Face, Kaggle, Zenodo, figshare, Dataverse, Dryad, Mendeley Data and OSF; ENA, GEO, DANDI and OpenNeuro; arXiv and Semantic Scholar; GitHub and GitLab releases; Google Drive and Dropbox; and S3, Google Cloud Storage and Azure Blob Storage. `fetchloom get <link>` downloads once, with no project. [Sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/) shows how to write each.
+Commit `data.toml` and `data.lock` (and `data.lock.d` when it exists). Leave `data/` out; fetchloom writes its `.gitignore`. A teammate who clones the project runs `fetchloom sync` and gets the same bytes. Code asks for the folder instead of hardcoding it: `fetchloom path iris`, or `fetchloom.path("iris")` in Python.
 
 ## Install
 
-On Linux and macOS:
-
 ```sh
+# Linux and macOS
 curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh
 ```
 
-On Windows, in PowerShell:
-
 ```powershell
+# Windows
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.ps1 | iex"
 ```
 
-The installers check the download against the release's `SHA256SUMS`, add the program's folder to your `PATH`, and make `fl`, a short name for `fetchloom`, unless another program already uses it. `FETCHLOOM_NO_MODIFY_PATH=1` keeps them out of your shell profiles.
+Or `pip install fetchloom`, which adds the Python helper, or `cargo install --locked fetchloom`. The installers check every download against the release's checksums and also add `fl` as a short name. [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each system and how to uninstall.
 
-Python 3.10 or later can use `pip install fetchloom`, which adds the Python helper. With Rust installed, `cargo install --locked fetchloom` builds it from source. Check it with `fetchloom --version`. The [install page](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each system, which ones are supported and how to uninstall.
+## Learn more
 
-## Docs
+- **[First project](https://nikhil-yn-aix.github.io/fetchloom/user/start/first-project/)**: add a dataset, use it from code, get it back after deleting it
+- **[How it works](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/how-it-works/)**: why `data.toml`, `data.lock` and the cache are separate
+- **[Workflows](https://nikhil-yn-aix.github.io/fetchloom/user/workflows/)**: complete paths for papers, labs, clusters, CI, machine learning and more
+- **[Commands](https://nikhil-yn-aix.github.io/fetchloom/user/commands/) and [reference](https://nikhil-yn-aix.github.io/fetchloom/user/reference/)**: every command, setting, exit code and JSON field
+- **[Troubleshooting](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/)**: the errors people meet, each with its fix
+- **[Developer guide](https://nikhil-yn-aix.github.io/fetchloom/dev/)**: build, test and find your way around the code
 
-| You want to | Read |
-|---|---|
-| Install it and make a first project | [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/), [First project](https://nikhil-yn-aix.github.io/fetchloom/user/start/first-project/) |
-| Know why `data.toml`, `data.lock` and sync are separate | [How it works](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/how-it-works/) |
-| See the ways people use it | [Workflows](https://nikhil-yn-aix.github.io/fetchloom/user/workflows/) |
-| Do one task: teams, clusters, a bad connection, CI | [User guide](https://nikhil-yn-aix.github.io/fetchloom/user/) |
-| Look up a command, a setting, an exit code or a JSON field | [Commands](https://nikhil-yn-aix.github.io/fetchloom/user/commands/), [Reference](https://nikhil-yn-aix.github.io/fetchloom/user/reference/) |
-| Fix an error | [Troubleshooting](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/) |
-| Know what 0.x promises | [Stability](https://nikhil-yn-aix.github.io/fetchloom/user/stability/) |
-| Change the code | [Developer guide](https://nikhil-yn-aix.github.io/fetchloom/dev/), [CONTRIBUTING.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CONTRIBUTING.md) |
-| See what changed in a release | [CHANGELOG.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CHANGELOG.md) |
-| Cite it | [CITATION.cff](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CITATION.cff) |
+## Contributing and citing
 
-`fetchloom --help` lists every command. Coding agents can start from [llms.txt](https://nikhil-yn-aix.github.io/fetchloom/llms.txt).
+Contributions are welcome: [CONTRIBUTING.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CONTRIBUTING.md) has the loop. To report a security issue, see [SECURITY.md](https://github.com/nikhil-yn-aix/fetchloom/blob/main/.github/SECURITY.md). If fetchloom helps your research, cite it with [CITATION.cff](https://github.com/nikhil-yn-aix/fetchloom/blob/main/CITATION.cff).
 
-## License
-
-Apache-2.0. See [LICENSE](https://github.com/nikhil-yn-aix/fetchloom/blob/main/LICENSE).
+<p align="center"><sub>Apache-2.0 · Made by Nikhil Y N</sub></p>

@@ -105,7 +105,7 @@ Most use no credentials; the few that do skip and say so without them. `live.yml
 
 `Cargo.toml` owns the version, and two files carry a copy by hand: `r/DESCRIPTION` and `CITATION.cff`. A tag `vX.Y.Z` starts `.github/workflows/release.yml`, which rejects a tag that disagrees with Cargo.
 
-1. **Prepare.** Set the Cargo version and refresh `Cargo.lock`, then set the same version in `r/DESCRIPTION` and `CITATION.cff`. Update the install text and CHANGELOG in the same commit, since PyPI and crates.io freeze README.md as each version's description. Wait for `ci` on that commit.
+1. **Prepare.** Set the Cargo version and refresh `Cargo.lock`, then set the same version in `r/DESCRIPTION` and `CITATION.cff`. For the first release, remove the "coming soon" notes from README.md and the install page. Update the install text and CHANGELOG in the same commit, since PyPI and crates.io freeze README.md as each version's description. Wait for `ci` on that commit.
 2. **Tag.** `git tag vX.Y.Z && git push origin vX.Y.Z`, with the version `Cargo.toml` holds.
 3. **Build.** The reusable `artifacts.yml` builds six targets (Linux, Windows and macOS, on x86_64 and arm64), runs the installed-artifact journeys, and checks linkage. Then `attest` writes `SHA256SUMS` and a build-provenance attestation. `release` creates a **draft** GitHub release with every file.
 4. **Check the draft.** Download every file, check the sums, and check that `release.yml` built each from the tag on a GitHub-hosted runner:

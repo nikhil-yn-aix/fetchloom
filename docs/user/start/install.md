@@ -2,18 +2,16 @@
 
 This page installs fetchloom, checks that it runs and shows how to remove it again.
 
+**Coming soon.** The first release, 0.1.0, is almost out. Until it's out, the installers and `pip` have nothing to fetch; build from source with `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom`, which needs [Rust](https://rustup.rs).
+
 ## Supported systems
 
-Both tiers are supported, and a bug on either gets fixed. The tiers say how much of it a person has run on that system.
-
-| Tier | System | How it's checked |
-|---|---|---|
-| 1 | Linux x86_64 | CI builds and tests every change, and a person has used it by hand. |
-| 1 | Windows x86_64 | CI builds and tests every change, and a person has used it by hand. |
-| 2 | macOS Apple Silicon | CI builds and tests every change. Not yet tried by hand. |
-| 2 | Linux arm64 | CI builds and tests every change. Not yet tried by hand. |
-| 2 | Windows arm64 | CI builds and tests every change. Not yet tried by hand. |
-| 2 | macOS Intel | CI builds every change and runs the built program through its install checks on an Intel Mac. The test suite doesn't run there. Not yet tried by hand. |
+| System | What runs on every change |
+|---|---|
+| Linux, x86_64 and arm64 | The full test suite, and the packaged program's install checks |
+| Windows, x86_64 and arm64 | The full test suite, on NTFS, FAT32, exFAT and ReFS, and the packaged program's install checks |
+| macOS, Apple Silicon | The full test suite, on APFS, HFS+ and exFAT, and the packaged program's install checks |
+| macOS, Intel | The packaged program's install checks |
 
 The Linux programs are static, so they don't depend on your distribution's libraries. The macOS programs need macOS 11 or later.
 
