@@ -290,14 +290,21 @@ def require_root():
         raise SystemExit("the lab needs root for namespaces, mounts and drop_caches")
 
 
+# where a name cache listens; glibc asks it before reading the hosts file, and it reads the machine's own
+NAME_CACHES = (Path("/run/nscd"), Path("/var/run/nscd"))
+
+
 def private_hosts():
     """gives this process, and everything it starts, a mount namespace of its own in which /etc/hosts also names
-    the lab server. no file of the machine changes, and the namespace ends with the process, however it ends."""
+    the lab server, and a name cache that would answer from the machine's own file is out of reach. no file of the
+    machine changes, and the namespace ends with the process, however it ends."""
     require_root()
     os.unshare(os.CLONE_NEWNS)
     call(["mount", "--make-rprivate", "/"])
     (ROOT / "hosts").write_text(HOSTS.read_text() + HOST_LINE)
     call(["mount", "--bind", ROOT / "hosts", HOSTS])
+    for folder in dict.fromkeys(path.resolve() for path in NAME_CACHES if path.is_dir()):
+        call(["mount", "-t", "tmpfs", "tmpfs", folder])
 
 
 def attempt(steps):

@@ -806,14 +806,21 @@ class LabLifecycleTests(unittest.TestCase):
 
     def test_a_run_reads_names_from_a_hosts_file_of_its_own_in_a_private_mount_namespace(self):
         steps = []
+        caches = Path(self.root.parent) / "run-nscd"
+        caches.mkdir()
+        (self.root.parent / "var-run").mkdir()
+        (self.root.parent / "var-run" / "nscd").symlink_to(caches)
         with self.machine(), mock.patch.object(lab.os, "unshare", side_effect=lambda flag: steps.append(("unshare", flag))), \
-             mock.patch.object(lab, "call", side_effect=lambda argv: steps.append(list(argv))):
+             mock.patch.object(lab, "call", side_effect=lambda argv: steps.append(list(argv))), \
+             mock.patch.object(lab, "NAME_CACHES", (caches, self.root.parent / "var-run" / "nscd", self.root.parent / "absent")):
             self.root.mkdir()
             lab.private_hosts()
             written = (self.root / "hosts").read_text()
-        # the mounts stay inside the namespace, and the machine's own hosts file is only read
+        # the mounts stay inside the namespace, and the machine's own hosts file is only read; a name cache such as nscd,
+        # which would answer from the machine's own hosts file, is hidden once however many paths lead to it
         self.assertEqual(steps, [("unshare", lab.os.CLONE_NEWNS), ["mount", "--make-rprivate", "/"],
-                                 ["mount", "--bind", self.root / "hosts", self.hosts]])
+                                 ["mount", "--bind", self.root / "hosts", self.hosts],
+                                 ["mount", "-t", "tmpfs", "tmpfs", caches]])
         self.assertEqual((written, self.hosts.read_text()), ("127.0.0.1 localhost\n" + lab.HOST_LINE, "127.0.0.1 localhost\n"))
 
     def veth(self, **states):
