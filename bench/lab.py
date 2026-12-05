@@ -629,16 +629,28 @@ def block_devices():
     return found
 
 
+def mount_source(path):
+    """the device name the filesystem holding path was mounted from, without a btrfs subvolume's
+    `[/name]`; None when findmnt cannot say. a btrfs subvolume's own device number is one lsblk
+    never lists, so this is how its partition is found."""
+    try:
+        source = subprocess.check_output(["findmnt", "-n", "-o", "SOURCE", "-T", str(path)], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    source = source.split("[", 1)[0]
+    return source.removeprefix("/dev/") if source.startswith("/dev/") else None
+
+
 def disk(path, devices):
     """the block device under the filesystem holding path: its name, the disk it is part of with
     that disk's model and transport, and whether it is rotational. a loop device also names its
     backing file, whether it reads it with direct I/O, and the disk under that file."""
     number = os.stat(path).st_dev
     key = f"{os.major(number)}:{os.minor(number)}"
-    device = devices.get(key)
+    names = {entry.get("name"): entry for entry in devices.values()}
+    device = devices.get(key) or names.get(mount_source(path))
     if device is None:
         return dict(path=str(path), device=key)
-    names = {entry.get("name"): entry for entry in devices.values()}
     whole = device
     # an encrypted or lvm volume sits on a partition, which sits on the disk
     while whole.get("pkname") in names:

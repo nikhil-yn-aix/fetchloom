@@ -439,6 +439,16 @@ class DiskTests(unittest.TestCase):
         found = self.disks(missing, {"/lab": (259, 2)})
         self.assertEqual(found["root"], dict(path="/lab", device="259:2"))
 
+    def test_a_btrfs_subvolume_is_named_by_the_partition_its_mount_comes_from(self):
+        # btrfs gives each subvolume a device number of its own that lsblk never lists, so the mount's source names it
+        def answer(argv, **_):
+            return "/dev/nvme0n1p1[/root]\n" if argv[0] == "findmnt" else self.LSBLK
+        found = self.disks(answer, {"/lab": (0, 41), "/lab/fs/ext4": (7, 2), "/lab/images/ext4.img": (0, 41)})
+        nvme = dict(device="/dev/nvme0n1p1", disk="nvme0n1", model="Example Local NVMe Disk", rotational=False, transport="nvme")
+        self.assertEqual(found["root"], dict(path="/lab", **nvme))
+        self.assertEqual(found["ext4"]["backing"], dict(path="/lab/images/ext4.img", **nvme))
+        self.assertIsNone(lab.unsuitable(found["root"]))
+
     def test_a_volume_on_a_partition_is_named_by_the_disk_under_both(self):
         listed = json.dumps({"blockdevices": [
             {"name": "nvme0n1", "maj:min": "259:0", "model": "Samsung SSD 990 PRO", "rota": False, "tran": "nvme", "type": "disk",
