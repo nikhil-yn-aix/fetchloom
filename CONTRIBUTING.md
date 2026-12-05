@@ -4,7 +4,8 @@ Thanks for helping. This page is the short version; the [developer guide](docs/d
 
 ## Before you start
 
-- **Bugs and ideas:** open an issue with its template. A bug report with the command, the output and `fetchloom --version -v` gets fixed fastest.
+- **Questions:** ask in [Discussions](https://github.com/nikhil-yn-aix/fetchloom/discussions).
+- **Bugs and feature requests:** open an issue with its template. A bug report with the command, the output and `fetchloom --version -v` gets fixed fastest.
 - **Security issues:** report them privately, as [SECURITY.md](.github/SECURITY.md) describes, never in a public issue.
 - **Bigger changes:** open an issue first, so the shape is agreed before the work.
 

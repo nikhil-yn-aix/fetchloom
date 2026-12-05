@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Ask a question
+    url: https://github.com/nikhil-yn-aix/fetchloom/discussions/categories/q-a
+    about: Questions and ideas go to Discussions, where others can find the answer too
   - name: Report a security vulnerability
     url: https://github.com/nikhil-yn-aix/fetchloom/security/advisories/new
     about: Report it privately, as SECURITY.md says, rather than in a public issue
