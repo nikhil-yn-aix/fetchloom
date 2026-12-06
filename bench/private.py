@@ -16,8 +16,10 @@ from typing import NamedTuple
 RECORDS = (".json", ".jsonl", ".log")
 # names every machine of a kind has, which say nothing about this one
 GENERIC = {"root", "localhost", "localhost-live", "fedora", "ubuntu", "debian"}
-# a home folder of anyone, named or not, where a path starts; the lab's home link and work folders have `home` inside
-HOME = re.compile(r"(?<![\w.~-])/(?:home|Users)/[^/\s\"'<>]+")
+# a home folder of anyone, named or not, where a path starts (the lab's home link and work folders have `home`
+# inside), a windows profile as wsl mounts it, and a windows profile written with json's escaped backslashes
+HOME = re.compile(r"(?<![\w.~-])/(?:home|Users)/[^/\s\"'<>]+|/mnt/[a-z]/Users/[^/\s\"'<>]+"
+                  r"|\b[A-Za-z]:\\\\Users\\\\[^\\\s\"'<>]+", re.IGNORECASE)
 
 
 class Machine(NamedTuple):
@@ -31,7 +33,7 @@ class Machine(NamedTuple):
 
 def word(name):
     """name as a whole word: not a piece of a longer name, path part or version."""
-    return re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])")
+    return re.compile(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-])", re.IGNORECASE)
 
 
 def disk_models():
@@ -107,7 +109,7 @@ def leaks(root, found=None):
     patterns = [pattern for pattern, _ in replacements(found or this_machine())] + [HOME]
     said = []
     for path in records(root):
-        for number, line in enumerate(path.read_text(errors="surrogateescape").splitlines(), 1):
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="surrogateescape").splitlines(), 1):
             for pattern in patterns:
                 match = pattern.search(line)
                 if match:
@@ -120,11 +122,11 @@ def seal(root, found=None):
     """scrubs every record and log under root in place, then returns what still names the machine."""
     found = found or this_machine()
     for path in records(root):
-        text = path.read_text(errors="surrogateescape")
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
         clean = scrub(text, found)
         if clean != text:
             pending = path.with_name(path.name + ".sealing")
-            pending.write_text(clean, errors="surrogateescape")
+            pending.write_text(clean, encoding="utf-8", errors="surrogateescape")
             pending.replace(path)
     return leaks(root, found)
 

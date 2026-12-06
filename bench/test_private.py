@@ -36,6 +36,26 @@ class ScrubTests(unittest.TestCase):
         self.assertEqual((machine.users, machine.hosts, machine.homes), ((), (), ()))
 
 
+class OtherSystemsTests(unittest.TestCase):
+    def test_a_name_in_other_case_is_replaced_and_any_windows_home_is_found(self):
+        found = private.Machine(homes=("/home/nikhil",), users=("nikhil",), hosts=(), kernel="6.1.0-test", models=(), machine_id="")
+        self.assertEqual(private.scrub("/mnt/c/Users/Nikhil/src and by NIKHIL", found), "/mnt/c/Users/<user>/src and by <user>")
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "runs.jsonl").write_text(
+                json.dumps(dict(wsl="/mnt/d/Users/José/x", windows="C:\\Users\\Grace\\fetchloom.exe"), ensure_ascii=False) + "\n"
+                + json.dumps(dict(case="ext4/home/s4", lab="/srv/fl-bench/live-work/home/hf")) + "\n", encoding="utf-8")
+            self.assertEqual([line.split(": ", 1)[1] for line in private.leaks(folder, found)], ["/mnt/d/Users/José"])
+            (Path(folder) / "runs.jsonl").write_text(json.dumps(dict(windows="C:\\Users\\Grace\\fetchloom.exe")) + "\n")
+            self.assertEqual(len(private.leaks(folder, found)), 1)
+
+    def test_records_are_written_without_escaping_names(self):
+        import run
+        found = private.Machine(homes=(), users=("josé",), hosts=(), kernel="6.1.0-test", models=(), machine_id="")
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(private, "this_machine", return_value=found):
+            run.append(Path(folder) / "runs.jsonl", dict(by="josé"))
+            self.assertEqual(json.loads((Path(folder) / "runs.jsonl").read_text(encoding="utf-8")), dict(by="<user>"))
+
+
 class SealTests(unittest.TestCase):
     def results(self):
         folder = tempfile.TemporaryDirectory()

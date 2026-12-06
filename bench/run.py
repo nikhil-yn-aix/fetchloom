@@ -513,8 +513,9 @@ def write_metadata(path, value):
     names the machine."""
     pending = path.with_suffix(path.suffix + ".new")
     try:
-        text = private.scrub(json.dumps(value, indent=2, allow_nan=False))
-        with pending.open("w") as output:
+        # unescaped, so a name with an accent is matched as written
+        text = private.scrub(json.dumps(value, indent=2, allow_nan=False, ensure_ascii=False))
+        with pending.open("w", encoding="utf-8") as output:
             output.write(text + "\n")
             output.flush()
             os.fsync(output.fileno())
@@ -530,8 +531,8 @@ def write_metadata(path, value):
 
 def append(path, row):
     """adds a row as one json line and syncs it, so a crash keeps every finished run; it never names the machine."""
-    with path.open("a") as f:
-        f.write(private.scrub(json.dumps(row)) + "\n")
+    with path.open("a", encoding="utf-8") as f:
+        f.write(private.scrub(json.dumps(row, ensure_ascii=False)) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
