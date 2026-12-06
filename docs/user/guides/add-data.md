@@ -15,7 +15,7 @@ fetchloom add https://archive.ics.uci.edu/static/public/53/iris.zip   # a plain 
 
 A data site is a place that holds research data and that fetchloom knows how to list: Hugging Face, Zenodo, Kaggle, GEO and many more. For one of those, fetchloom asks the site what the dataset holds and pins each file at that exact version. A plain link is a bare file, so fetchloom downloads it once to learn its SHA-256. [Sources](../reference/sources.md) shows how to write each kind.
 
-The dataset takes its name from the link. `--as <name>` picks another, which is also the name of its folder in `data/`. `--dry-run` shows what would happen and leaves the project unchanged (a sign-in it offers is the one exception, and saves a key only if you agree):
+The dataset takes its name from its one file, or else from the title the site gives it, or else from the link: `kaggle:uciml/iris` becomes `iris-species`, after its title. `--as <name>` picks another, which is also the name of its folder in `data/`. `--dry-run` shows what would happen and leaves the project unchanged (a sign-in it offers is the one exception, and saves a key only if you agree):
 
 ```text
 $ fetchloom add zenodo:3608990 --dry-run
