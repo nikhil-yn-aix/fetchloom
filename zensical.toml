@@ -2,7 +2,7 @@
 # python/build_site.py adds what the site serves beside it
 [project]
 site_name = "fetchloom"
-site_description = "uv for research data: a manifest, a lock and one shared cache"
+site_description = "A lockfile and one shared cache for research data: exact datasets for every project, on every machine"
 site_url = "https://nikhil-yn-aix.github.io/fetchloom/"
 repo_url = "https://github.com/nikhil-yn-aix/fetchloom"
 repo_name = "nikhil-yn-aix/fetchloom"
