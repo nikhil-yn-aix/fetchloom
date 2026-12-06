@@ -420,7 +420,7 @@ def main():
         args.out.mkdir(parents=True, exist_ok=True)
         server_cpus = lab.pin_server(args.cpus)
         meta = run.metadata(args, {"fetchloom": tools.Fetchloom(args.fetchloom)})
-        meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus)
+        meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus, pinned=set(args.cpus) < os.sched_getaffinity(0))
         meta.update(kind="live", datasets=[], rounds=1 if args.quick else args.rounds or ROUNDS)
         meta["tool_versions"].update(versions(args.services))
         run.write_metadata(args.out / "meta.json", meta)

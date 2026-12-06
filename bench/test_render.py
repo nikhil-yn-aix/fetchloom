@@ -348,6 +348,22 @@ class PageTests(Quiet):
         self.assertIn("| poor | poor connection | 300 ms | 3% | 10 Mbit/s | 1 s, 959 packets |\n"
                       "| lan | local network | 0 ms | 0% | unlimited | none |", page)
         self.assertIn("1 warmup commands failed; their records remain in runs.jsonl.", page)
+
+    def test_a_run_that_was_not_pinned_says_nothing_of_the_machines_threads(self):
+        # a live run without --cpus has every cpu, so its count would name the machine
+        for meta in (dict(kind="live", quick=False, cpu_affinity=list(range(16)), nginx_cpu_affinity={"1": list(range(16))}),
+                     dict(kind="lab", quick=False, pinned=False, cpu_affinity=list(range(16)), nginx_cpu_affinity={"1": list(range(16))})):
+            with self.subTest(meta["kind"]):
+                self.printed.seek(0)
+                self.printed.truncate()
+                page = self.render([lab_row(quick=False)] if meta["kind"] == "lab" else [], meta)
+                self.assertNotIn("CPU thread", page)
+                self.assertNotIn("16", page.split("## Conditions", 1)[1].split("##", 1)[0])
+
+    def test_versions_leave_out_what_was_kept_private(self):
+        page = self.render([lab_row(quick=False)], dict(kind="lab", quick=False, tool_versions=dict(
+            aws="aws-cli/2.43.3 Python/3.14.10 Linux/<kernel> exe/x86_64.fedora.44")))
+        self.assertIn("aws `aws-cli/2.43.3 Python/3.14.10 exe/x86_64.fedora.44`", page)
         self.assertNotIn("smoke-test", page)
 
     def test_the_page_is_titled_and_ends_by_pointing_at_performance_and_method(self):

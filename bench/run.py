@@ -966,7 +966,7 @@ def main():
         lab.private_hosts()
         server_cpus = lab.pin_server(args.server_cpus or args.cpus)
         meta = metadata(args, adapters)
-        meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus, headline_rounds=args.headline_rounds)
+        meta.update(cpu_affinity=list(args.cpus), nginx_cpu_affinity=server_cpus, headline_rounds=args.headline_rounds, pinned=set(args.cpus) < os.sched_getaffinity(0))
         meta["estimated_seconds"] = estimate(args, adapters, cases)
         print(f"estimated timed work plus warmups: {meta['estimated_seconds'] / 3600:.1f} hours; preparation is additional", flush=True)
         failures = sum(measure_case(args, filesystem, specification, adapters, meta) for filesystem in args.fs

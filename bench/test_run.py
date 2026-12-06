@@ -562,6 +562,7 @@ class WholeRunTests(unittest.TestCase):
         pinned.assert_called_once_with((0,))
         self.assertEqual({tuple(row["cpu_affinity"]) for row in rows if "cpu_affinity" in row} | {tuple(meta["cpu_affinity"])}, {(1,)})
         self.assertEqual(meta["nginx_cpu_affinity"], {"41": [0]})
+        self.assertEqual(meta["pinned"], len(os.sched_getaffinity(0)) > 1)
 
     def test_every_arm_runs_five_rounds_and_a_headline_verdicts_arms_ten(self):
         meta, rows = self.whole_run([dict(id="s1", profile="home"), dict(id="s4", profile="home")], "--control",

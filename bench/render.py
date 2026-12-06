@@ -881,6 +881,11 @@ def thread_count(count):
     return f"{count} CPU thread{'s' if count != 1 else ''}"
 
 
+def shown_version(version):
+    """a version line without the words the bench kept private, such as the aws cli's `Linux/<kernel>`."""
+    return " ".join(word for word in str(version).split() if not re.search(r"<(kernel|host|user|model|machine-id)>", word))
+
+
 def machines(metas):
     """each whole run's machine, versions and cases as list lines; chunks of one share a
     machine and versions, which are shown once."""
@@ -889,10 +894,12 @@ def machines(metas):
     for meta in metas:
         setting = [f"- seed: `{meta.get('seed', 'unknown')}`",
                    f"- fetchloom: `{meta.get('tool_versions', {}).get('fetchloom', 'unknown')}`; repository: `{meta.get('repo_head', 'unknown')}`",
-                   "- versions: " + "; ".join(f"{name} `{version}`" for name, version in meta.get("tool_versions", {}).items())]
+                   "- versions: " + "; ".join(f"{name} `{shown_version(version)}`" for name, version in meta.get("tool_versions", {}).items())]
         if meta.get("disks"):
             setting.append(disk_line(meta["disks"]))
-        if meta.get("cpu_affinity") is not None:
+        # an unpinned run has every cpu, whose count would name the machine; runs before `pinned` was kept were
+        # pinned when they were lab runs
+        if meta.get("cpu_affinity") is not None and meta.get("pinned", meta.get("kind") == "lab"):
             server = {cpu for cpus in (meta.get("nginx_cpu_affinity") or {}).values() for cpu in cpus}
             setting.append(f"- measured commands pinned to {thread_count(len(meta['cpu_affinity']))}; the lab's server had {thread_count(len(server))}")
         if meta.get("fetchloom_binary"):
