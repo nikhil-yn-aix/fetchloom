@@ -481,6 +481,106 @@ struct Told {
     page: bool,
 }
 
+/// the largest body read whole before it is written: one [`BATCH`], so it holds no more than a
+/// stream gathers for the writer thread.
+const SMALL_BODY: u64 = BATCH as u64;
+
+/// what [`Net::attempt`] learned of an answer whose body [`Net::whole_small`] reads.
+struct Said {
+    total: u64,
+    told: Told,
+    validators: Validators,
+    answer_at: Instant,
+}
+
+/// how a download's writer is set up before its first byte, whichever path opens it.
+struct Setup {
+    /// the file name the answer gave the bytes.
+    name: Option<String>,
+    /// whether a key of this machine went with the answer's request.
+    keyed: bool,
+}
+
+impl Setup {
+    fn new(told: &Told, carried: bool) -> Setup {
+        Setup {
+            name: told.name.clone(),
+            keyed: carried,
+        }
+    }
+}
+
+/// a writer still to open: where the body starts, and how it is set up.
+struct Opening {
+    partial: Partial,
+    body: Body,
+    setup: Setup,
+}
+
+/// the bytes of small bodies held in memory between their arrival and their write, and the most
+/// held at once, which tests hold to one small body for each download running.
+#[derive(Default)]
+pub(super) struct InMemory {
+    now: AtomicU64,
+    most: AtomicU64,
+}
+
+impl InMemory {
+    #[cfg(test)]
+    fn most(&self) -> u64 {
+        self.most.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn now(&self) -> u64 {
+        self.now.load(Ordering::Relaxed)
+    }
+}
+
+/// what one small body holds of [`InMemory`], all given back once it is dropped.
+struct Holding<'a> {
+    gauge: &'a InMemory,
+    bytes: AtomicU64,
+}
+
+impl<'a> Holding<'a> {
+    fn new(gauge: &'a InMemory) -> Holding<'a> {
+        Holding {
+            gauge,
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn hold(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let now = self.gauge.now.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.gauge.most.fetch_max(now, Ordering::Relaxed);
+    }
+
+    fn give_back(&self, bytes: u64) {
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.gauge.now.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        self.gauge
+            .now
+            .fetch_sub(*self.bytes.get_mut(), Ordering::Relaxed);
+    }
+}
+
+/// how the one blocking hop of a small body ended.
+enum Wrote {
+    /// in the cache.
+    Stored(Stored),
+    /// recorded, for a body that ended short or that is no file.
+    Saved,
+    /// the bytes an earlier run kept are not as recorded.
+    Spoiled,
+}
+
 /// what an answer asks for in place of being read as the file.
 enum Instead {
     /// the link a page points to.
@@ -1461,16 +1561,31 @@ impl Net {
         if offset == 0 {
             self.started(on, total, 0, resumable)?;
         }
-        let Some(mut writer) = open(partial, body).await? else {
+        let setup = Setup::new(&told, carried(&response));
+        if offset == 0
+            && status == StatusCode::OK
+            && !splits
+            && let Some(total) = total.filter(|total| *total <= SMALL_BODY)
+        {
+            let opening = Opening {
+                partial: partial.clone(),
+                body,
+                setup,
+            };
+            let said = Said {
+                total,
+                told,
+                validators,
+                answer_at,
+            };
+            return self
+                .whole_small(from, fetch, opening, response, said, on, &mut state.permits)
+                .await;
+        }
+        let Some(writer) = open(partial, body, setup).await? else {
             on(Event::Spoiled).map_err(Failure::Final)?;
             return Ok(Answer::StartOver);
         };
-        if let Some(name) = &told.name {
-            writer.name(name);
-        }
-        if carried(&response) {
-            writer.keyed();
-        }
         let kept = writer.kept();
         if offset > 0 {
             self.started(on, total, offset + kept, resumable)?;
@@ -1550,6 +1665,150 @@ impl Net {
         })
     }
 
+    /// reads a body small enough to hold whole, then opens, writes, records and puts it in the
+    /// cache on one blocking thread: a hop to open, a writer thread and a hop to finish cost more
+    /// than a few KiB of body. a body slow enough that the stream asks for a record is written
+    /// from then on as it comes, so a killed run keeps it as it keeps any other.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "the answer as attempt holds it, and the slow body's way beside the quick one"
+    )]
+    async fn whole_small(
+        &self,
+        from: &Url,
+        fetch: &Fetch,
+        opening: Opening,
+        mut response: impl Chunks,
+        said: Said,
+        on: Listener<'_>,
+        permits: &mut Option<super::Permits>,
+    ) -> Result<Answer, Failure> {
+        let opening = std::sync::Arc::new(opening);
+        let holding = Holding::new(&self.small_bodies);
+        let capped = bounded(fetch, 0, on);
+        let counting = |event: Event| {
+            let bytes = match event {
+                Event::Bytes(bytes) => bytes,
+                _ => 0,
+            };
+            capped(event)?;
+            holding.hold(bytes);
+            Ok(())
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Handed>(16);
+        let reading = async {
+            let sender = sender;
+            self.read_stream(from, &mut response, &sender, 0, &counting, None)
+                .await
+        };
+        // chunks stay here until the body ends, unless the stream asks for a record: then they go
+        // to the file, and so does all that follows
+        let gathering = async {
+            let (mut chunks, mut start) = (Vec::<Bytes>::new(), Vec::new());
+            let mut writer: Option<PartialWriter> = None;
+            while let Some(handed) = receiver.recv().await {
+                for chunk in &handed.chunks {
+                    let room = LFS_POINTER.len() - start.len();
+                    start.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+                chunks.extend(handed.chunks);
+                if writer.is_none() && !handed.record {
+                    continue;
+                }
+                let waiting = std::mem::take(&mut chunks);
+                let bytes = waiting.iter().map(|chunk| chunk.len() as u64).sum();
+                let (opening, open) = (std::sync::Arc::clone(&opening), writer.take());
+                let wrote = tokio::task::spawn_blocking(move || {
+                    let mut writer = match open {
+                        Some(writer) => writer,
+                        None => open_writer(&opening.partial, &opening.body, &opening.setup)?,
+                    };
+                    write_down(&mut writer, &waiting)?;
+                    Ok::<_, io::Error>(writer)
+                })
+                .await
+                .map_err(io::Error::other)
+                .flatten()?;
+                holding.give_back(bytes);
+                writer = Some(wrote);
+            }
+            Ok::<_, io::Error>((chunks, start, writer))
+        };
+        let (read, gathered) = tokio::join!(reading, gathering);
+        let (chunks, start, writer) = match gathered {
+            Ok(gathered) => gathered,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                on(Event::Spoiled).map_err(Failure::Final)?;
+                return Ok(Answer::StartOver);
+            }
+            Err(err) => return Err(Failure::Final(local(&err))),
+        };
+        drop(permits.take());
+        let arrived = Instant::now();
+        let got = writer.as_ref().map_or(0, PartialWriter::written)
+            + chunks.iter().map(|chunk| chunk.len() as u64).sum::<u64>();
+        let pointer = got < LFS_LARGEST && is_lfs_pointer(&start);
+        let whole = matches!(read, Ok(None)) && got == said.total && !pointer;
+        if whole {
+            self.heard
+                .received(&self.paced(&fetch.from), got, said.answer_at.elapsed());
+            on(Event::Arrived).map_err(Failure::Final)?;
+        }
+        let job = tokio::task::spawn_blocking(move || -> io::Result<Wrote> {
+            let mut writer = match writer {
+                Some(writer) => writer,
+                None => match open_writer(&opening.partial, &opening.body, &opening.setup) {
+                    Ok(writer) => writer,
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        return Ok(Wrote::Spoiled);
+                    }
+                    Err(err) => return Err(err),
+                },
+            };
+            write_down(&mut writer, &chunks)?;
+            if !whole {
+                return Ok(Wrote::Saved);
+            }
+            // stands in for a flush a slow disk makes long
+            #[cfg(debug_assertions)]
+            crate::stop::hold("FETCHLOOM_TEST_HOLD_FLUSH");
+            writer.finish().map(Wrote::Stored)
+        });
+        let wrote = job
+            .await
+            .map_err(|err| Failure::Final(local(&io::Error::other(err))))?
+            .map_err(|err| Failure::Final(local(&err)))?;
+        drop(holding);
+        match wrote {
+            Wrote::Stored(stored) => Ok(Answer::Stored {
+                received: Received { stored, arrived },
+                validators: said.validators,
+                told: said.told,
+                resumed: false,
+            }),
+            Wrote::Spoiled => {
+                on(Event::Spoiled).map_err(Failure::Final)?;
+                Ok(Answer::StartOver)
+            }
+            Wrote::Saved => {
+                read?;
+                if got != said.total {
+                    return Err(failure::transient(format!(
+                        "{} closed the connection after {} of {}",
+                        host(from),
+                        units::size(got),
+                        units::size(said.total)
+                    )));
+                }
+                Err(Failure::Final(lfs_pointer(
+                    &fetch.url,
+                    (self.rules.lfs_help)(&fetch.url),
+                )))
+            }
+        }
+    }
+
     /// tells `on` that the answer's bytes are about to flow, `resumed` of them kept already, and
     /// counts a download that goes on from kept bytes.
     fn started(
@@ -1593,13 +1852,10 @@ impl Net {
             unrecorded: fetch.expect.proves(),
             hashing: self.hashing.clone(),
         };
-        let Some(mut writer) = open(partial, body).await? else {
+        let Some(mut writer) = open(partial, body, Setup::new(&told, carried)).await? else {
             on(Event::Spoiled).map_err(Failure::Final)?;
             return Ok(Answer::StartOver);
         };
-        if carried {
-            writer.keyed();
-        }
         self.started(on, Some(size), size, Resumable::Yes)?;
         self.refuse_pointer(fetch, &mut writer)?;
         on(Event::Arrived).map_err(Failure::Final)?;
@@ -2526,22 +2782,15 @@ fn conditions<'a>(
 
 /// opens the writing end of a download on a blocking thread, since continuing one hashes the kept
 /// bytes again. none when those are not the bytes recorded, so the download starts over.
-async fn open(partial: &Partial, body: Body) -> Result<Option<PartialWriter>, Failure> {
-    let Body {
-        offset,
-        total,
-        validators,
-        md5,
-        keep,
-        unrecorded,
-        hashing,
-    } = body;
+async fn open(
+    partial: &Partial,
+    body: Body,
+    setup: Setup,
+) -> Result<Option<PartialWriter>, Failure> {
     let partial = partial.clone();
-    let opened = tokio::task::spawn_blocking(move || {
-        partial.writer_with(offset, total, validators, md5, (keep, unrecorded), &hashing)
-    })
-    .await
-    .map_err(|err| Failure::Final(local(&io::Error::other(err))))?;
+    let opened = tokio::task::spawn_blocking(move || open_writer(&partial, &body, &setup))
+        .await
+        .map_err(|err| Failure::Final(local(&io::Error::other(err))))?;
     match opened {
         Ok(writer) => Ok(Some(writer)),
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
@@ -2550,6 +2799,38 @@ async fn open(partial: &Partial, body: Body) -> Result<Option<PartialWriter>, Fa
         }
         Err(err) => Err(Failure::Final(local(&err))),
     }
+}
+
+/// opens the writing end of a download where `body` starts and sets it up as `setup` says. every
+/// path that writes an answer's bytes opens its writer here, so none leaves a step out: a whole
+/// body, a small one, bytes kept whole, and the pieces of a split, which write to the first
+/// answer's writer.
+fn open_writer(partial: &Partial, body: &Body, setup: &Setup) -> io::Result<PartialWriter> {
+    let mut writer = partial.writer_with(
+        body.offset,
+        body.total,
+        body.validators.clone(),
+        body.md5,
+        (body.keep, body.unrecorded),
+        &body.hashing,
+    )?;
+    if let Some(name) = &setup.name {
+        writer.name(name);
+    }
+    if setup.keyed {
+        writer.keyed();
+    }
+    Ok(writer)
+}
+
+/// writes `chunks` at the end of what `writer` holds, then records them.
+fn write_down(writer: &mut PartialWriter, chunks: &[Bytes]) -> io::Result<()> {
+    for chunk in chunks {
+        if let Err(err) = writer.write_chunk(writer.written(), chunk) {
+            return Err(writer.failed(err));
+        }
+    }
+    writer.save().map_err(|err| writer.failed(err))
 }
 
 /// a file whose every byte arrived, put into the cache.

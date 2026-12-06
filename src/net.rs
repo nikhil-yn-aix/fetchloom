@@ -323,6 +323,8 @@ pub(crate) struct Net {
     moving: u64,
     /// the most files one dataset may list, which every listing asks through [`Api`].
     most_files: usize,
+    /// what small bodies hold in memory before one blocking hop writes them.
+    small_bodies: download::InMemory,
     work: Arc<Work>,
     stop: Arc<Stop>,
     notify: Notify,
@@ -548,6 +550,7 @@ impl Net {
             first_wait: failure::FIRST_WAIT,
             moving: failure::MOVING,
             most_files: MOST_FILES,
+            small_bodies: download::InMemory::default(),
             split: download::starting(options.split),
             work,
             stop,

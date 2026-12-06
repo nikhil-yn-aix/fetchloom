@@ -935,6 +935,333 @@ fn a_pinned_file_kept_whole_needs_no_request() {
     }
 }
 
+/// a small body is read whole before it touches the disk, so its download opens the partial file
+/// once all of it came, on the one blocking thread that writes and publishes it. the server holds
+/// back the second half until the test has looked for a partial file.
+#[test]
+fn a_small_body_opens_no_partial_file_until_it_has_all_arrived() {
+    let body = pattern(0, 4096);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/f", listener.local_addr().unwrap())).unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let answer = reply("200 OK", &[], &body);
+    let (first, rest) = answer.split_at(answer.len() - body.len() / 2);
+    let (first, rest) = (first.to_vec(), rest.to_vec());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        head(&mut stream);
+        stream.write_all(&first).unwrap();
+        stream.flush().unwrap();
+        released.recv().unwrap();
+        stream.write_all(&rest).unwrap();
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let fetch = Fetch {
+        expect: pin(&body),
+        ..Fetch::new(url.clone())
+    };
+    let parts_while_reading = Mutex::new(None);
+    let release = Mutex::new(Some(release));
+    let on = |event: Event| {
+        if let Event::Bytes(_) = event
+            && let Some(release) = release.lock().unwrap().take()
+        {
+            *parts_while_reading.lock().unwrap() = Some(parts(folder.path()));
+            release.send(()).unwrap();
+        }
+        Ok(())
+    };
+    let fetched = block_on(net(&url).download(&fetch, &cache, &on)).unwrap();
+    server.join().unwrap();
+    assert_eq!(fetched.digest, crate::digest::sha256(&body));
+    assert!(cache.object_path(&fetched.digest).exists());
+    assert_eq!(
+        parts_while_reading.into_inner().unwrap(),
+        Some(0),
+        "no partial file while half the body is on its way"
+    );
+    assert_eq!(
+        parts(folder.path()),
+        0,
+        "the published download leaves none"
+    );
+}
+
+/// the partial files under `root`, at any depth.
+fn parts(root: &std::path::Path) -> usize {
+    let mut count = 0;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "part")
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// a small body is held in memory until it ends, unless its server goes quiet. once the quiet
+/// lasts as long as saves are apart, what came is written and recorded, its writer set up as any
+/// other, so a run killed while it waits keeps those bytes.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_small_body_is_recorded_before_it_ends() {
+    let body = pattern(0, 4096);
+    let url = Url::parse("https://example.org/quiet.bin").unwrap();
+    let mut net = net(&url);
+    net.idle = std::time::Duration::from_secs(30);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let Claim::Owned(partial) = cache.claim(url.as_str()).unwrap() else {
+        panic!("nothing else holds the download");
+    };
+    let opening = Opening {
+        partial: partial.clone(),
+        body: Body {
+            offset: 0,
+            total: Some(4096),
+            validators: Validators::default(),
+            md5: false,
+            keep: false,
+            unrecorded: false,
+            hashing: crate::cache::Hashing::default(),
+        },
+        setup: Setup {
+            name: Some("quiet.bin".to_owned()),
+            keyed: true,
+        },
+    };
+    let said = Said {
+        total: 4096,
+        told: Told::default(),
+        validators: Validators::default(),
+        answer_at: Instant::now(),
+    };
+    let (source, chunks) = tokio::sync::mpsc::channel(16);
+    source
+        .send(Bytes::from(body[..2048].to_vec()))
+        .await
+        .unwrap();
+    let fetch = Fetch::new(url.clone());
+    let (listener, mut permits) = (|_| Ok(()), None);
+    let mut downloading = std::pin::pin!(net.whole_small(
+        &url,
+        &fetch,
+        opening,
+        chunks,
+        said,
+        &listener,
+        &mut permits
+    ));
+    assert!(poll(downloading.as_mut()).is_pending());
+    let moment = std::time::Duration::from_millis(1);
+    tokio::time::advance(SAVE_EVERY.saturating_sub(moment)).await;
+    assert!(poll(downloading.as_mut()).is_pending());
+    assert_eq!(parts(folder.path()), 0, "a moment's quiet writes nothing");
+    assert_eq!(net.small_bodies.now(), 2048);
+    tokio::time::advance(moment).await;
+    let recorded = settled("the quiet body's record", || {
+        assert!(poll(downloading.as_mut()).is_pending());
+        partial.resumable().map(|(received, _)| received)
+    });
+    assert_eq!(recorded, 2048);
+    assert_eq!(partial.named().as_deref(), Some("quiet.bin"));
+    settled("the written bytes given back", || {
+        assert!(poll(downloading.as_mut()).is_pending());
+        (net.small_bodies.now() == 0).then_some(())
+    });
+    source
+        .send(Bytes::from(body[2048..].to_vec()))
+        .await
+        .unwrap();
+    drop(source);
+    let answer = settled("the end of the download", || {
+        match poll(downloading.as_mut()) {
+            std::task::Poll::Ready(answer) => Some(answer),
+            std::task::Poll::Pending => None,
+        }
+    });
+    let Ok(Answer::Stored { received, .. }) = answer else {
+        panic!("the body that came back is stored");
+    };
+    assert_eq!(received.stored.digest, crate::digest::sha256(&body));
+    assert!(cache.is_keyed(&received.stored.digest));
+    assert_eq!(net.small_bodies.now(), 0);
+}
+
+/// what `ready` gives once it gives something, asked again while a blocking thread works, which a
+/// paused clock does not hold. panics naming `what` if it never comes.
+fn settled<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..10_000 {
+        if let Some(value) = ready() {
+            return value;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("{what} never came");
+}
+
+/// small bodies wait in memory only until one blocking hop writes them, so they hold at most one
+/// small body for each download running at once. four downloads of the largest small body each
+/// hold half of it at the same time, and nothing once they are in.
+#[test]
+fn small_bodies_hold_at_most_one_small_body_per_download() {
+    const RUNNING: u64 = 4;
+    let half = SMALL_BODY / 2;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let releasing = released.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let released = releasing.clone();
+            std::thread::spawn(move || {
+                let asked = head(&mut stream);
+                let at: u64 = asked.split(['/', ' ']).nth(2).unwrap().parse().unwrap();
+                let answer = reply("200 OK", &[], &pattern(at, SMALL_BODY));
+                let (first, rest) = answer.split_at(answer.len() - usize::try_from(half).unwrap());
+                stream.write_all(first).unwrap();
+                stream.flush().unwrap();
+                while !released.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let _ = stream.write_all(rest);
+            });
+        }
+    });
+    let options = Options {
+        offline: crate::net::Offline::No,
+        jobs: usize::try_from(RUNNING).unwrap(),
+        credentials: Vec::new(),
+        split: crate::net::Splitting::WhenSlow,
+    };
+    let net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
+    net.typed(&url);
+    let folder = tempfile::tempdir().unwrap();
+    let cache = Cache::open(folder.path().join("cache")).unwrap();
+    let asked: Vec<Fetch> = (0..RUNNING)
+        .map(|at| Fetch {
+            expect: pin(&pattern(at, SMALL_BODY)),
+            ..Fetch::new(url.join(&format!("/{at}")).unwrap())
+        })
+        .collect();
+    let seen = AtomicU64::new(0);
+    let on = |event: Event| {
+        if let Event::Bytes(bytes) = event
+            && seen.fetch_add(bytes, Ordering::SeqCst) + bytes >= RUNNING * half
+        {
+            released.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    };
+    let [first, second, third, fourth] = &asked[..] else {
+        unreachable!();
+    };
+    let came = block_on(async {
+        tokio::join!(
+            net.download(first, &cache, &on),
+            net.download(second, &cache, &on),
+            net.download(third, &cache, &on),
+            net.download(fourth, &cache, &on),
+        )
+    });
+    for (at, fetched) in [came.0, came.1, came.2, came.3].into_iter().enumerate() {
+        let digest = crate::digest::sha256(&pattern(at as u64, SMALL_BODY));
+        assert_eq!(fetched.unwrap().digest, digest);
+    }
+    let most = net.small_bodies.most();
+    assert!(most >= RUNNING * half, "they were held at once: {most}");
+    assert!(most <= RUNNING * SMALL_BODY, "{most}");
+    assert_eq!(net.small_bodies.now(), 0, "all given back");
+}
+
+/// every path that writes an answer's bytes sets its writer up the same way, so a step added to
+/// the setup reaches them all. a key that went with the request marks the object whichever way
+/// its bytes came: a small body, a larger one, bytes an earlier run kept whole, and pieces.
+#[test]
+fn every_writer_path_gets_the_same_setup() {
+    let login = |url: &Url| crate::auth::Credential {
+        host: format!("127.0.0.1:{}", url.port().unwrap()),
+        header: "authorization",
+        value: "Basic bGFiOnB3".to_owned(),
+        every_hop: false,
+        every_port: false,
+    };
+    for path in ["small", "whole", "kept whole", "pieces"] {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let (url, body, ranges) = match path {
+            "small" | "whole" => {
+                let length = if path == "small" {
+                    4096
+                } else {
+                    SMALL_BODY + 1
+                };
+                let body = pattern(0, length);
+                let (url, _) = serve(vec![reply("200 OK", &[], &body)]);
+                (url, body, None)
+            }
+            "kept whole" => {
+                // a part as small as a small body keeps no record once it holds all of it
+                let body = pattern(0, (1 << 20) + 7);
+                let total = body.len();
+                let last = format!("bytes {}-{}/{total}", total - 1, total - 1);
+                let (url, _) = serve(vec![reply(
+                    "206 Partial Content",
+                    &[("Content-Range", &last), ("ETag", "\"v1\"")],
+                    &body[total - 1..],
+                )]);
+                kept_whole(&cache, &url, None, &body, Some(total as u64), false);
+                (url, body, None)
+            }
+            _ => {
+                let total = 1 << 20;
+                let (url, ranges) = held_for_pieces(total);
+                (url, pattern(0, total), Some(ranges))
+            }
+        };
+        let logins = vec![login(&url)];
+        let mut net = if path == "pieces" {
+            let options = Options {
+                offline: crate::net::Offline::No,
+                jobs: 2,
+                credentials: Vec::new(),
+                split: crate::net::Splitting::Always,
+            };
+            let mut net = Net::new(options, Arc::default(), Arc::default(), Arc::new(|_| {}));
+            net.typed(&url);
+            net.split.above = SMALL_BODY;
+            net.split.piece = 64 * 1024;
+            net.split.window = std::time::Duration::from_millis(20);
+            net
+        } else {
+            net(&url)
+        }
+        .finding_credentials(move || logins);
+        net.idle = std::time::Duration::from_secs(10);
+        let fetched =
+            block_on(net.download(&Fetch::new(url.clone()), &cache, &|_| Ok(()))).unwrap();
+        assert_eq!(fetched.digest, crate::digest::sha256(&body), "{path}");
+        assert!(cache.is_keyed(&fetched.digest), "{path}");
+        let moved = if path == "kept whole" {
+            0
+        } else {
+            body.len() as u64
+        };
+        assert_eq!(fetched.moved, moved, "{path}");
+        if let Some(ranges) = ranges {
+            assert!(ranges.load(Ordering::SeqCst) > 0, "{path}");
+        }
+    }
+}
+
 /// a download whose request carried a key of this machine marks its object in the cache before
 /// the object takes its name, and one that carried none marks nothing. bytes a run kept after such
 /// an answer carry the mark in their record to whichever link finishes them, with no request.
@@ -1233,6 +1560,55 @@ fn a_download_that_keeps_moving_keeps_going() {
     assert_eq!(fetched.size, total);
     assert_eq!(fetched.digest, crate::digest::sha256(&pattern(0, total)));
     assert_eq!(asked.load(Ordering::SeqCst), 52);
+}
+
+/// serves the file of `total` bytes [`pattern`] makes, and any range of it, as [`ranged`] does,
+/// but holds its whole answer after the first 64 KiB until a range was asked for, so a download
+/// ends only once it came in pieces. counts the ranges asked for.
+fn held_for_pieces(total: u64) -> (Url, Arc<AtomicU64>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/big.bin",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let ranges = Arc::new(AtomicU64::new(0));
+    let counted = ranges.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let ranges = counted.clone();
+            std::thread::spawn(move || {
+                let head = head(&mut stream).to_ascii_lowercase();
+                let range = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                    .and_then(|range| range.trim().split_once('-'))
+                    .map(|(start, end)| (start.parse::<u64>().unwrap(), end.parse::<u64>().ok()));
+                let Some((start, end)) = range else {
+                    let sent = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n\r\n"
+                    );
+                    let body = pattern(0, total);
+                    let _ = stream.write_all(sent.as_bytes());
+                    let _ = stream.write_all(&body[..64 * 1024]);
+                    while ranges.load(Ordering::SeqCst) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    let _ = stream.write_all(&body[64 * 1024..]);
+                    return;
+                };
+                let last = end.unwrap_or(total - 1);
+                let sent = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{last}/{total}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                    last + 1 - start
+                );
+                let _ = stream.write_all(sent.as_bytes());
+                let _ = stream.write_all(&pattern(start, last + 1 - start));
+                ranges.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (url, ranges)
 }
 
 /// the `Range` of every request [`ranged`] took: `bytes=500-` as `(500, None)`, `bytes=500-999`

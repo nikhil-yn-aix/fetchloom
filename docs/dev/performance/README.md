@@ -33,6 +33,8 @@ Each entry gives its reason and its cost. The measured gains come from the 0.1.0
 
 **No closing resume record for a small download.** A download of 1 MiB or less from its first byte skips it. *Why:* it finishes before the record would help. *Cost:* it still checkpoints if it turns out slow. <!-- number from the benchmark -->
 
+**A small body in one hop.** A body of `SMALL_BODY` (256 KiB) or less, sent whole from its first byte to a download that doesn't split, is read into memory. Then `Net::whole_small` opens, writes, records and finishes the partial in one blocking call, in place of a hop to open it, a writer thread and a hop to finish it. *Why:* for a few KiB those hops cost more than the body. On a musl release build, 10,000 files of 4 KiB over local nginx TLS to an ext4 RAM disk (4 pinned CPUs, a loaded shared machine, 12 interleaved pairs) took 0.82x the wall time and 0.89x the CPU, with futex calls per file down from 13.2 to 5.0. 1,000 files of 100 KiB took 0.87x the wall time and 0.91x the CPU. *Cost:* memory, at most 256 KiB for each download running at once, which a test holds it to. A body still arriving after a second is written and checkpointed as it comes, like any other.
+
 **Spread files over 16 folders.** Partial downloads, URL records and archive staging each use 16 sub-folders by hash digit. *Why:* files made at once in one folder wait on its lock. *Cost:* a longer path to walk. <!-- number from the benchmark -->
 
 ## Bytes to disk

@@ -48,7 +48,7 @@ A host that refuses a connection *has* answered, and one host down while others 
 
 ## Resume
 
-A download writes into `partial/` and saves its progress about once a second (`SAVE_EVERY`): the bytes, a hash of the prefix, and what the server said about the file. A killed run loses about a second.
+A download writes into `partial/` and saves its progress about once a second (`SAVE_EVERY`): the bytes, a hash of the prefix, and what the server said about the file. A killed run loses about a second. A small body (`SMALL_BODY`, 256 KiB or less from the first byte) is held in memory and written once it ends. If it's still arriving a second after its first bytes, or its server goes quiet for a second, it's written and saved like any other, so the same holds.
 
 To continue, fetchloom needs *proof that the rest is the same file*, or it would join two versions into one corrupt file. Proof is a pinned SHA-256, a stated MD5, or a validator the server gave (`ETag`, or `Last-Modified` with a date old enough to trust), sent back as `If-Range`. `starting_offset` joins a `206` answer only if its validators and `Content-Range` total match what was kept, and `confirmed` handles the edge cases (the file was complete when the run died; the server ignored the range and sent everything).
 
