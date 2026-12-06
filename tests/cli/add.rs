@@ -1254,7 +1254,10 @@ fn yes_at_a_terminal_opens_no_picker() -> Result {
         };
         assert!(!screen.contains("which one?"), "{args:?}: {screen}");
         assert_eq!(code, Some(10), "{args:?}: {screen}");
-        assert!(screen.contains("will not guess which dataset you mean"), "{args:?}: {screen}");
+        assert!(
+            screen.contains("will not guess which dataset you mean"),
+            "{args:?}: {screen}"
+        );
     }
     Ok(())
 }
