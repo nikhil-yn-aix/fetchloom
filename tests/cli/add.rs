@@ -1239,6 +1239,26 @@ fn a_first_add_cancelled_at_a_terminal_leaves_nothing() -> Result {
     Ok(())
 }
 
+/// `--yes` never chooses a dataset, at a terminal as in a script: words refuse with the matches
+/// listed rather than open the list to pick from.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn yes_at_a_terminal_opens_no_picker() -> Result {
+    for args in [&["add", "-y", "iris"][..], &["get", "--yes", "iris"]] {
+        let sandbox = Sandbox::new()?;
+        let mut command = sandbox.command(args);
+        let _catalogs = searched(&mut command, 1)?;
+        let Some((code, screen)) = crate::support::typed(&sandbox.work(), &command, "", "", "q")?
+        else {
+            return Ok(());
+        };
+        assert!(!screen.contains("which one?"), "{args:?}: {screen}");
+        assert_eq!(code, Some(10), "{args:?}: {screen}");
+        assert!(screen.contains("will not guess which dataset you mean"), "{args:?}: {screen}");
+    }
+    Ok(())
+}
+
 /// an `--as` name no dataset can have is refused before any search, and a link given there in
 /// place of the name is answered with the line the other way round.
 #[test]

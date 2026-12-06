@@ -279,10 +279,15 @@ pub(super) async fn pick(
     } else {
         String::new()
     };
-    let chosen = context
-        .output
-        .choose("which one?", &rows, &footer)
-        .map_err(|error| error.cancelling("the choice of a dataset, so nothing changed"))?;
+    // --yes answers questions, and choosing a dataset for someone is not one it may answer
+    let chosen = if context.yes {
+        None
+    } else {
+        context
+            .output
+            .choose("which one?", &rows, &footer)
+            .map_err(|error| error.cancelling("the choice of a dataset, so nothing changed"))?
+    };
     if let Some(index) = chosen {
         let reference = report.candidates[index].reference.to_string();
         context.output.step("Chose", &reference);
