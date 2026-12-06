@@ -516,3 +516,65 @@ impl<R: Read> Read for Filled<'_, R> {
 
 #[cfg(test)]
 mod tests;
+
+/// the cache's way to take a file out of a zip of only it, within `limits`.
+pub(crate) struct Zips {
+    pub(crate) limits: Limits,
+}
+
+impl crate::cache::SoleFiles for Zips {
+    fn sole<'z>(
+        &'z self,
+        file: &'z File,
+        len: u64,
+        path: &str,
+    ) -> Result<Option<Box<dyn crate::cache::SoleFile + 'z>>, crate::cache::Refused> {
+        Ok(sole_entry(file, len, path).map_err(refused)?.map(
+            |entry| -> Box<dyn crate::cache::SoleFile + 'z> {
+                Box::new(Found {
+                    zips: self,
+                    file,
+                    len,
+                    entry,
+                })
+            },
+        ))
+    }
+}
+
+struct Found<'z> {
+    zips: &'z Zips,
+    file: &'z File,
+    len: u64,
+    entry: Entry,
+}
+
+impl crate::cache::SoleFile for Found<'_> {
+    fn size(&self) -> u64 {
+        self.entry.size
+    }
+
+    fn write(
+        &self,
+        cache: &Cache,
+        watch: &dyn Fn(u64) -> bool,
+        to: &mut dyn Write,
+    ) -> Result<(), crate::cache::Refused> {
+        take_out(
+            cache,
+            (self.file, self.len),
+            &self.entry,
+            &self.zips.limits,
+            watch,
+            to,
+        )
+        .map_err(refused)
+    }
+}
+
+fn refused(failed: Failed) -> crate::cache::Refused {
+    match failed {
+        Failed::Damaged(error) => crate::cache::Refused::Damaged(error),
+        Failed::Ended(error) => crate::cache::Refused::Ended(error),
+    }
+}

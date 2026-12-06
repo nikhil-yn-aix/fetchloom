@@ -566,7 +566,9 @@ impl Setup {
                 path: path.clone(),
                 sha256: binding.sha256,
                 size: binding.size,
-                limits: net.archive_limits,
+                zips: std::sync::Arc::new(crate::archive::Zips {
+                    limits: net.archive_limits,
+                }),
                 stop: std::sync::Arc::clone(&net.stop),
             }),
         }

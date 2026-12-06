@@ -730,10 +730,36 @@ pub(crate) struct Unzip {
     /// the SHA-256 and the size the file must have, as the download's expectations bind them.
     pub(crate) sha256: Option<Sha256>,
     pub(crate) size: Option<u64>,
-    /// what the zip may unpack to, which only the settings give.
-    pub(crate) limits: crate::archive::Limits,
+    /// what knows zips and takes the file out within the settings' limits.
+    pub(crate) zips: Arc<dyn SoleFiles>,
     /// the run's stop, which ends the taking out.
     pub(crate) stop: Arc<crate::stop::Stop>,
+}
+
+/// what finds the one file a zip holds and writes it out, which the archive module gives, so the
+/// cache leaves zips to it.
+pub(crate) trait SoleFiles: Send + Sync {
+    /// the file `path` names in the `len` bytes of `file`, when they are a zip of only it; none when
+    /// they are not such a zip.
+    fn sole<'z>(
+        &'z self,
+        file: &'z File,
+        len: u64,
+        path: &str,
+    ) -> Result<Option<Box<dyn SoleFile + 'z>>, Refused>;
+}
+
+/// one file found in a zip of only it.
+pub(crate) trait SoleFile {
+    /// the size it unpacks to, as the zip states it.
+    fn size(&self) -> u64;
+    /// writes it to `to`, ended by `watch` and the settings' limits.
+    fn write(
+        &self,
+        cache: &Cache,
+        watch: &dyn Fn(u64) -> bool,
+        to: &mut dyn Write,
+    ) -> Result<(), Refused>;
 }
 
 /// why the bytes of a download that may come as a zip of its file were not kept. none of them is.
@@ -780,15 +806,6 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
-
-impl From<crate::archive::Failed> for Refused {
-    fn from(failed: crate::archive::Failed) -> Refused {
-        match failed {
-            crate::archive::Failed::Damaged(error) => Refused::Damaged(error),
-            crate::archive::Failed::Ended(error) => Refused::Ended(error),
-        }
-    }
-}
 
 impl PartialWriter {
     /// takes the file `unzip` names out of the bytes once they are in, when they are a zip of only
@@ -1208,7 +1225,7 @@ fn unzipped(
     unzip: &Unzip,
     keyed: bool,
 ) -> Result<Option<Stored>, Refused> {
-    let entry = match crate::archive::sole_entry(file, len, &unzip.path)? {
+    let entry = match unzip.zips.sole(file, len, &unzip.path)? {
         Some(entry) => entry,
         // a pin that did not match them, or a size they do not have, refuses the bytes as they came
         None if unzip.sha256.is_some() || unzip.size.is_some_and(|size| size != len) => {
@@ -1219,10 +1236,10 @@ fn unzipped(
         }
         None => return Ok(None),
     };
-    if unzip.size.is_some_and(|size| size != entry.size) {
+    if unzip.size.is_some_and(|size| size != entry.size()) {
         return Err(Refused::Other {
             digest: None,
-            size: entry.size,
+            size: entry.size(),
         });
     }
     let ended =
@@ -1231,7 +1248,7 @@ fn unzipped(
     let watch = |_: u64| unzip.stop.is_asked();
     {
         let mut out = Advancing::new(&mut object);
-        crate::archive::take_out(cache, (file, len), &entry, &unzip.limits, &watch, &mut out)?;
+        entry.write(cache, &watch, &mut out)?;
     }
     // flushed before it takes its name, so a power cut never leaves it there with bytes missing
     let sealed = object.seal(true).map_err(ended)?;
