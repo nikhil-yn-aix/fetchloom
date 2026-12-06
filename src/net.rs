@@ -268,6 +268,8 @@ pub(crate) struct Net {
     sites: site::Sites,
     /// how each download hashes its bytes, which the run's settings give.
     hashing: crate::cache::Hashing,
+    /// what a file its server sends zipped may unpack to, which only the settings give.
+    archive_limits: crate::archive::Limits,
     /// what the sources say about requests to their hosts.
     rules: Rules,
     /// which requests to S3 buckets go signed, and with which keys.
@@ -525,6 +527,7 @@ impl Net {
             credentials: Arc::new(LazyLock::new(Box::new(move || keys(given)))),
             sites: site::Sites::default(),
             hashing: crate::cache::Hashing::default(),
+            archive_limits: crate::archive::Limits::default(),
             rules: Rules::default(),
             signing: s3::Signing::default(),
             google: Google::default(),
@@ -627,6 +630,13 @@ impl Net {
     /// hashes each download as `hashing` says, the run's batches and checksum processors.
     pub(crate) fn with_hashing(mut self, hashing: crate::cache::Hashing) -> Net {
         self.hashing = hashing;
+        self
+    }
+
+    /// takes a file its server sends zipped out of the zip within `limits`, the settings' archive
+    /// limits.
+    pub(crate) fn with_archive_limits(mut self, limits: crate::archive::Limits) -> Net {
+        self.archive_limits = limits;
         self
     }
 

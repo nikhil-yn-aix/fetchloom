@@ -61,6 +61,16 @@ Some sites store one archive as `big.tar.gz.000`, `.001`, and so on. `parts::spl
 
 A dataset of `shard-0000.tar` ... `shard-2999.tar` unpacks to a file per sample, and each takes an inode that a cluster's quota counts. `shards` spots such a set and hints `--no-extract` *before* anything downloads, while the choice is still free. `members` tables in `data.toml` can name a glob such as `"shard-*.tar"` to keep some files from every shard; a filter never changes a pin, since every archive unpacks whole.
 
+## A file sent zipped
+
+Kaggle sends a large dataset file as a zip of only that file ([Network](network.md#a-file-sent-zipped)). `src/archive/sole.rs` takes it out, and checks the whole zip before anything comes out:
+
+- The central directory lists exactly one entry, named as the file is (its path in the dataset, or its last part).
+- The local header agrees with it on the name, flags, method, CRC-32 and sizes, the zip64 ones included, and the file's bytes start the zip and end where the directory starts. A zip with a data descriptor is checked against the descriptor.
+- Only stored and deflated entries come out, and never an encrypted one.
+
+The file then goes through the same `Guard` as any archive (`Unpacking::Zipped`): the archive limits from the settings, the room the cache's disk had free counting the zip beside the file, and a stop. A size Kaggle lists only plans the download; a pinned size must be the one the zip states, which caps the file exactly. The CRC-32 and the exact size are checked as the bytes come out, and the pin once they're in.
+
 ## Where the speed comes from
 
 Each archive has its own writer threads, so hashing and writing members overlap with decoding the next. [Performance](performance/README.md#archives) lists the details and their costs.

@@ -64,6 +64,18 @@ impl Net {
     ///
     /// only a stop, `Interrupted`; every other end is a [`Probed`].
     pub(crate) async fn peek(&self, fetch: &Fetch, most: usize) -> Result<Probed, Error> {
+        // a zip of the file would state the zip's size, so the file is asked for as it is
+        let whole;
+        let fetch = if fetch.member.is_some() {
+            whole = Fetch {
+                from: fetch.url.clone(),
+                member: None,
+                ..fetch.clone()
+            };
+            &whole
+        } else {
+            fetch
+        };
         let span = tracing::debug_span!("probe", url = %Shown(&fetch.url));
         let probed = tracing::Instrument::instrument(self.first_byte(fetch, most), span).await?;
         let refused = matches!(&probed, Probed::Answered { error, .. } if unreadable(error));

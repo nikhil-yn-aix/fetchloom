@@ -1,0 +1,111 @@
+use std::io::Write;
+
+use super::*;
+
+/// a zip of `bytes` named `name`, laid out byte for byte as kaggle's zip of a large csv is: both
+/// headers give the sizes as zip64 fields, and the end record is the plain one.
+fn as_kaggle_zips(name: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut deflater =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    deflater.write_all(bytes).unwrap();
+    let packed = deflater.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    let sizes = [
+        (bytes.len() as u64).to_le_bytes(),
+        (packed.len() as u64).to_le_bytes(),
+    ]
+    .concat();
+    let extra = [&1_u16.to_le_bytes()[..], &16_u16.to_le_bytes(), &sizes].concat();
+    let name_len = u16::try_from(name.len()).unwrap().to_le_bytes();
+    let extra_len = u16::try_from(extra.len()).unwrap().to_le_bytes();
+    let mut zip = Vec::new();
+    zip.extend_from_slice(b"PK\x03\x04\x2d\x00\x00\x00\x08\x00\x93\x90\x34\x4f");
+    zip.extend_from_slice(&crc.sum().to_le_bytes());
+    zip.extend_from_slice(&[0xff; 8]);
+    zip.extend_from_slice(&name_len);
+    zip.extend_from_slice(&extra_len);
+    zip.extend_from_slice(name.as_bytes());
+    zip.extend_from_slice(&extra);
+    zip.extend_from_slice(&packed);
+    let central = u32::try_from(zip.len()).unwrap();
+    zip.extend_from_slice(b"PK\x01\x02\x33\x00\x2d\x00\x00\x00\x08\x00\x93\x90\x34\x4f");
+    zip.extend_from_slice(&crc.sum().to_le_bytes());
+    zip.extend_from_slice(&[0xff; 8]);
+    zip.extend_from_slice(&name_len);
+    zip.extend_from_slice(&extra_len);
+    zip.extend_from_slice(&[0; 14]);
+    zip.extend_from_slice(name.as_bytes());
+    zip.extend_from_slice(&extra);
+    let listed = u32::try_from(zip.len()).unwrap() - central;
+    zip.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00");
+    zip.extend_from_slice(&listed.to_le_bytes());
+    zip.extend_from_slice(&central.to_le_bytes());
+    zip.extend_from_slice(&[0; 2]);
+    zip
+}
+
+fn file_of(bytes: &[u8]) -> (tempfile::TempDir, File) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("zip");
+    std::fs::write(&path, bytes).unwrap();
+    let file = File::open(&path).unwrap();
+    (folder, file)
+}
+
+/// kaggle's zip of a large file is read as the zip of that file, with its zip64 sizes, and the
+/// file comes out as it went in.
+#[test]
+fn a_zip_shaped_as_kaggle_sends_it_is_read() {
+    let csv = b"id,points\n1,87\n2,90\n".repeat(500);
+    let zip = as_kaggle_zips("winemag.csv", &csv);
+    let (_folder, file) = file_of(&zip);
+    let entry = sole_entry(&file, zip.len() as u64, "reviews/winemag.csv")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (entry.name.as_str(), entry.size),
+        ("winemag.csv", csv.len() as u64)
+    );
+    let (_cache_folder, cache) = crate::cache::tests::cache();
+    let mut out = Vec::new();
+    let never = |_: u64| false;
+    take_out(
+        &cache,
+        (&file, zip.len() as u64),
+        &entry,
+        &Limits::default(),
+        &never,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, csv);
+    assert!(
+        sole_entry(&file, zip.len() as u64, "other.csv")
+            .unwrap()
+            .is_none(),
+        "a zip of another file is no zip of this one"
+    );
+}
+
+/// a stop asked while the file comes out ends it there.
+#[test]
+fn a_stop_ends_the_taking_out() {
+    let csv = b"id,points\n1,87\n2,90\n".repeat(500);
+    let zip = as_kaggle_zips("winemag.csv", &csv);
+    let (_folder, file) = file_of(&zip);
+    let entry = sole_entry(&file, zip.len() as u64, "winemag.csv")
+        .unwrap()
+        .unwrap();
+    let (_cache_folder, cache) = crate::cache::tests::cache();
+    let stopped = |_: u64| true;
+    let failed = take_out(
+        &cache,
+        (&file, zip.len() as u64),
+        &entry,
+        &Limits::default(),
+        &stopped,
+        &mut Vec::new(),
+    );
+    assert!(matches!(failed, Err(Failed::Ended(error)) if error.kind == Kind::Interrupted));
+}

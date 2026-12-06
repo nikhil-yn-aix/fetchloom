@@ -84,19 +84,20 @@ impl From<Duration> for Took {
     }
 }
 
-/// what downloads brought, as `79.6 MiB in 3.2 s · 17.7 MiB/s · 23.0 MiB from an earlier run`. the
-/// rate counts only bytes this run moved, until the last arrived, so a resume or a slow disk never
-/// skews it. a disk that kept the files a second or more after is named, with the whole time.
+/// what downloads brought, as `79.6 MiB in 3.2 s · 17.7 MiB/s · 23.0 MiB from an earlier run`, from
+/// each file's size, the bytes this run moved for it and those an earlier run kept. the rate counts
+/// only bytes this run moved, until the last arrived, so a resume or a slow disk never skews it. a
+/// disk that kept the files a second or more after is named, with the whole time.
 pub(crate) fn downloaded(
-    files: impl IntoIterator<Item = (u64, u64)>,
+    files: impl IntoIterator<Item = (u64, u64, u64)>,
     took: impl Into<Took>,
 ) -> String {
     let Took { arrived, all } = took.into();
     let (mut total, mut moved, mut earlier) = (0_u64, 0_u64, 0_u64);
-    for (file, moved_for_it) in files {
+    for (file, moved_for_it, kept) in files {
         total = total.saturating_add(file);
         moved = moved.saturating_add(moved_for_it);
-        earlier = earlier.saturating_add(file.saturating_sub(moved_for_it));
+        earlier = earlier.saturating_add(kept);
     }
     let disk = all.saturating_sub(arrived);
     let mut text = if disk >= Duration::from_secs(1) {
@@ -645,17 +646,17 @@ mod tests {
     fn a_download_rates_only_the_bytes_this_run_moved() {
         const MIB: u64 = 1024 * 1024;
         assert_eq!(
-            downloaded([(80 * MIB, 80 * MIB)], Duration::from_secs(2)),
+            downloaded([(80 * MIB, 80 * MIB, 0)], Duration::from_secs(2)),
             "80.0 MiB in 2.0 s · 40.0 MiB/s"
         );
         assert_eq!(
-            downloaded([(80 * MIB, 80 * MIB)], Duration::from_millis(803)),
+            downloaded([(80 * MIB, 80 * MIB, 0)], Duration::from_millis(803)),
             "80.0 MiB in 803 ms",
             "below a second a rate would only be noise"
         );
         assert_eq!(
             downloaded(
-                [(40 * MIB, 10 * MIB), (40 * MIB, 40 * MIB)],
+                [(40 * MIB, 10 * MIB, 30 * MIB), (40 * MIB, 40 * MIB, 0)],
                 Duration::from_secs(2)
             ),
             "80.0 MiB in 2.0 s · 25.0 MiB/s · 30.0 MiB from an earlier run",
@@ -663,7 +664,7 @@ mod tests {
         );
         assert_eq!(
             downloaded(
-                [(40 * MIB, 10 * MIB), (40 * MIB, 60 * MIB)],
+                [(40 * MIB, 10 * MIB, 30 * MIB), (40 * MIB, 60 * MIB, 0)],
                 Duration::from_secs(2)
             ),
             "80.0 MiB in 2.0 s · 35.0 MiB/s · 30.0 MiB from an earlier run",
@@ -680,15 +681,15 @@ mod tests {
             all: Duration::from_millis(all),
         };
         assert_eq!(
-            downloaded([(1024 * MIB, 1024 * MIB)], took(17_900, 30_200)),
+            downloaded([(1024 * MIB, 1024 * MIB, 0)], took(17_900, 30_200)),
             "1.0 GiB in 30.2 s, 12.3 s of it waiting for the disk · 57.2 MiB/s"
         );
         assert_eq!(
-            downloaded([(20 * MIB, 20 * MIB)], took(22, 14_800)),
+            downloaded([(20 * MIB, 20 * MIB, 0)], took(22, 14_800)),
             "20.0 MiB in 14.8 s, 14.8 s of it waiting for the disk"
         );
         assert_eq!(
-            downloaded([(80 * MIB, 80 * MIB)], took(2_000, 2_600)),
+            downloaded([(80 * MIB, 80 * MIB, 0)], took(2_000, 2_600)),
             "80.0 MiB in 2.0 s · 40.0 MiB/s",
             "a flush under a second is no wait worth a word"
         );

@@ -183,7 +183,8 @@ impl Dataset {
         url.path_segments_mut()
             .map_err(|()| unusable(self, "the download URL has no path"))?
             .push(&file.name);
-        // without raw, kaggle sends a large file zipped
+        // without raw, kaggle sends a large file zipped. data.lock keeps this link, and the
+        // download asks for the zip through [`zipped`]
         url.query_pairs_mut()
             .append_pair("datasetVersionNumber", version)
             .append_pair("raw", "true");
@@ -259,6 +260,36 @@ impl Dataset {
                 self.page()
             ))
     }
+}
+
+/// the link that asks kaggle for a dataset file as it stores it, zipped when the file is large, and
+/// the file's path in the dataset, for a link that asks for the file whole with `raw=true`. a large
+/// text file's zip is about a third of it; a small file comes whole either way.
+pub(in crate::source) fn zipped(url: &Url) -> Option<(Url, String)> {
+    if url.scheme() != "https"
+        || url.host_str() != Some(HOST)
+        || !url.path().starts_with("/v1/datasets/download/")
+    {
+        return None;
+    }
+    let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    if !pairs
+        .iter()
+        .any(|(key, value)| key == "raw" && value == "true")
+    {
+        return None;
+    }
+    let last = url.path_segments()?.next_back()?;
+    let path = percent_encoding::percent_decode_str(last)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+    let mut zipped = url.clone();
+    zipped
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(pairs.iter().filter(|(key, _)| key != "raw"));
+    Some((zipped, path))
 }
 
 #[cfg(test)]
@@ -606,5 +637,32 @@ mod tests {
                 .any(|file| file.path == "Iris.csv" && file.size == Some(5107))
         );
         assert_eq!(asked(&work), 2);
+    }
+
+    /// a dataset file is asked for as kaggle stores it, a third of a large csv once zipped, and
+    /// taken out by its path, while data.lock keeps the link that asks for it whole.
+    #[test]
+    fn a_dataset_file_downloads_zipped_from_the_link_data_lock_keeps() {
+        let whole = Url::parse(&format!(
+            "{API}/download/nih-chest-xrays/sample/sample%2Fimages%2Fx.png?datasetVersionNumber=4&raw=true"
+        ))
+        .unwrap();
+        let plan = crate::source::fetch_plan(&whole);
+        assert_eq!(plan.url, whole);
+        assert_eq!(
+            plan.from.as_str(),
+            format!(
+                "{API}/download/nih-chest-xrays/sample/sample%2Fimages%2Fx.png?datasetVersionNumber=4"
+            )
+        );
+        assert_eq!(plan.member.as_deref(), Some("sample/images/x.png"));
+        let competition =
+            Url::parse("https://api.kaggle.com/v1/competitions/data/download/titanic/train.csv")
+                .unwrap();
+        let plan = crate::source::fetch_plan(&competition);
+        assert_eq!((plan.from, plan.member), (competition, None));
+        let elsewhere =
+            Url::parse("https://example.org/v1/datasets/download/a/b/c.csv?raw=true").unwrap();
+        assert_eq!(crate::source::fetch_plan(&elsewhere).member, None);
     }
 }

@@ -597,6 +597,7 @@ impl Net {
             named: fetch.named,
             label: fetch.label.clone(),
             claimed: fetch.claimed.clone(),
+            member: None,
         };
         let mut fetched = self.claim_and_download(&private, cache, None, on).await?;
         if fetched.name.is_none() && !name.is_empty() {

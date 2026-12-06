@@ -17,8 +17,8 @@ use super::headers::{self, NoVersion, if_range};
 use super::unkeyed::{First, Turn};
 use super::{Net, Splitting, host};
 use crate::cache::{
-    Cache, Claim, Partial, PartialWriter, SAVE_EVERY, Stored, UrlRecord, Validators,
-    decompressed_key,
+    Cache, Claim, Partial, PartialWriter, Refused, SAVE_EVERY, Stored, Unzip, UrlRecord,
+    Validators, decompressed_key,
 };
 use crate::digest::{Md5, Sha256};
 use crate::error::{Error, Kind};
@@ -146,6 +146,9 @@ pub(crate) struct Fetch {
     /// the claim on this link's download that the caller holds. the download goes by it instead
     /// of claiming again, and the caller keeps it past the download, until the file is in place.
     pub(crate) claimed: Option<Partial>,
+    /// the file's path in its dataset, when `from` may send it as a zip of only that file, as
+    /// kaggle sends a large dataset file. the file taken out of the zip is what `expect` checks.
+    pub(crate) member: Option<String>,
 }
 
 impl Fetch {
@@ -174,6 +177,7 @@ impl Fetch {
             digest,
             size,
             moved: 0,
+            kept: 0,
             name: None,
             origin: Origin::Cache,
             version,
@@ -204,6 +208,7 @@ impl Fetch {
             named: false,
             label: None,
             claimed: None,
+            member: None,
         }
     }
 
@@ -228,6 +233,31 @@ impl Fetch {
             size: self.expect.size.filter(|_| self.listed == Listed::No),
             ..self.expect
         }
+    }
+
+    /// what the expectations say of the bytes a server sends: nothing when it may send a zip of
+    /// the file, which they do not describe.
+    fn sent(&self) -> Expect {
+        if self.member.is_some() {
+            return Expect::default();
+        }
+        self.expect
+    }
+
+    /// the size the bytes a server sends must have, which a zip of the file does not.
+    fn sent_size(&self) -> Option<u64> {
+        self.binding().size.filter(|_| self.member.is_none())
+    }
+
+    /// the most bytes a server may send: the size they must have, or for a zip of the file, the
+    /// file's size with room for what deflate adds to bytes it cannot shrink and for the zip's
+    /// headers.
+    fn sent_most(&self) -> Option<u64> {
+        let size = self.binding().size?;
+        if self.member.is_none() {
+            return Some(size);
+        }
+        Some(size.saturating_add(size / 1024).saturating_add(256 << 10))
     }
 }
 
@@ -382,7 +412,10 @@ pub(crate) struct Fetched {
     pub(crate) size: u64,
     /// the bytes this run received for the file: less than `size` when an earlier run's bytes
     /// were kept, more when a try started over, none when the cache or the server's 304 answered.
+    /// a file its server sent zipped counts the zip's bytes.
     pub(crate) moved: u64,
+    /// the bytes an earlier run kept that this run went on from, as they were sent.
+    pub(crate) kept: u64,
     /// the file name the server gave, when it gave one.
     pub(crate) name: Option<String>,
     pub(crate) origin: Origin,
@@ -456,6 +489,25 @@ impl Fetched {
     }
 }
 
+#[cfg(test)]
+impl Fetched {
+    /// the file `stored` holds, as a download that brought all of it this run.
+    pub(crate) fn all_of(stored: &Stored) -> Fetched {
+        Fetched {
+            digest: stored.digest,
+            size: stored.size,
+            moved: stored.size,
+            kept: 0,
+            name: None,
+            origin: Origin::Network,
+            version: None,
+            began: None,
+            arrived: None,
+            asked: Duration::ZERO,
+        }
+    }
+}
+
 enum Answer {
     NotModified,
     Stored {
@@ -499,13 +551,24 @@ struct Setup {
     name: Option<String>,
     /// whether a key of this machine went with the answer's request.
     keyed: bool,
+    /// the file to take out of the bytes once they are in, when its server may send a zip of it:
+    /// its path, the SHA-256 and size it must have, and the settings' archive limits.
+    unzip: Option<Unzip>,
 }
 
 impl Setup {
-    fn new(told: &Told, carried: bool) -> Setup {
+    fn new(net: &Net, fetch: &Fetch, told: &Told, carried: bool) -> Setup {
+        let binding = fetch.binding();
         Setup {
             name: told.name.clone(),
             keyed: carried,
+            unzip: fetch.member.as_ref().map(|path| Unzip {
+                path: path.clone(),
+                sha256: binding.sha256,
+                size: binding.size,
+                limits: net.archive_limits,
+                stop: std::sync::Arc::clone(&net.stop),
+            }),
         }
     }
 }
@@ -573,8 +636,8 @@ impl Drop for Holding<'_> {
 
 /// how the one blocking hop of a small body ended.
 enum Wrote {
-    /// in the cache.
-    Stored(Stored),
+    /// in the cache, or refused once it was in, as a zip whose file does not take out.
+    Stored(Result<Stored, Refused>),
     /// recorded, for a body that ended short or that is no file.
     Saved,
     /// the bytes an earlier run kept are not as recorded.
@@ -809,23 +872,28 @@ struct Reach {
     held: AtomicU64,
     furthest: AtomicU64,
     moved: AtomicU64,
+    /// the bytes an earlier run kept that the download still goes on from.
+    earlier: AtomicU64,
 }
 
 impl Reach {
     fn hear(&self, event: &Event) {
         match event {
-            Event::Started { resumed, .. } => self.held.store(*resumed, Ordering::Relaxed),
+            Event::Started { resumed, .. } => {
+                self.held.store(*resumed, Ordering::Relaxed);
+                self.earlier.fetch_min(*resumed, Ordering::Relaxed);
+            }
             Event::Bytes(bytes) => {
                 self.held.fetch_add(*bytes, Ordering::Relaxed);
                 self.moved.fetch_add(*bytes, Ordering::Relaxed);
             }
+            Event::Kept { bytes, .. } => self.earlier.store(*bytes, Ordering::Relaxed),
+            Event::Spoiled | Event::Restart(_) | Event::Moved => {
+                self.earlier.store(0, Ordering::Relaxed);
+            }
             Event::Waiting
             | Event::Begun
             | Event::Lockless
-            | Event::Spoiled
-            | Event::Restart(_)
-            | Event::Moved
-            | Event::Kept { .. }
             | Event::WebPage { .. }
             | Event::Named(_)
             | Event::Encoded(_)
@@ -1171,7 +1239,12 @@ impl Net {
         on: Listener<'_>,
         sent: Option<Sent>,
     ) -> Result<Fetched, Error> {
-        let mut whole = kept_before(fetch, partial, on)?;
+        let reach = Reach::default();
+        let watched = |event: Event| {
+            reach.hear(&event);
+            on(event)
+        };
+        let mut whole = kept_before(fetch, partial, &watched)?;
         let has_copy = known.is_some();
         // an answer asked for before the claim asked from the first byte, so it is the first try's
         // only when no earlier run kept the whole file
@@ -1195,11 +1268,6 @@ impl Net {
         };
         let began = Instant::now();
         let mut retry = Retry::downloading(self, fetch, on);
-        let reach = Reach::default();
-        let watched = |event: Event| {
-            reach.hear(&event);
-            on(event)
-        };
         loop {
             let answer = if let Some(kept) = whole.take() {
                 let told = Told {
@@ -1258,15 +1326,22 @@ impl Net {
                     told,
                     resumed,
                 }) => {
-                    let checked = verify(&fetch.url, &fetch.binding(), &stored);
-                    let missed = checked.is_err()
-                        || fetch.stated.is_some_and(|stated| stated != stored.digest);
+                    let checked = match stored {
+                        Ok(stored) => verify(&fetch.url, &fetch.binding(), &stored)
+                            .map(|()| stored)
+                            .map_err(|err| (err, true)),
+                        Err(refused) => Err(refusal(fetch, refused)),
+                    };
+                    let missed = match &checked {
+                        Ok(stored) => fetch.stated.is_some_and(|stated| stated != stored.digest),
+                        Err((_, mismatched)) => *mismatched,
+                    };
                     // bytes from two connections may not belong together, so a resumed or split
-                    // download that misses its hash starts over once, as one stream
+                    // download that misses its hash, or whose zip does not take out, starts over
+                    // once, as one stream
                     if resumed && !restarted && missed {
                         tracing::debug!(
                             ?checked,
-                            sha256 = stored.digest.short(),
                             "a download in pieces did not match, starting over"
                         );
                         on(Event::Restart(Restart::Mismatched))?;
@@ -1275,9 +1350,11 @@ impl Net {
                         partial.discard();
                         continue;
                     }
-                    checked?;
+                    let stored = checked.map_err(|(err, _)| err)?;
                     let moved = reach.moved.load(Ordering::Relaxed);
+                    let kept = reach.earlier.load(Ordering::Relaxed);
                     let mut fetched = self.remember(fetch, cache, &stored, validators, told, moved);
+                    fetched.kept = kept;
                     (fetched.began, fetched.arrived) = (Some(began), Some(arrived));
                     return Ok(fetched);
                 }
@@ -1410,7 +1487,7 @@ impl Net {
     ) -> Result<Answer, Failure> {
         let earlier = partial
             .resumable()
-            .filter(|(_, validators)| fetch.expect.proves() || if_range(validators).is_some())
+            .filter(|(_, validators)| fetch.sent().proves() || if_range(validators).is_some())
             .or_else(|| unrecorded(fetch, partial));
         let length = earlier.as_ref().and_then(|_| partial.length());
         // bytes kept that are all of the file ask for their last byte alone: an answer of the same
@@ -1462,7 +1539,7 @@ impl Net {
                 &head,
                 (*received, kept),
                 length,
-                (&validators, fetch.expect.proves()),
+                (&validators, fetch.sent().proves()),
             )
         {
             // a refusal's headers tell of the refusal, not of the file
@@ -1523,7 +1600,7 @@ impl Net {
             page: headers::is_html(&head),
         };
         refuse_other_length(fetch, total)?;
-        let unproven = unproven(&fetch.expect, &validators);
+        let unproven = unproven(&fetch.sent(), &validators);
         let proven = unproven.is_none();
         let splits = state.split && self.may_split(total, status, &head, proven);
         tracing::debug!(
@@ -1537,13 +1614,13 @@ impl Net {
             offset,
             total,
             validators: validators.clone(),
-            md5: fetch.expect.needs_md5(),
+            md5: fetch.sent().needs_md5(),
             // ranges a split kept past the prefix stay whether or not this answer splits
             keep: proven
                 && status == StatusCode::PARTIAL_CONTENT
                 && earlier.is_some()
                 && total.is_some(),
-            unrecorded: fetch.expect.proves(),
+            unrecorded: fetch.sent().proves(),
             hashing: self.hashing.clone(),
         };
         let resumable = if std::mem::take(&mut state.sent_whole) {
@@ -1561,7 +1638,7 @@ impl Net {
         if offset == 0 {
             self.started(on, total, 0, resumable)?;
         }
-        let setup = Setup::new(&told, carried(&response));
+        let setup = Setup::new(self, fetch, &told, carried(&response));
         if offset == 0
             && status == StatusCode::OK
             && !splits
@@ -1609,7 +1686,7 @@ impl Net {
                     from,
                     writer,
                     response,
-                    total.or(fetch.binding().size),
+                    total.or(fetch.sent_size()),
                     &capped,
                     monitor,
                 )
@@ -1642,7 +1719,7 @@ impl Net {
             from,
             key: &fetch.from,
             validators: &validators,
-            pinned: fetch.expect.pins(),
+            pinned: fetch.sent().pins(),
             mirror: fetch.mirror,
             grow: splits,
             total,
@@ -1773,7 +1850,7 @@ impl Net {
             // stands in for a flush a slow disk makes long
             #[cfg(debug_assertions)]
             crate::stop::hold("FETCHLOOM_TEST_HOLD_FLUSH");
-            writer.finish().map(Wrote::Stored)
+            finished(writer).map(Wrote::Stored)
         });
         let wrote = job
             .await
@@ -1847,12 +1924,13 @@ impl Net {
             offset: size,
             total: Some(size),
             validators: validators.clone(),
-            md5: fetch.expect.needs_md5(),
+            md5: fetch.sent().needs_md5(),
             keep: false,
-            unrecorded: fetch.expect.proves(),
+            unrecorded: fetch.sent().proves(),
             hashing: self.hashing.clone(),
         };
-        let Some(mut writer) = open(partial, body, Setup::new(&told, carried)).await? else {
+        let Some(mut writer) = open(partial, body, Setup::new(self, fetch, &told, carried)).await?
+        else {
             on(Event::Spoiled).map_err(Failure::Final)?;
             return Ok(Answer::StartOver);
         };
@@ -2285,6 +2363,7 @@ impl Net {
             digest: stored.digest,
             size: stored.size,
             moved,
+            kept: 0,
             name: told.name,
             origin: Origin::Network,
             version,
@@ -2549,11 +2628,15 @@ fn lfs_pointer(url: &Url, help: Option<String>) -> Error {
     }))
 }
 
-/// a pinned size bounds the download, so an answer stating another length is refused unread.
+/// a pinned size bounds the download, so an answer stating another length is refused unread. a
+/// zip of the file may state any length up to the most it could take.
 fn refuse_other_length(fetch: &Fetch, total: Option<u64>) -> Result<(), Failure> {
-    match (fetch.binding().size, total) {
-        (Some(size), Some(total)) if size != total => {
+    match (fetch.sent_size(), fetch.sent_most(), total) {
+        (Some(size), _, Some(total)) if size != total => {
             Err(Failure::Final(wrong_size(&fetch.url, size, Some(total))))
+        }
+        (None, Some(most), Some(total)) if total > most => {
+            Err(Failure::Final(wrong_size(&fetch.url, most, Some(total))))
         }
         _ => Ok(()),
     }
@@ -2567,7 +2650,7 @@ fn bounded<'a>(
     on: Listener<'a>,
 ) -> impl Fn(Event) -> Result<(), Error> + Sync + 'a {
     let taken = AtomicU64::new(offset);
-    let pinned = fetch.binding().size;
+    let pinned = fetch.sent_most();
     move |event| {
         if let (Event::Bytes(bytes), Some(size)) = (&event, pinned)
             && taken.fetch_add(*bytes, Ordering::Relaxed) + bytes > size
@@ -2646,6 +2729,7 @@ fn as_it_is_now(fetch: &Fetch, current: Url) -> Fetch {
         named: fetch.named,
         label: fetch.label.clone(),
         claimed: fetch.claimed.clone(),
+        member: fetch.member.clone(),
     }
 }
 
@@ -2702,6 +2786,7 @@ fn fetched(record: UrlRecord, origin: Origin) -> Fetched {
         digest: record.sha256,
         size: record.size,
         moved: 0,
+        kept: 0,
         name: record.name,
         origin,
         version: record.validators.version,
@@ -2723,15 +2808,20 @@ fn kept_before(
     partial: &Partial,
     on: Listener<'_>,
 ) -> Result<Option<(u64, Validators)>, Error> {
-    let Some((received, validators)) = partial.resumable().or_else(|| unrecorded(fetch, partial))
+    // only a version its server named proves kept bytes of a zip of the file the same
+    let Some((received, validators)) = partial
+        .resumable()
+        .filter(|(_, validators)| fetch.member.is_none() || if_range(validators).is_some())
+        .or_else(|| unrecorded(fetch, partial))
     else {
         return Ok(None);
     };
     on(Event::Kept {
         bytes: received + partial.kept_past(),
-        resumable: Resumable::kept(unproven(&fetch.expect, &validators)),
+        resumable: Resumable::kept(unproven(&fetch.sent(), &validators)),
     })?;
-    let stated = partial.length().or(fetch.expect.size);
+    // a pinned file taken out of whole kept bytes is checked as any other
+    let stated = partial.length().or(fetch.sent_size());
     let whole = fetch.expect.pins() && received > 0 && stated == Some(received);
     Ok(whole.then_some((received, validators)))
 }
@@ -2739,7 +2829,7 @@ fn kept_before(
 /// the bytes of a part no record names, as kept bytes no server named, for a download whose stated
 /// hash checks them once the file is in: nothing else can.
 fn unrecorded(fetch: &Fetch, partial: &Partial) -> Option<(u64, Validators)> {
-    if !fetch.expect.proves() {
+    if !fetch.sent().proves() {
         return None;
     }
     partial
@@ -2820,6 +2910,9 @@ fn open_writer(partial: &Partial, body: &Body, setup: &Setup) -> io::Result<Part
     if setup.keyed {
         writer.keyed();
     }
+    if let Some(unzip) = &setup.unzip {
+        writer.take_out(unzip.clone());
+    }
     Ok(writer)
 }
 
@@ -2833,9 +2926,9 @@ fn write_down(writer: &mut PartialWriter, chunks: &[Bytes]) -> io::Result<()> {
     writer.save().map_err(|err| writer.failed(err))
 }
 
-/// a file whose every byte arrived, put into the cache.
+/// a file whose every byte arrived, put into the cache, or what refused it once it was in.
 struct Received {
-    stored: Stored,
+    stored: Result<Stored, Refused>,
     /// when the last byte arrived, before the flush, which a slow disk can make long.
     arrived: Instant,
 }
@@ -2848,7 +2941,7 @@ async fn finish(writer: PartialWriter) -> Result<Received, Failure> {
         // stands in for a flush a slow disk makes long
         #[cfg(debug_assertions)]
         crate::stop::hold("FETCHLOOM_TEST_HOLD_FLUSH");
-        writer.finish()
+        finished(writer)
     })
     .await
     .map_err(|err| Failure::Final(local(&io::Error::other(err))))?
@@ -2856,5 +2949,55 @@ async fn finish(writer: PartialWriter) -> Result<Received, Failure> {
     Ok(Received { stored, arrived })
 }
 
+/// puts the finished file into the cache, or tells what refused it once it was in. the disk's own
+/// failure is the error.
+fn finished(writer: PartialWriter) -> io::Result<Result<Stored, Refused>> {
+    match writer.finish() {
+        Ok(stored) => Ok(Ok(stored)),
+        Err(err) => Refused::carried(err).map(Err),
+    }
+}
+
+/// the error for bytes the writer refused once they were in, and whether bytes joined from
+/// several answers may be why, as a zip whose parts disagree.
+fn refusal(fetch: &Fetch, refused: Refused) -> (Error, bool) {
+    match refused {
+        Refused::Other { digest, size } => {
+            let expect = fetch.binding();
+            let checked = match (digest, expect.size) {
+                (Some(digest), Some(expected)) if expected == size => verify(
+                    &fetch.url,
+                    &expect,
+                    &Stored {
+                        digest,
+                        size,
+                        md5: None,
+                        new: false,
+                    },
+                ),
+                (_, Some(expected)) if expected != size => {
+                    Err(wrong_size(&fetch.url, expected, Some(size)))
+                }
+                _ => Ok(()),
+            };
+            let error = checked.err().unwrap_or_else(|| {
+                Error::new(
+                    Kind::IntegrityMismatch,
+                    format!(
+                        "{} sent other bytes than expected for {}",
+                        host(&fetch.url),
+                        crate::shown::Shown(&fetch.url)
+                    ),
+                )
+            });
+            (error, true)
+        }
+        Refused::Damaged(error) => (error, true),
+        Refused::Ended(error) => (error, false),
+    }
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod zipped_tests;

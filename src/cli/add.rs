@@ -2189,7 +2189,10 @@ async fn learn_names(
             remote.path = given;
         }
         if fetched.origin == crate::net::Origin::Network {
-            downloaded.push((remote.path.clone(), (fetched.size, fetched.moved)));
+            downloaded.push((
+                remote.path.clone(),
+                (fetched.size, fetched.moved, fetched.kept),
+            ));
         }
         remote.sha256 = Some(fetched.digest);
         remote.size = Some(fetched.size);

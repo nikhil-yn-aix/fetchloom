@@ -1769,7 +1769,7 @@ fn fetched_step(
                 "Downloaded",
                 format!(
                     "{path} · {}",
-                    units::downloaded([(fetched.size, fetched.moved)], took)
+                    units::downloaded([(fetched.size, fetched.moved, fetched.kept)], took)
                 ),
             ),
             // a 304 confirms the bytes downloaded last, which a one-off may have moved out of the
@@ -1805,7 +1805,7 @@ fn fetched_step(
             units::downloaded(
                 downloaded
                     .iter()
-                    .map(|fetched| (fetched.size, fetched.moved)),
+                    .map(|fetched| (fetched.size, fetched.moved, fetched.kept)),
                 took
             )
         ),
@@ -1877,6 +1877,7 @@ mod tests {
             digest: crate::digest::sha256(b"iris"),
             size: 3072,
             moved: 3072,
+            kept: 0,
             name: None,
             origin: Origin::Network,
             version: None,
@@ -1918,6 +1919,7 @@ mod tests {
             digest: crate::digest::sha256(b"0"),
             size: 100_000,
             moved: 100_000,
+            kept: 0,
             name: None,
             origin: Origin::Network,
             version: None,

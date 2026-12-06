@@ -977,9 +977,15 @@ pub(crate) fn fetch_plan(url: &Url) -> Fetch {
     let (from, divert) = drive::fetch_plan(url)
         .or_else(|| dropbox::fetch_plan(url))
         .unwrap_or_else(|| (url.clone(), None));
+    // kaggle's zip of a large file is a third of it, and the file is taken out once it is in
+    let (from, member) = match kaggle::zipped(url) {
+        Some((zipped, member)) => (zipped, Some(member)),
+        None => (from, None),
+    };
     Fetch {
         from,
         divert,
+        member,
         expired: osf::expiry_check(url).or_else(|| s2::expiry_check(url)),
         ..Fetch::new(url.clone())
     }

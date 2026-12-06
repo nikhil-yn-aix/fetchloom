@@ -118,6 +118,19 @@ impl<'a> Guard<'a> {
         self
     }
 
+    /// counts the `bytes` of a file the members are written beside against the room, as a zip
+    /// whose file is taken out stays on the disk until the file is in.
+    pub(super) fn beside(mut self, bytes: u64) -> Self {
+        self.taken = self.taken.saturating_add(blocks(bytes));
+        self
+    }
+
+    /// a guard for the one file a zip its server sent holds, which its refusals call a file.
+    pub(super) fn zipped(mut self) -> Self {
+        self.unpacking = Unpacking::Zipped;
+        self
+    }
+
     /// as if the cache's disk held no file past `largest` bytes, as FAT32 holds none past 4 GiB.
     #[cfg(test)]
     pub(super) fn holding_at_most(mut self, cache: &'a Path, largest: u64) -> Self {
@@ -287,7 +300,7 @@ impl<'a> Guard<'a> {
                 Unpacking::Archive => format!(
                     "\"{path}\" takes the archive past {most}, the most fetchloom unpacks from one archive"
                 ),
-                Unpacking::File => format!(
+                Unpacking::File | Unpacking::Zipped => format!(
                     "\"{path}\" decompresses to more than {most}, the most fetchloom unpacks from one file"
                 ),
             };
@@ -319,7 +332,7 @@ impl<'a> Guard<'a> {
         }
         let (unpacks, others) = match self.unpacking {
             Unpacking::Archive => ("the archive unpacks", "the archives"),
-            Unpacking::File => ("the file decompresses", "what else"),
+            Unpacking::File | Unpacking::Zipped => ("the file decompresses", "what else"),
         };
         let beside = if beside {
             format!(", with {others} unpacked at the same time")
@@ -334,10 +347,13 @@ impl<'a> Guard<'a> {
                 units::path(cache)
             ),
         )
-        .help(format!(
-            "free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again; or {}",
-            self.unpacking.packed_help()
-        )))
+        .help({
+            let free = "free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again";
+            match self.unpacking.packed_help() {
+                Some(packed) => format!("{free}; or {packed}"),
+                None => free.to_owned(),
+            }
+        }))
     }
 
     fn check_ratio(&self, at: Option<&str>) -> Result<(), Error> {
@@ -348,7 +364,7 @@ impl<'a> Guard<'a> {
         {
             let ratio = self.limits.ratio;
             let message = match (self.unpacking, at) {
-                (Unpacking::File, Some(path)) => format!(
+                (Unpacking::File | Unpacking::Zipped, Some(path)) => format!(
                     "\"{path}\" grew past {ratio} times its compressed size as it decompressed, which is how compression bombs fill disks"
                 ),
                 (_, at) => {

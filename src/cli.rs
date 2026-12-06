@@ -310,6 +310,7 @@ impl Context {
             .with_google(google)
             .with_azure(azure)
             .with_hashing(self.hashing.clone())
+            .with_archive_limits(self.settings.archive_limits())
             .with_retries(self.settings.retries.value)
             .with_watched(self.output.can_ask())
             .with_host_jobs(self.settings.host_jobs.value)

@@ -46,7 +46,9 @@ pub(crate) use object::{Batch, batch_in};
 pub(crate) use object::{Copied, NewObject, Sealed, holds_pinned, sha256_of};
 #[cfg(test)]
 pub(crate) use partial::partial_key;
-pub(crate) use partial::{Claim, Hashing, Partial, PartialWriter, SAVE_EVERY, names};
+pub(crate) use partial::{
+    Claim, Hashing, Partial, PartialWriter, Refused, SAVE_EVERY, Unzip, names,
+};
 pub(crate) use sharing::Sharing;
 pub(crate) use staging::Staging;
 pub(crate) use unpacked::{

@@ -1810,12 +1810,12 @@ fn a_slow_disk_is_named_unless_a_test_turned_timed_lines_off() {
     };
     output.moment = Some(Duration::from_secs(2));
     assert_eq!(
-        crate::units::downloaded([(81, 81)], output.took(took)),
+        crate::units::downloaded([(81, 81, 0)], output.took(took)),
         "81 B in 3.0 s, 2.0 s of it waiting for the disk · 81 B/s"
     );
     output.moment = None;
     assert_eq!(
-        crate::units::downloaded([(81, 81)], output.took(took)),
+        crate::units::downloaded([(81, 81, 0)], output.took(took)),
         "81 B in 1.0 s · 81 B/s"
     );
 }

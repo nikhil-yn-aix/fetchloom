@@ -8,6 +8,7 @@ pub(crate) mod parts;
 mod sevenz;
 mod shards;
 mod single;
+mod sole;
 mod store;
 mod tar;
 mod zip;
@@ -28,6 +29,7 @@ pub(crate) use shards::{Shards, shards, toml_key};
 pub(crate) use single::{
     Decompressed, Left, decompress_cached, decompressed_as, decompressed_name,
 };
+pub(crate) use sole::{Failed, sole_entry, take_out};
 
 use guard::{Guard, Meter};
 
@@ -430,7 +432,7 @@ fn record(
     }
     let listed = match unpacking {
         Unpacking::Archive => "the archive's list of files",
-        Unpacking::File => "what the file decompressed to",
+        Unpacking::File | Unpacking::Zipped => "what the file decompressed to",
     };
     let at = cache.root().join("unpacked");
     cache
@@ -472,16 +474,21 @@ const REFUSED_HELP: &str = "keep the archive packed with extract = false on its 
 /// how a person keeps a single compressed file packed, as [`REFUSED_HELP`] says of an archive.
 pub(crate) const FILE_PACKED_HELP: &str = "keep the file packed with decompress = false on its dataset in data.toml, or add it without --decompress";
 
+/// what to do about a file that came zipped from its data site and did not come out whole.
+const ZIPPED_DAMAGED_HELP: &str = "run the same command again later. if it keeps happening, the copy on the data site may be damaged";
+
 const DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with extract = false in data.toml or --no-extract";
 
 pub(crate) const FILE_DAMAGED_HELP: &str = "ask the dataset's authors for a fixed copy, or keep it packed with decompress = false in data.toml or without --decompress";
 
-/// what unpacks: an archive, or a single compressed file `decompress` unpacks, which its messages
-/// name and say how to keep packed.
+/// what unpacks: an archive, a single compressed file `decompress` unpacks, or a file its server
+/// sent as a zip of only it, which its messages name and say how to keep packed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unpacking {
     Archive,
     File,
+    /// a file that came zipped, as kaggle sends a large one: no setting keeps it packed.
+    Zipped,
 }
 
 impl Unpacking {
@@ -489,7 +496,7 @@ impl Unpacking {
     fn noun(self) -> &'static str {
         match self {
             Unpacking::Archive => "archive",
-            Unpacking::File => "file",
+            Unpacking::File | Unpacking::Zipped => "file",
         }
     }
 
@@ -497,21 +504,22 @@ impl Unpacking {
     fn verb(self) -> &'static str {
         match self {
             Unpacking::Archive => "unpack",
-            Unpacking::File => "decompress",
+            Unpacking::File | Unpacking::Zipped => "decompress",
         }
     }
 
-    /// how a person keeps it packed.
-    fn packed_help(self) -> &'static str {
+    /// how a person keeps it packed, when a person can.
+    fn packed_help(self) -> Option<&'static str> {
         match self {
-            Unpacking::Archive => REFUSED_HELP,
-            Unpacking::File => FILE_PACKED_HELP,
+            Unpacking::Archive => Some(REFUSED_HELP),
+            Unpacking::File => Some(FILE_PACKED_HELP),
+            Unpacking::Zipped => None,
         }
     }
 }
 
 fn refused(message: impl Into<String>) -> Error {
-    Error::new(Kind::SourceInvalid, message).help(Unpacking::Archive.packed_help())
+    Error::new(Kind::SourceInvalid, message).help(REFUSED_HELP)
 }
 
 /// the error for what `unpacking` says unpacks, past a limit that `variable` or the settings
@@ -522,11 +530,14 @@ fn past_limit(
     variable: &str,
     key: &str,
 ) -> Error {
-    Error::new(Kind::SourceInvalid, message).help(format!(
-        "if you trust the {}, raise {variable}, or {key} in the settings file. otherwise {}",
-        unpacking.noun(),
-        unpacking.packed_help()
-    ))
+    let raise = format!(
+        "if you trust the {}, raise {variable}, or {key} in the settings file",
+        unpacking.noun()
+    );
+    Error::new(Kind::SourceInvalid, message).help(match unpacking.packed_help() {
+        Some(packed) => format!("{raise}. otherwise {packed}"),
+        None => raise,
+    })
 }
 
 fn refused_member(path: &str, reason: &str) -> Error {
@@ -589,10 +600,10 @@ fn damaged(
     }
     let at = at.map(crate::name::abridged);
     let message = match (unpacking, at, ends_early(err)) {
-        (Unpacking::File, _, true) => {
+        (Unpacking::File | Unpacking::Zipped, _, true) => {
             "the file is damaged: it ends before its stream does".to_owned()
         }
-        (Unpacking::File, _, false) => format!("the file is damaged: {err}"),
+        (Unpacking::File | Unpacking::Zipped, _, false) => format!("the file is damaged: {err}"),
         (Unpacking::Archive, Some(path), true) => {
             format!("the archive is damaged: it ends in the middle of \"{path}\"")
         }
@@ -607,6 +618,7 @@ fn damaged(
     let help = match unpacking {
         Unpacking::Archive => DAMAGED_HELP,
         Unpacking::File => FILE_DAMAGED_HELP,
+        Unpacking::Zipped => ZIPPED_DAMAGED_HELP,
     };
     Error::new(Kind::SourceInvalid, message).help(help)
 }

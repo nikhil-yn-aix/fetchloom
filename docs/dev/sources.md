@@ -12,6 +12,8 @@ A person types `hf:datasets/scikit-learn/iris`, `zenodo:3608990`, a DOI, or past
 
 File bodies are not the adapter's job. It says what to fetch and how to check it; `net` fetches. The one exception is Kaggle, which reads a competition's smallest file to learn whether you accepted its rules.
 
+An adapter may also say how a file travels, as long as what it pins stays the same. Kaggle's `raw=true` link, which `data.lock` keeps, sends a dataset file whole. The same link without `raw` sends the zip Kaggle stores of it, about a third the size for a large text file, and a small file whole. So `source::fetch_plan` asks for the zip (`kaggle::zipped` in `src/source/kaggle/listing.rs`) and names the file in `Fetch.member`. `net` takes the file out and checks it against the same pin ([Network](network.md#a-file-sent-zipped)). Competition files keep their own path (`may_wrap`), where `data.lock` pins the zip itself.
+
 Adapters must not be clever about time. A site can change what it lists behind the same name, and only the pins in `data.lock` hold the bytes still. Where a site offers an immutable version (a Hugging Face commit, a Kaggle dataset version, an OpenNeuro snapshot), the adapter pins to it.
 
 ## What every adapter keeps true

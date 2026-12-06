@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use super::deferred::Finished;
 use super::folder::Folder;
-use super::{Cache, Stored, Validators};
+use super::{Cache, NewObject, Stored, Validators};
 use crate::digest::{self, Hasher, Sha256};
+use crate::error::{Error, Kind};
 use crate::volume::is_plain;
 #[cfg(test)]
 use crate::volume::open_unfollowed;
@@ -545,6 +546,7 @@ impl Partial {
             },
             #[cfg(debug_assertions)]
             full_at: crate::machine::pretended("FETCHLOOM_TEST_FULL_AT"),
+            unzip: None,
         };
         if keep && let Some(record) = recorded {
             writer.keep(record.ranges, length)?;
@@ -715,9 +717,86 @@ pub(crate) struct PartialWriter {
     /// never read it.
     #[cfg(debug_assertions)]
     full_at: Option<u64>,
+    /// the file to take out of the bytes once they are in, when they are a zip of only it.
+    unzip: Option<Unzip>,
+}
+
+/// a file its server may send as a zip of only that file, as kaggle sends a large one, and what
+/// it must be once it is taken out.
+#[derive(Clone)]
+pub(crate) struct Unzip {
+    /// the file's path in its dataset. the zip may name it by that or by its last part.
+    pub(crate) path: String,
+    /// the SHA-256 and the size the file must have, as the download's expectations bind them.
+    pub(crate) sha256: Option<Sha256>,
+    pub(crate) size: Option<u64>,
+    /// what the zip may unpack to, which only the settings give.
+    pub(crate) limits: crate::archive::Limits,
+    /// the run's stop, which ends the taking out.
+    pub(crate) stop: Arc<crate::stop::Stop>,
+}
+
+/// why the bytes of a download that may come as a zip of its file were not kept. none of them is.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    /// the bytes, as they came or as they were taken out, are not the file expected: they hash to
+    /// `digest` when that is known, and hold `size` bytes.
+    Other { digest: Option<Sha256>, size: u64 },
+    /// a zip of the file that is damaged or disagrees with itself, as one joined from answers of
+    /// two versions does.
+    Damaged(Error),
+    /// a limit, the room on the disk, a stop or the disk itself ended the taking out.
+    Ended(Error),
+}
+
+impl Refused {
+    /// the refusal [`PartialWriter::finish`] carried in `err`, or `err` itself for another failure.
+    pub(crate) fn carried(err: io::Error) -> Result<Refused, io::Error> {
+        if !err
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Refused>)
+        {
+            return Err(err);
+        }
+        match err
+            .into_inner()
+            .map(<dyn std::error::Error + Send + Sync>::downcast::<Refused>)
+        {
+            Some(Ok(refused)) => Ok(*refused),
+            _ => Err(io::Error::other("a refusal was lost")),
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Other { size, .. } => {
+                write!(formatter, "the download holds other bytes, {size} of them")
+            }
+            Refused::Damaged(error) | Refused::Ended(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl From<crate::archive::Failed> for Refused {
+    fn from(failed: crate::archive::Failed) -> Refused {
+        match failed {
+            crate::archive::Failed::Damaged(error) => Refused::Damaged(error),
+            crate::archive::Failed::Ended(error) => Refused::Ended(error),
+        }
+    }
 }
 
 impl PartialWriter {
+    /// takes the file `unzip` names out of the bytes once they are in, when they are a zip of only
+    /// that file. the zip then never takes a cache name and is never flushed.
+    pub(crate) fn take_out(&mut self, unzip: Unzip) {
+        self.unzip = Some(unzip);
+    }
+
     /// counts the prefix accepted by both queues, so callers never need to wait for hashing.
     pub(crate) fn written(&self) -> u64 {
         self.prefix
@@ -947,10 +1026,7 @@ impl PartialWriter {
     }
 
     fn write_record(&mut self) -> io::Result<()> {
-        let text = serde_json::to_vec(&self.record).map_err(io::Error::other)?;
-        let scratch = Folder::open(self.cache.root(), Path::new("tmp"), self.cache.sharing)?;
-        self.folder
-            .replace(name_of(&self.record_path), &text, &scratch)?;
+        record_in(&self.cache, &self.folder, &self.record_path, &self.record)?;
         self.saved = Instant::now();
         self.named = true;
         Ok(())
@@ -1034,10 +1110,38 @@ impl PartialWriter {
             lean,
             begun,
             _lock: lock,
+            unzip,
             ..
         } = self;
         // read-back must finish before resizing could hide a short read
         let (digest, md5) = hasher.finish(prefix)?;
+        let taken = unzip
+            .filter(|unzip| unzip.sha256 != Some(digest))
+            .and_then(|unzip| {
+                unzipped(&cache, (&file, prefix), digest, &unzip, record.keyed).transpose()
+            });
+        if let Some(taken) = taken {
+            drop(file);
+            if matches!(&taken, Err(Refused::Ended(error)) if error.kind == Kind::Interrupted) {
+                // the zip is whole, so a later run takes the file out of it without a request
+                let record = Record {
+                    received: prefix,
+                    sha256: digest,
+                    length: Some(prefix),
+                    ranges: Vec::new(),
+                    ..record
+                };
+                record_in(&cache, &folder, &record_path, &record)?;
+            } else {
+                for path in [&bytes, &record_path] {
+                    if let Err(err) = folder.remove(name_of(path)) {
+                        tracing::debug!(%err, "could not remove a zip whose file was taken out");
+                    }
+                }
+            }
+            drop(lock);
+            return taken.map_err(|refused| io::Error::new(io::ErrorKind::InvalidData, refused));
+        }
         if record.keyed {
             cache
                 .mark_keyed(&digest)
@@ -1083,6 +1187,103 @@ impl PartialWriter {
                     .map_err(|err| cache.explained(folder_of(&objects), err))
             }
         }
+    }
+}
+
+/// writes `record` for the download whose record is at `path` in `folder`.
+fn record_in(cache: &Cache, folder: &Folder, path: &Path, record: &Record) -> io::Result<()> {
+    let text = serde_json::to_vec(record).map_err(io::Error::other)?;
+    let scratch = Folder::open(cache.root(), Path::new("tmp"), cache.sharing)?;
+    folder.replace(name_of(path), &text, &scratch)
+}
+
+/// the file `unzip` asks for, taken out of the download's `len` bytes in `file`, which hash to
+/// `digest`, when they are a zip of only it, and put in the cache under its own hash once it is
+/// flushed and is the file expected. none when the bytes are no such zip and are the file as it
+/// came. with `keyed` the file is marked as one a key came with before it takes its name.
+fn unzipped(
+    cache: &Cache,
+    (file, len): (&File, u64),
+    digest: Sha256,
+    unzip: &Unzip,
+    keyed: bool,
+) -> Result<Option<Stored>, Refused> {
+    let entry = match crate::archive::sole_entry(file, len, &unzip.path)? {
+        Some(entry) => entry,
+        // a pin that did not match them, or a size they do not have, refuses the bytes as they came
+        None if unzip.sha256.is_some() || unzip.size.is_some_and(|size| size != len) => {
+            return Err(Refused::Other {
+                digest: Some(digest),
+                size: len,
+            });
+        }
+        None => return Ok(None),
+    };
+    if unzip.size.is_some_and(|size| size != entry.size) {
+        return Err(Refused::Other {
+            digest: None,
+            size: entry.size,
+        });
+    }
+    let ended =
+        |err: io::Error| Refused::Ended(super::unwritten(&cache.explained(cache.root(), err)));
+    let mut object = cache.new_object().map_err(ended)?;
+    let watch = |_: u64| unzip.stop.is_asked();
+    {
+        let mut out = Advancing::new(&mut object);
+        crate::archive::take_out(cache, (file, len), &entry, &unzip.limits, &watch, &mut out)?;
+    }
+    // flushed before it takes its name, so a power cut never leaves it there with bytes missing
+    let sealed = object.seal(true).map_err(ended)?;
+    if unzip.sha256.is_some_and(|pinned| pinned != sealed.digest) {
+        return Err(Refused::Other {
+            digest: Some(sealed.digest),
+            size: sealed.size,
+        });
+    }
+    if keyed {
+        cache.mark_keyed(&sealed.digest).map_err(ended)?;
+    }
+    sealed.publish(cache).map(Some).map_err(ended)
+}
+
+/// writes a file taken out of a zip into its new object, starting the disk on each
+/// [`WRITEBACK_STEP`] of it as a download's bytes do, so the flush before it takes its name has
+/// little left to write.
+struct Advancing<'o> {
+    object: &'o mut NewObject,
+    handle: Option<File>,
+    writeback: Writeback,
+    written: u64,
+}
+
+impl<'o> Advancing<'o> {
+    fn new(object: &'o mut NewObject) -> Advancing<'o> {
+        Advancing {
+            handle: cfg!(target_os = "linux")
+                .then(|| object.handle().ok())
+                .flatten(),
+            object,
+            writeback: Writeback::new(WRITEBACK_STEP, WRITEBACK_STEP),
+            written: 0,
+        }
+    }
+}
+
+impl Write for Advancing<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.object.write(buffer)?;
+        if let Some(handle) = &self.handle {
+            for (start, end) in self.writeback.wrote(self.written, written as u64) {
+                start_writeback(handle, start, end);
+            }
+        }
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

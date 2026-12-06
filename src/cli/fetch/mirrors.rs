@@ -784,7 +784,7 @@ async fn from_web(
             Ok(found) => {
                 Work::add(&context.work.mirror_objects, 1);
                 Work::add(&context.work.mirror_bytes, found.size);
-                fetched.push((found.size, found.moved));
+                fetched.push((found.size, found.moved, found.kept));
                 stored.insert(want.digest);
                 continue;
             }

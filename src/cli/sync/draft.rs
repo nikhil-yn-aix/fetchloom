@@ -2438,6 +2438,7 @@ mod tests {
                     digest: stored.digest,
                     size: stored.size,
                     moved: stored.size,
+                    kept: 0,
                     name: None,
                     origin: crate::net::Origin::Network,
                     version: None,
@@ -2925,6 +2926,7 @@ mod tests {
                 digest: stored.digest,
                 size: stored.size,
                 moved: stored.size,
+                kept: 0,
                 name: Some("other.txt".to_owned()),
                 origin: crate::net::Origin::Network,
                 version: None,
@@ -2956,6 +2958,7 @@ mod tests {
             digest: stored.digest,
             size: stored.size,
             moved: stored.size,
+            kept: 0,
             name: None,
             origin: crate::net::Origin::Network,
             version: Some(version.to_owned()),
@@ -3136,18 +3139,7 @@ mod tests {
         let plain = store(&cache, &fixture_bytes("kaggle/test.csv"));
         let wrapped = store(&cache, &fixture_bytes("kaggle/train.csv.zip"));
         for (index, stored) in indexes.into_iter().zip([&plain, &wrapped]) {
-            let fetched = Fetched {
-                digest: stored.digest,
-                size: stored.size,
-                moved: stored.size,
-                name: None,
-                origin: crate::net::Origin::Network,
-                version: None,
-                began: None,
-                arrived: None,
-                asked: std::time::Duration::ZERO,
-            };
-            draft.learn(index, &fetched, &cache);
+            draft.learn(index, &Fetched::all_of(stored), &cache);
         }
         for (file, todo) in draft.unknown_archives(&cache) {
             let unpacked = archive::unpack_cached(

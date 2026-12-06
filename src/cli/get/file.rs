@@ -1915,6 +1915,7 @@ mod tests {
                 digest: crate::digest::sha256(served),
                 size: served.len() as u64,
                 moved: 0,
+                kept: 0,
                 name: None,
                 origin: Origin::Cache,
                 version: None,

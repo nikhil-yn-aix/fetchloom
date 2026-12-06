@@ -1965,7 +1965,7 @@ impl<'a> Loop<'a> {
                 units::downloaded(
                     downloaded
                         .iter()
-                        .map(|fetched| (fetched.size, fetched.moved)),
+                        .map(|fetched| (fetched.size, fetched.moved, fetched.kept)),
                     self.context
                         .output
                         .took(Fetched::transfer(downloaded.iter().copied(), started))

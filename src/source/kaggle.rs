@@ -10,6 +10,7 @@ use url::Url;
 
 pub(crate) use self::competition::Competition;
 pub(super) use self::competition::{may_wrap, refused_download};
+pub(super) use self::listing::zipped;
 use super::{Reference, malformed};
 use crate::error::{Error, Kind};
 
