@@ -757,6 +757,15 @@ fn work_counters_say_what_happened_in_the_run() {
         super::work_line(reused, second),
         "1 request · 47.7 MiB down · 1 hardlink · 1 placed from the cache · 2.0 s in all"
     );
+    let many = Counts {
+        hardlinks: 2000,
+        placed_from_cache: 2000,
+        ..Counts::default()
+    };
+    assert_eq!(
+        super::work_line(many, second),
+        "2,000 hardlinks · 2,000 placed from the cache · 2.0 s in all"
+    );
     let one_off = Counts {
         requests: 1,
         bytes_down: 4551,

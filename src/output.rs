@@ -1683,7 +1683,7 @@ fn work_line(counts: Counts, elapsed: Duration) -> String {
     if counts.placed_from_cache > 0 {
         text.push(format!(
             "{} placed from the cache",
-            counts.placed_from_cache
+            units::grouped(counts.placed_from_cache)
         ));
     }
     if counts.bytes_down > 0 {
