@@ -289,6 +289,7 @@ pub(crate) fn shown_on(text: &str, columns: usize) -> Vec<String> {
 fn a_stop_leaves_no_bar_behind() -> Result {
     for columns in [100, 40] {
         let sandbox = Sandbox::new()?;
+        sandbox.one_stream();
         let server = Server::held_file("/files/big.bin")?;
         let get = sandbox.command(&["get", &server.url]);
         let size = format!("rows 30 cols {columns}");

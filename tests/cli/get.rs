@@ -1427,6 +1427,7 @@ fn output_refuses_a_file_holding_other_bytes_until_force() -> Result {
 fn a_killed_download_continues_with_a_range_from_its_last_second() -> Result {
     let body: Vec<u8> = (0..1_048_576u32).flat_map(u32::to_le_bytes).collect();
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     // the first answer trickles at 640 KiB a second, so the kill lands inside the body
     let server = Server::slow_file("/big.bin", body.clone())?;
     let mut child = sandbox
@@ -1574,6 +1575,7 @@ fn a_stop_before_an_answer_says_it_waited_for_one() -> Result {
 #[test]
 fn a_stopped_get_says_so_in_a_plain_line() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     let server = Server::held_file("/big.bin")?;
     let mut child = sandbox
         .command(&["get", &server.url])
@@ -1616,6 +1618,7 @@ fn a_stopped_get_says_so_in_a_plain_line() -> Result {
 #[test]
 fn ctrl_break_stops_a_get_as_ctrl_c_does() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     let server = Server::held_file("/big.bin")?;
     let mut child = sandbox
         .command(&["get", &server.url])

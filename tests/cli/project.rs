@@ -2104,6 +2104,7 @@ fn json_names_the_datasets_whose_pins_changed() -> Result {
 #[test]
 fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     let cows = Server::held_file("/files/cows.csv")?;
     sandbox.allow(&cows.url);
     let pigs = Server::held_file("/files/pigs.csv")?;
@@ -2161,6 +2162,7 @@ fn a_stopped_download_of_several_files_says_what_they_all_keep() -> Result {
 #[test]
 fn a_cancel_at_a_question_stops_the_other_downloads() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     let huge = || reply("200 OK", &[("Content-Length", "2147483648")], b"");
     let large = Server::start("/huge.bin", vec![huge(), huge()])?;
     sandbox.allow(&large.url);

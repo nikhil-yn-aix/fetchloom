@@ -298,6 +298,7 @@ fn a_first_pin_by_lock_or_sync_gets_a_line_of_its_own() -> Result {
 #[test]
 fn a_stopped_sync_says_so_in_a_plain_line() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     let slow = Server::held_file("/files/cows.csv")?;
     sandbox.allow(&slow.url);
     fs::write(
@@ -328,6 +329,7 @@ fn a_stopped_sync_says_so_in_a_plain_line() -> Result {
 fn a_sigterm_stops_a_sync_as_a_first_ctrl_c_does() -> Result {
     for args in [&["sync"][..], &["--json", "sync"]] {
         let sandbox = Sandbox::new()?;
+        sandbox.one_stream();
         let slow = Server::held_file("/files/cows.csv")?;
         sandbox.allow(&slow.url);
         fs::write(

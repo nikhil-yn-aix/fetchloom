@@ -728,6 +728,7 @@ fn an_add_keeps_an_edit_made_while_it_downloads_and_writes_nothing() -> Result {
 #[test]
 fn a_stopped_add_keeps_an_edit_made_meanwhile_and_says_nothing_was_added() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
     let work = sandbox.work();
@@ -757,6 +758,7 @@ fn a_stopped_add_keeps_an_edit_made_meanwhile_and_says_nothing_was_added() -> Re
 #[test]
 fn a_stopped_add_says_the_project_is_as_it_was_and_a_rerun_continues() -> Result {
     let sandbox = Sandbox::new()?;
+    sandbox.one_stream();
     let server = Server::start(PATH, vec![file(IRIS, "\"v1\"")])?;
     added(&sandbox, &server)?;
     let work = sandbox.work();

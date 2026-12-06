@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -81,6 +81,8 @@ pub(crate) struct Sandbox {
     /// the origins of servers on this machine that data.toml, data.lock or a list of links may
     /// name, as a person lists them in `allowed_origins`.
     allowed: Mutex<Vec<String>>,
+    /// every command fetches each file over one stream.
+    one_stream: AtomicBool,
     /// how many commands the sandbox has made, which numbers their debug logs.
     commands: AtomicUsize,
     /// removes the folder when the sandbox goes.
@@ -124,6 +126,7 @@ impl Sandbox {
         Ok(Sandbox {
             root,
             allowed: Mutex::default(),
+            one_stream: AtomicBool::new(false),
             commands: AtomicUsize::new(0),
             _folder: folder,
         })
@@ -140,6 +143,13 @@ impl Sandbox {
         if !allowed.contains(&origin) {
             allowed.push(origin);
         }
+    }
+
+    /// makes every later command fetch each file over one stream, for a server such as
+    /// [`Server::held_file`] that answers each run one connection: on a slow machine its trickle
+    /// proves slow, and a split would take the connection meant for the next run.
+    pub(crate) fn one_stream(&self) {
+        self.one_stream.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn work(&self) -> PathBuf {
@@ -295,6 +305,9 @@ impl Sandbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !allowed.is_empty() {
             command.env("FETCHLOOM_ALLOWED_ORIGINS", allowed.join(","));
+        }
+        if self.one_stream.load(Ordering::Relaxed) {
+            command.env("FETCHLOOM_SPLIT", "false");
         }
         Fetchloom::new(command, Some(log))
     }
