@@ -54,12 +54,24 @@ pub(crate) enum Failed {
     Ended(Error),
 }
 
+/// the largest central directory a record of one file can make: its fixed part and three fields
+/// of at most 65,535 bytes each.
+const MOST_DIRECTORY: u64 = 46 + 3 * 0xffff;
+
+#[cfg(test)]
+thread_local! {
+    /// the most one read of [`sole_entry`] asked for on this thread.
+    static LARGEST_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// the file a zip of `len` bytes in `zip` holds, when it holds only one, named `path` or its last
 /// part, as kaggle names the file in its zip of it. none when the bytes are not such a zip, as when
 /// they are the file itself. fails when the zip names that file but its headers disagree.
 pub(crate) fn sole_entry(zip: &File, len: u64, path: &str) -> Result<Option<Entry>, Failed> {
     let mut reader = zip.try_clone().map_err(|err| unread(&err))?;
     let mut read = |at: u64, len: u64| -> Result<Option<Vec<u8>>, Failed> {
+        #[cfg(test)]
+        LARGEST_READ.with(|largest| largest.set(largest.get().max(len)));
         let len = usize::try_from(len).map_err(|_| unread(&io::ErrorKind::OutOfMemory.into()))?;
         let mut bytes = vec![0; len];
         reader
@@ -74,7 +86,9 @@ pub(crate) fn sole_entry(zip: &File, len: u64, path: &str) -> Result<Option<Entr
     if len < 22 || read(0, 4)?.as_deref() != Some(LOCAL) {
         return Ok(None);
     }
-    let Some(directory) = directory(&mut read, len)? else {
+    let Some(directory) = directory(&mut read, len)?
+        .filter(|directory| (46..=MOST_DIRECTORY).contains(&directory.size))
+    else {
         return Ok(None);
     };
     let Some(central) = read(directory.offset, directory.size)? else {

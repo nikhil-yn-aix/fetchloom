@@ -109,3 +109,21 @@ fn a_stop_ends_the_taking_out() {
     );
     assert!(matches!(failed, Err(Failed::Ended(error)) if error.kind == Kind::Interrupted));
 }
+
+#[test]
+fn a_directory_no_sole_entry_could_fill_is_never_read() {
+    // a stated directory of a mebibyte, which no record of one file could fill
+    let mut bytes = LOCAL.to_vec();
+    bytes.resize(1 << 20, 0);
+    let ends = u32::try_from(bytes.len()).unwrap();
+    bytes.extend_from_slice(END);
+    bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+    bytes.extend_from_slice(&(ends - 30).to_le_bytes());
+    bytes.extend_from_slice(&30u32.to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
+    let (_folder, file) = file_of(&bytes);
+    LARGEST_READ.with(|largest| largest.set(0));
+    let len = u64::try_from(bytes.len()).unwrap();
+    assert!(sole_entry(&file, len, "big.csv").unwrap().is_none());
+    assert!(LARGEST_READ.with(std::cell::Cell::get) <= END_MOST.max(MOST_DIRECTORY));
+}
