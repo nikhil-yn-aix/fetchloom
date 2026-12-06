@@ -87,7 +87,8 @@ impl From<Duration> for Took {
 /// what downloads brought, as `79.6 MiB in 3.2 s · 17.7 MiB/s · 23.0 MiB from an earlier run`, from
 /// each file's size, the bytes this run moved for it and those an earlier run kept. the rate counts
 /// only bytes this run moved, until the last arrived, so a resume or a slow disk never skews it. a
-/// disk that kept the files a second or more after is named, with the whole time.
+/// disk that kept the files a second or more after is named, with the whole time, and a zipped
+/// answer with the bytes it moved.
 pub(crate) fn downloaded(
     files: impl IntoIterator<Item = (u64, u64, u64)>,
     took: impl Into<Took>,
@@ -118,6 +119,12 @@ pub(crate) fn downloaded(
         text.push_str(" · ");
         text.push_str(&size(earlier));
         text.push_str(" from an earlier run");
+    }
+    // a zipped answer, taken out on arrival, moves far fewer bytes than the files hold
+    if moved < total.saturating_sub(earlier) / 10 * 9 {
+        text.push_str(" · ");
+        text.push_str(&size(moved));
+        text.push_str(" sent zipped");
     }
     text
 }
@@ -669,6 +676,21 @@ mod tests {
             ),
             "80.0 MiB in 2.0 s · 35.0 MiB/s · 30.0 MiB from an earlier run",
             "a file fetched twice does not hide another's kept bytes"
+        );
+    }
+
+    /// a file sent zipped, as kaggle sends a large one, says how few bytes crossed the network.
+    #[test]
+    fn a_download_sent_zipped_says_what_crossed_the_network() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            downloaded([(50 * MIB, 16 * MIB, 0)], Duration::from_secs(2)),
+            "50.0 MiB in 2.0 s · 8.0 MiB/s · 16.0 MiB sent zipped"
+        );
+        assert_eq!(
+            downloaded([(40 * MIB, 10 * MIB, 30 * MIB)], Duration::from_secs(2)),
+            "40.0 MiB in 2.0 s · 5.0 MiB/s · 30.0 MiB from an earlier run",
+            "a resume moves only what an earlier run left, and was not zipped"
         );
     }
 
