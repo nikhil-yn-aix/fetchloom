@@ -25,6 +25,9 @@ use crate::volume::stall::naming;
 
 const FOLDER: &str = ".fetchloom";
 
+/// the .gitignore of [`FOLDER`], which hides the whole folder from git.
+const IGNORE: &[u8] = b"*\n";
+
 /// the most an owner record is read for. one is a line of JSON naming a command and a process.
 const OWNER_CAP: u64 = 64 << 10;
 
@@ -1403,8 +1406,8 @@ impl Project {
     }
 
     /// the .fetchloom folder. it is made with a .gitignore that tells git to ignore it, and the
-    /// .gitignore is made again if a cleanup took the file but left the folder. a folder this call
-    /// made and could not finish is removed again.
+    /// .gitignore is made again if a cleanup took the file but left the folder, or a power cut
+    /// emptied it. a folder this call made and could not finish is removed again.
     fn make_own_folder(&self) -> Result<PathBuf, Error> {
         let folder = self.root.join(FOLDER);
         let created = match fs::create_dir(&folder) {
@@ -1436,7 +1439,9 @@ impl Project {
         }
         let ignore = folder.join(".gitignore");
         if created {
-            let finished = ignore_new(&ignore, |file| fill(file, b"*\n"))
+            // a hint for git, made again below if a power cut loses or empties it, so it waits
+            // on no flush of its own
+            let finished = ignore_new(&ignore, |mut file| file.write_all(IGNORE))
                 .map_err(|err| {
                     Error::io(format_args!("could not write {}", folder.display()), &err)
                 })
@@ -1450,15 +1455,20 @@ impl Project {
                 let _ = fs::remove_dir(&folder);
                 return Err(error);
             }
-        } else if fs::symlink_metadata(&ignore)
-            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        {
-            // over nothing: a file someone put there meanwhile stays
-            let made = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&ignore)
-                .and_then(|file| fill(file, b"*\n"));
+        } else {
+            let made = match fs::symlink_metadata(&ignore) {
+                // over nothing: a file someone put there meanwhile stays
+                Err(err) if err.kind() == io::ErrorKind::NotFound => OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&ignore)
+                    .and_then(|mut file| file.write_all(IGNORE)),
+                // all a power cut leaves of an unflushed one
+                Ok(found) if found.is_file() && found.len() == 0 => {
+                    name_staged(&ignore, |mut file| file.write_all(IGNORE), false)
+                }
+                _ => Ok(()),
+            };
             if let Err(err) = made {
                 tracing::debug!(%err, "could not make .fetchloom/.gitignore again");
             }
@@ -1786,7 +1796,7 @@ fn is_staged(file: &str) -> bool {
 /// command that found the folder first makes the file itself and, once it holds the project,
 /// removes this run's stage as a stopped write's. the file it made then stands in for this one.
 fn ignore_new(ignore: &Path, write: impl FnOnce(File) -> io::Result<()>) -> io::Result<()> {
-    match write_atomically_with(ignore, write) {
+    match name_staged(ignore, write, false) {
         Err(err)
             if err.kind() == io::ErrorKind::NotFound
                 && fs::symlink_metadata(ignore).is_ok_and(|found| found.is_file()) =>
@@ -1805,6 +1815,15 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn write_atomically_with(
     path: &Path,
     write: impl FnOnce(File) -> io::Result<()>,
+) -> io::Result<()> {
+    name_staged(path, write, true)
+}
+
+/// [`write_atomically_with`], flushing the folders it changed only when `flush` asks.
+fn name_staged(
+    path: &Path,
+    write: impl FnOnce(File) -> io::Result<()>,
+    flush: bool,
 ) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     // a list's part stages in the project's folder too: half written in data.lock.d, as a kill
@@ -1840,6 +1859,9 @@ fn write_atomically_with(
         .and_then(|()| write(file))
         .and_then(|()| replace(&temporary, path, kept.as_ref()))
         .and_then(|()| {
+            if !flush {
+                return Ok(());
+            }
             let flushed = sync_directory(parent).and_then(|()| {
                 if folder == parent {
                     Ok(())
@@ -2090,6 +2112,16 @@ mod tests {
             Vec::<PathBuf>::new()
         );
         drop(held);
+    }
+
+    /// an unflushed .gitignore that a power cut emptied is made again by the next command.
+    #[test]
+    fn an_emptied_gitignore_of_the_metadata_folder_is_made_again() {
+        let (_dir, project) = project(&[]);
+        let ignore = project.make_own_folder().unwrap().join(".gitignore");
+        File::create(&ignore).unwrap();
+        project.make_own_folder().unwrap();
+        assert_eq!(fs::read(&ignore).unwrap(), IGNORE);
     }
 
     fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Project) {
@@ -3795,15 +3827,19 @@ mod tests {
         assert_eq!(fs::read_dir(&project.root).unwrap().count(), 1);
     }
 
+    /// the folder's .gitignore only hides it from git, so making the folder waits on one flush,
+    /// of the folder that holds it.
     #[cfg(unix)]
     #[test]
-    fn metadata_directory_creation_flushes_its_parent() {
+    fn metadata_directory_creation_flushes_only_its_parent() {
         let (_dir, project) = project(&[]);
+        FILE_FLUSHES.set(0);
         DIRECTORY_SYNCS.with_borrow_mut(Vec::clear);
         project.make_own_folder().unwrap();
+        assert_eq!(FILE_FLUSHES.get(), 0);
         assert_eq!(
             DIRECTORY_SYNCS.with_borrow_mut(std::mem::take),
-            [project.own_folder(), project.root]
+            [project.root]
         );
     }
 
