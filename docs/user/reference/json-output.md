@@ -13,7 +13,7 @@ This page lists what `--json` prints: the envelope, each command's result fields
 - `schema`: the integer `1`. [Stability](../stability.md) says when it changes
 - `command`: the command that ran, such as `sync` or `cache gc`; `null` when none ran, as for `--version`
 - `status`: `ok` or `error`
-- `result`: the command's fields, listed below; `null` for most failures. A failure that comes after the work keeps it: a failed `status --check`, `audit --check` or `--strict` run (`data.not_ready`), and a partly done `drop`, `cache gc`, `cache verify`, `push`, `export` or `get`
+- `result`: the command's fields, listed below; `null` for most failures. Words that match several datasets (`reference.ambiguous`) keep `candidates`, as `search` lists them. A failure that comes after the work keeps it: a failed `status --check`, `audit --check` or `--strict` run (`data.not_ready`), and a partly done `drop`, `cache gc`, `cache verify`, `push`, `export` or `get`
 - `warnings`: objects with `kind`, `message`, `details` and `help`, present even with `-q`
 - `errors`: empty on success, else one object
 - `work`: counters of what the run did, on success and failure
@@ -129,7 +129,7 @@ Each dataset has `name`, `ref`, `resolved`, `files`, `bytes`, `folder`, `title`,
 
 ### Placement
 
-`placement` counts `placed`, `replaced`, `removed` and `unchanged`, and lists `kept` and `overwritten` (each `{path, reason}`), `restored`, `changed_copies` and `put_back`, with project-relative paths. A `kept` reason is `changed`, `shared`, `foreign`, `unneeded`, `blocked` or `tracked` (git tracks it, in an output's folder).
+`placement` counts `placed`, `replaced`, `removed` and `unchanged`, and lists `kept` and `overwritten` (each `{path, reason}`), `restored`, `changed_copies` and `put_back`, with project-relative paths. `changed_copies` holds each restored file whose edited copy was kept aside, as `{path, kept_as}`, with `kept_as` naming that copy. `put_back` holds the files fetchloom had placed that someone deleted or moved, placed again; `placed` counts them too. A `kept` reason is `changed`, `shared`, `foreign`, `unneeded`, `blocked` or `tracked` (git tracks it, in an output's folder).
 
 ### Status arrays
 
