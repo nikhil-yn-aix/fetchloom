@@ -25,7 +25,7 @@
 > [!NOTE]
 > The first release, 0.1.0, is coming soon. Until it's out, build fetchloom from source with `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom`.
 
-fetchloom keeps a project's research data exact. A paper says "data from Zenodo", a script downloads a link that later moves, and a teammate quietly ends up with different files. fetchloom ends that: it records exactly which files your project uses, and puts those same bytes in place on every laptop, cluster and CI runner that clones it. Think of it as a lockfile for data, as `requirements.txt` or `package-lock.json` is for code. If you know uv, it's uv for datasets.
+fetchloom keeps a project's research data exact. A paper says "data from Zenodo", a script downloads a link that later moves, and a teammate quietly ends up with different files. fetchloom ends that: it records exactly which files your project uses, and puts those same bytes in place on every laptop, cluster and CI runner that clones it. Think of it as a lockfile for data, as `requirements.txt` or `package-lock.json` is for code.
 
 It's for researchers, labs and machine learning teams who need their results to rest on the same data everywhere.
 
