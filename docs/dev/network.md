@@ -70,10 +70,12 @@ Once the zip is whole, `PartialWriter::finish` takes the file out through `cache
 
 One connection on a lossy link is slow in a way more connections fix. A fast link is the opposite: more connections only add overhead. So fetchloom starts with one stream and splits only when the stream proves slow (`src/net/download/split.rs`).
 
-- The file must be at least 64 MiB (`SPLIT_ABOVE`), the server must send ranges, and the pieces must provably belong to one version (the same proof as resume).
-- A stream below 1 MB/s (`SLOW`) over a 2 s window, with 16 MiB or more left, hands over its response at the exact byte it reached. Nothing is fetched twice.
+- The server must send ranges, and the pieces must provably belong to one version (the same proof as resume).
+- A stream below 1 MB/s (`SLOW`) over a 2 s window hands over its response at the exact byte it reached, when the file is at least 64 MiB (`SPLIT_ABOVE`) with 16 MiB or more left, or, for a file of any size, when the rest would take that stream 10 s or more (`HORIZON`) and is at least two pieces of 512 KiB (`LEAST_PIECE`). Nothing is fetched twice. A stream at 1 MB/s or more never hands over.
 - Streams are added while each addition raises the total by at least 15% (`GAIN`), up to the host's slots. When adding stops, it measures again 10 s later over a longer window, because a lossy stream's first seconds can read twice what it sustains.
-- A stream with no work left takes half the largest remaining range, if that half is at least 8 MiB (`SMALLEST_PIECE`).
+- A stream with no work left takes half the largest remaining range, if that half is at least a piece: 8 MiB (`SMALLEST_PIECE`) after a hand over by size, and after one by time what the slow stream fetched in 2.5 s, from 512 KiB up to 8 MiB.
+- With splitting set to `true`, only a file of 64 MiB or more splits from its first answer. A smaller one still starts on one stream.
+- A body small enough to be read whole in one step (`SMALL_BODY`, 256 KiB) is under two pieces, so it is never measured. A body that may hand over always streams.
 - A `200` answer to a range, or three failed streams, ends splitting. The rest finishes on one stream.
 
 A split that ends in a wrong hash gets one single-stream restart before it fails.

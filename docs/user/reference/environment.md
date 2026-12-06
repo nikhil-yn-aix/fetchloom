@@ -61,7 +61,7 @@ The `resources` level sets four knobs unless you set them by name. `lean` uses 2
 | `FETCHLOOM_NO_CONFIG` | `true` leaves the settings file unread, as `--no-config` does |
 | `FETCHLOOM_SETTINGS` | The settings file to read, instead of `settings.toml` in fetchloom's folder. A missing file is a `usage` error |
 | `FETCHLOOM_THREADS` | A cap on local worker threads, 1 to 256 |
-| `FETCHLOOM_SPLIT` | `false` never splits a large download into parts, `true` splits from the start. Unset splits one that proves slow |
+| `FETCHLOOM_SPLIT` | `false` never splits a download into parts, `true` splits one of 64 MiB or more from the start. Unset splits one that proves slow |
 | `FETCHLOOM_ACCESSIBLE` | `true` asks on plain lines, takes a choice by its number and draws no live progress, for screen readers |
 | `FETCHLOOM_KEYRING` | `false` keeps keys out of the system's credential store |
 | `FETCHLOOM_NO_HINTS` | `true` leaves out the `hint:` and `next:` lines |

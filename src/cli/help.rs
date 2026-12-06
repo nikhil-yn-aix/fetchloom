@@ -81,8 +81,9 @@ const ENVIRONMENT: &str = concat!(
                        the most entries, bytes and times its size one archive
                        unpacks to: 10000000, 16T and 1000 by default
   FETCHLOOM_THREADS    a cap on local worker threads, 1 to 256
-  FETCHLOOM_SPLIT      false never splits a large download into parts, true
-                       splits it from the start; unset splits a slow one
+  FETCHLOOM_SPLIT      false never splits a download into parts, true splits
+                       one of 64 MiB or more from the start; unset splits a
+                       slow one
   FETCHLOOM_SETTINGS   the settings file, instead of settings.toml in
                        fetchloom's folder
   FETCHLOOM_NO_CONFIG  true leaves the settings file unread, as --no-config does

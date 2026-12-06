@@ -21,6 +21,10 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one way a server answers"
+)]
 struct Serving {
     etag: Option<&'static str>,
     /// the `ETag` every answer after the first gives, as another server behind the same name
@@ -34,6 +38,11 @@ struct Serving {
     rate: u64,
     /// the `x-amz-version-id` every answer gives, as an S3 bucket that keeps versions does.
     version: Option<&'static str>,
+    /// answers a range with 206 and a `Content-Range` that says nothing readable.
+    malformed: bool,
+    /// answers a request for a closed range with another version's bytes, each one flipped, as
+    /// servers behind one name holding two versions of a file of one size would.
+    mixed: bool,
 }
 
 const SERVING: Serving = Serving {
@@ -43,6 +52,8 @@ const SERVING: Serving = Serving {
     whole_for_parts: false,
     rate: 2 * MIB,
     version: None,
+    malformed: false,
+    mixed: false,
 };
 
 /// how far the first answer goes, when ranges get the whole file, before it waits for one such
@@ -210,7 +221,9 @@ fn respond(stream: &mut TcpStream, head: &str, site: &Site, index: usize) {
         "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n",
         end - start
     );
-    if part.is_some() {
+    if part.is_some() && serving.malformed {
+        text.push_str("Content-Range: bytes garbage\r\n");
+    } else if part.is_some() {
         write!(
             text,
             "Content-Range: bytes {start}-{}/{}\r\n",
@@ -235,6 +248,7 @@ fn respond(stream: &mut TcpStream, head: &str, site: &Site, index: usize) {
     let begun = Instant::now();
     let mut sent = 0;
     let waits = serving.whole_for_parts && index == 0;
+    let flipped = serving.mixed && part.is_some_and(|(_, end)| end.is_some());
     for chunk in body[start..end].chunks(16 * 1024) {
         if site.stopped.load(Ordering::SeqCst) || !present(stream) {
             return;
@@ -247,7 +261,12 @@ fn respond(stream: &mut TcpStream, head: &str, site: &Site, index: usize) {
         sent += length;
         let until = begun + Duration::from_nanos(sent * 1_000_000_000 / serving.rate);
         std::thread::sleep(until.saturating_duration_since(Instant::now()));
-        if stream.write_all(chunk).is_err() {
+        let written = if flipped {
+            stream.write_all(&chunk.iter().map(|byte| !byte).collect::<Vec<u8>>())
+        } else {
+            stream.write_all(chunk)
+        };
+        if written.is_err() {
             return;
         }
     }
@@ -282,8 +301,27 @@ fn net(url: &Url, jobs: usize) -> Net {
         piece: 16 * KIB,
         window: Duration::from_millis(100),
         slow: 4 * MIB,
+        horizon: HORIZON,
+        least: LEAST_PIECE,
     };
     net.typed(url);
+    net
+}
+
+/// [`net`] scaled down for splitting by time left: every file here is under the size that splits,
+/// none holds two whole pieces, and a stream at the server's 2 MiB/s is slow with more than
+/// 200 ms of its file to go.
+fn by_time(url: &Url, jobs: usize) -> Net {
+    let mut net = net(url, jobs);
+    net.split = Split {
+        when: Splitting::WhenSlow,
+        above: 64 * MIB,
+        piece: MIB,
+        window: Duration::from_millis(100),
+        slow: 4 * MIB,
+        horizon: Duration::from_millis(200),
+        least: 16 * KIB,
+    };
     net
 }
 
@@ -543,22 +581,428 @@ fn a_slow_stream_hands_its_answer_over_to_more_streams() {
 
 #[test]
 fn a_fast_stream_is_never_split_by_the_slow_rate_rule() {
-    let split = Split {
-        when: Splitting::WhenSlow,
-        above: SPLIT_ABOVE,
-        piece: SMALLEST_PIECE,
-        window: WINDOW,
-        slow: SLOW,
-    };
+    let split = starting(Splitting::WhenSlow);
+    let piece = Some(SMALLEST_PIECE);
     for (rate, left, expected) in [
-        (0.0, 2 * SMALLEST_PIECE, true),
-        (999_999.0, 2 * SMALLEST_PIECE, true),
-        (1_000_000.0, 2 * SMALLEST_PIECE, false),
-        (0.0, 2 * SMALLEST_PIECE - 1, false),
-        (f64::NAN, SPLIT_ABOVE, false),
+        (0.0, 2 * SMALLEST_PIECE, piece),
+        (999_999.0, 2 * SMALLEST_PIECE, piece),
+        (1_000_000.0, 2 * SMALLEST_PIECE, None),
+        // a stalled stream has all the time in the world left, however little that is
+        (0.0, 2 * SMALLEST_PIECE - 1, Some(LEAST_PIECE)),
+        (f64::NAN, SPLIT_ABOVE, None),
+        (f64::NAN, 3 * MIB, None),
     ] {
-        assert_eq!(split.hand_over(rate, left), expected);
+        assert_eq!(split.hand_over(rate, left), expected, "{rate} {left}");
     }
+}
+
+/// s1 on the poor link: one stream of a 3 MiB file at 50 KB/s has a minute left, so it hands
+/// over by time, where by size it waited for 16 MiB left. a piece is what a stream fetches in a
+/// quarter of the horizon, from 512 KiB up to 8 MiB.
+#[test]
+fn a_slow_small_file_hands_over_by_time_left() {
+    let split = starting(Splitting::WhenSlow);
+    assert_eq!(
+        (split.horizon, split.least),
+        (Duration::from_secs(10), 512 * KIB)
+    );
+    assert_eq!(split.hand_over(50_000.0, 3 * MIB), Some(512 * KIB));
+    // 256 KiB at 50 KB/s is 5 s, under the horizon
+    assert_eq!(split.hand_over(50_000.0, 256 * KIB), None);
+    // two of the smallest pieces, and not a byte fewer
+    assert_eq!(split.hand_over(50_000.0, MIB), Some(512 * KIB));
+    assert_eq!(split.hand_over(50_000.0, MIB - 1), None);
+    // 9 MB at 900 KB/s is 10 s exactly, and a piece is 2.5 s of it
+    assert_eq!(split.hand_over(900_000.0, 9_000_000), Some(2_250_000));
+    assert_eq!(split.hand_over(900_000.0, 8_999_999), None);
+    // just under `SLOW` a piece is still far under the 8 MiB of a large file's
+    assert_eq!(split.hand_over(990_000.0, 15 * MIB), Some(2_475_000));
+    // a stream at `SLOW` or faster keeps its file whatever is left
+    assert_eq!(split.hand_over(1_000_000.0, 3 * MIB), None);
+    assert_eq!(split.hand_over(4_000_000.0, 60 * MIB), None);
+    // a file under the size that splits is measured, but never split from its first answer
+    let net = {
+        let mut net = net(&Url::parse("http://127.0.0.1/").unwrap(), 8);
+        net.split = split;
+        net
+    };
+    let mut ranges = header::HeaderMap::new();
+    ranges.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    let ok = StatusCode::OK;
+    assert!(net.may_measure(Some(3 * MIB), ok, &ranges, true));
+    assert!(!net.may_split(Some(3 * MIB), ok, &ranges, true));
+    assert!(net.may_measure(Some(MIB), ok, &ranges, true));
+    assert!(!net.may_measure(Some(MIB - 1), ok, &ranges, true));
+    assert!(
+        !net.may_measure(Some(3 * MIB), ok, &ranges, false),
+        "unproven"
+    );
+    assert!(!net.may_measure(Some(3 * MIB), ok, &header::HeaderMap::new(), true));
+    assert!(!net.may_measure(None, ok, &ranges, true), "no length");
+    let mut off = net;
+    off.split.when = Splitting::Never;
+    assert!(!off.may_measure(Some(3 * MIB), ok, &ranges, true));
+}
+
+/// a slow stream of a file under the size that splits hands its answer over by time left, and
+/// more streams fetch the rest with the same version proof.
+#[test]
+fn a_slow_small_file_splits_by_time_left() {
+    let body = body(MIB);
+    let server = serve(body.clone(), SERVING);
+    let net = by_time(&server.url, 8);
+    let (_folder, cache) = cache();
+    let fetched = download(&net, &cache, &server.url, Expect::default());
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_eq!(fs::read(cache.object_path(&fetched.digest)).unwrap(), *body);
+    let heads = server.heads();
+    assert_eq!(net.work.counts().requests, heads.len() as u64);
+    assert_eq!(net.work.counts().resumes, 0);
+    assert!(!heads[0].contains("range:"), "{}", heads[0]);
+    assert_eq!(
+        heads.len() - parts(&server).len(),
+        1,
+        "the first answer is read on from where the one stream stopped"
+    );
+    assert!(server.most() >= 2, "{} streams at once", server.most());
+    assert!(server.most() <= crate::net::HOST_JOBS, "{}", server.most());
+    for head in &parts(&server) {
+        assert!(head.contains("if-range: \"v1\""), "{head}");
+    }
+}
+
+/// what keeps a slow small file on its one stream: a server without ranges, no proof of the
+/// version, splitting off, a rate cap that makes any stream look slow, no free slot, and a file
+/// under two of the smallest pieces.
+#[test]
+fn a_slow_small_file_stays_one_stream_when_it_may_not_split() {
+    type Row = (&'static str, Serving, u64, usize, fn(Net) -> Net);
+    let same: fn(Net) -> Net = |net| net;
+    let rows: [Row; 8] = [
+        (
+            "no ranges",
+            Serving {
+                ranges: false,
+                ..SERVING
+            },
+            MIB,
+            8,
+            same,
+        ),
+        (
+            "no validator",
+            Serving {
+                etag: None,
+                ..SERVING
+            },
+            MIB,
+            8,
+            same,
+        ),
+        (
+            "a weak validator",
+            Serving {
+                etag: Some("W/\"weak\""),
+                ..SERVING
+            },
+            MIB,
+            8,
+            same,
+        ),
+        ("turned off", SERVING, MIB, 8, |mut net| {
+            net.split.when = Splitting::Never;
+            net
+        }),
+        (
+            "a rate cap",
+            Serving {
+                rate: 64 * MIB,
+                ..SERVING
+            },
+            MIB,
+            8,
+            |net| net.with_rate(Some(Arc::new(Rate::new(2 * MIB)))),
+        ),
+        ("one job", SERVING, MIB, 1, same),
+        ("one slot at the host", SERVING, MIB, 8, |net| {
+            net.with_host_jobs(1)
+        }),
+        (
+            "under two pieces",
+            Serving {
+                rate: 64 * KIB,
+                ..SERVING
+            },
+            32 * KIB - 4,
+            8,
+            same,
+        ),
+    ];
+    for (why, serving, size, jobs, shape) in rows {
+        let body = body(size);
+        let server = serve(body.clone(), serving);
+        let net = shape(by_time(&server.url, jobs));
+        let (_folder, cache) = cache();
+        let fetched = download(&net, &cache, &server.url, Expect::default());
+        assert_eq!(fetched.digest, sha256(&body), "{why}");
+        assert_eq!(server.heads().len(), 1, "{why}: {:?}", server.heads());
+        assert_eq!(net.work.counts().retries, 0, "{why}");
+    }
+}
+
+/// a range answered with the whole file stops the split, and the first answer brings the rest.
+#[test]
+fn a_whole_answer_to_a_range_of_a_small_file_stops_splitting() {
+    let body = body(MIB);
+    let server = serve(
+        body.clone(),
+        Serving {
+            whole_for_parts: true,
+            ..SERVING
+        },
+    );
+    let net = by_time(&server.url, 8);
+    let (_folder, cache) = cache();
+    let fetched = download(&net, &cache, &server.url, Expect::default());
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_eq!(parts(&server).len(), 1, "no range is asked for after a 200");
+    assert_eq!(net.work.counts().retries, 0);
+    assert_eq!(from_the_start(&server), 1);
+}
+
+/// another `ETag` on the parts starts an unpinned file over once, as one stream, while a pinned
+/// file keeps its parts and its hash decides.
+#[test]
+fn a_small_file_whose_parts_change_version_starts_over_once_unless_pinned() {
+    let body = body(MIB);
+    let drifting = Serving {
+        drift: Some("\"v2\""),
+        ..SERVING
+    };
+    let server = serve(body.clone(), drifting);
+    let net = by_time(&server.url, 8);
+    let (_folder, unpinned) = cache();
+    let fetched = download(&net, &unpinned, &server.url, Expect::default());
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_eq!(from_the_start(&server), 2, "{:?}", server.heads());
+    let heads = server.heads();
+    assert!(!heads.last().unwrap().contains("range:"), "{heads:?}");
+    let server = serve(body.clone(), drifting);
+    let net = by_time(&server.url, 8);
+    let (_other, cache) = cache();
+    let expect = Expect {
+        sha256: Some(sha256(&body)),
+        ..Expect::default()
+    };
+    let fetched = download(&net, &cache, &server.url, expect);
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_ne!(parts(&server), Vec::<String>::new());
+    assert_eq!(from_the_start(&server), 1, "{:?}", server.heads());
+    assert!(server.heads().iter().all(|head| !head.contains("if-range")));
+}
+
+/// a part whose `Content-Range` says nothing readable cannot be joined, so the file starts over
+/// once, as one stream.
+#[test]
+fn a_malformed_range_starts_a_small_file_over_as_one_stream() {
+    let body = body(MIB);
+    let server = serve(
+        body.clone(),
+        Serving {
+            malformed: true,
+            ..SERVING
+        },
+    );
+    let net = by_time(&server.url, 8);
+    let (_folder, cache) = cache();
+    let fetched = download(&net, &cache, &server.url, Expect::default());
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_eq!(from_the_start(&server), 2, "{:?}", server.heads());
+    assert!(!server.heads().last().unwrap().contains("range:"));
+}
+
+/// parts from another version of a pinned file of the same size miss the pin, so the download
+/// starts over once, as one stream, and takes its name only with the pinned bytes.
+#[test]
+fn a_pinned_small_file_of_two_versions_starts_over_once_as_one_stream() {
+    let body = body(MIB);
+    let server = serve(
+        body.clone(),
+        Serving {
+            mixed: true,
+            ..SERVING
+        },
+    );
+    let net = by_time(&server.url, 8);
+    let (_folder, cache) = cache();
+    let restarts = AtomicUsize::new(0);
+    let fetch = Fetch {
+        expect: Expect {
+            sha256: Some(sha256(&body)),
+            ..Expect::default()
+        },
+        ..Fetch::new(server.url.clone())
+    };
+    let heard = |event| {
+        if matches!(event, Event::Restart(Restart::Mismatched)) {
+            restarts.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    };
+    let fetched = block_on(net.download(&fetch, &cache, &heard)).unwrap();
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_eq!(fs::read(cache.object_path(&fetched.digest)).unwrap(), *body);
+    assert_eq!(restarts.load(Ordering::SeqCst), 1);
+    assert_ne!(parts(&server), Vec::<String>::new());
+    assert_eq!(from_the_start(&server), 2, "{:?}", server.heads());
+    assert!(!server.heads().last().unwrap().contains("range:"));
+}
+
+/// slow small files at once share the host's slots: they never hold more than the host allows,
+/// and each arrives whole.
+#[test]
+fn several_slow_small_files_split_within_the_hosts_slots() {
+    let body = body(MIB);
+    let server = serve(body.clone(), SERVING);
+    let net = by_time(&server.url, 8);
+    let (_folder, cache) = cache();
+    let fetches: Vec<Fetch> = ["a.bin", "b.bin", "c.bin"]
+        .iter()
+        .map(|name| Fetch::new(server.url.join(name).unwrap()))
+        .collect();
+    let (a, b, c) = block_on(async {
+        tokio::join!(
+            net.download(&fetches[0], &cache, &|_| Ok(())),
+            net.download(&fetches[1], &cache, &|_| Ok(())),
+            net.download(&fetches[2], &cache, &|_| Ok(())),
+        )
+    });
+    for fetched in [a, b, c] {
+        assert_eq!(fetched.unwrap().digest, sha256(&body));
+    }
+    assert!(server.most() <= crate::net::HOST_JOBS, "{}", server.most());
+    assert_ne!(parts(&server), Vec::<String>::new());
+    assert_eq!(net.work.counts().requests, server.heads().len() as u64);
+}
+
+/// a small file behind a redirect splits at the server it was sent to, each part asked of the
+/// link it was given, under the slots of that link's host.
+#[test]
+fn a_slow_small_file_behind_a_redirect_splits_where_it_was_sent() {
+    use crate::net::scripted::{reply, route};
+    let body = body(MIB);
+    let server = serve(body.clone(), SERVING);
+    let target = server.url.to_string();
+    let (origin, asked) = route(move |_| reply("302 Found", &[("Location", &target)], b""));
+    let net = by_time(&server.url, 8);
+    net.typed(&origin);
+    let (_folder, cache) = cache();
+    let fetched = download(&net, &cache, &origin, Expect::default());
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_eq!(asked.lock().unwrap().len(), server.heads().len());
+    assert_ne!(parts(&server), Vec::<String>::new());
+    assert!(server.most() >= 2, "{} streams at once", server.most());
+    assert!(server.most() <= crate::net::HOST_JOBS, "{}", server.most());
+}
+
+/// the small-body path and the time rule never meet as a run starts: a body read whole in one
+/// step is under two of the smallest pieces, so it is never measured.
+#[test]
+fn a_body_read_whole_is_never_measured() {
+    let split = starting(Splitting::WhenSlow);
+    let net = {
+        let mut net = net(&Url::parse("http://127.0.0.1/").unwrap(), 8);
+        net.split = split;
+        net
+    };
+    let mut ranges = header::HeaderMap::new();
+    ranges.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+    let ok = StatusCode::OK;
+    assert!(!net.may_measure(Some(crate::net::download::SMALL_BODY), ok, &ranges, true));
+    assert!(net.may_measure(Some(2 * split.least), ok, &ranges, true));
+}
+
+/// a slow body small enough to be read whole, but one that may split, streams instead: it is
+/// recorded once a save is due, as any slow download is, then hands over, and arrives whole.
+#[test]
+fn a_slow_small_body_is_recorded_then_hands_over() {
+    let body = body(200 * KIB);
+    let server = serve(
+        body.clone(),
+        Serving {
+            rate: 64 * KIB,
+            ..SERVING
+        },
+    );
+    let mut net = by_time(&server.url, 8);
+    // a save is due a second before the first measure ends, as in a run
+    net.split.window = WINDOW;
+    let (_folder, cache) = cache();
+    let crate::cache::Claim::Owned(partial) = cache.claim(server.url.as_str()).unwrap() else {
+        panic!("nothing else holds the download");
+    };
+    let fetch = Fetch {
+        claimed: Some(partial.clone()),
+        ..Fetch::new(server.url.clone())
+    };
+    let recorded = AtomicBool::new(false);
+    let heard = |event| {
+        if matches!(event, Event::Bytes(_))
+            && server.heads().len() == 1
+            && partial
+                .resumable()
+                .is_some_and(|(received, _)| received > 0)
+        {
+            recorded.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    };
+    let fetched = block_on(net.download(&fetch, &cache, &heard)).unwrap();
+    assert_eq!(fetched.digest, sha256(&body));
+    assert_eq!(fs::read(cache.object_path(&fetched.digest)).unwrap(), *body);
+    assert!(
+        recorded.load(Ordering::SeqCst),
+        "recorded before the hand over"
+    );
+    assert_ne!(parts(&server), Vec::<String>::new());
+    assert_eq!(from_the_start(&server), 1);
+}
+
+/// a slow download its server may send as a zip of the file, as kaggle sends one, splits into
+/// ranges of the zip with the zip's own version proof, and the file is taken out and checked
+/// against its pin once the zip is whole. the zip never takes a cache name.
+#[test]
+fn a_slow_zipped_download_splits_and_is_taken_out_after() {
+    let file = body(MIB);
+    let zip = crate::net::download::zipped_tests::stored_zip("big.csv", &file);
+    let server = serve(Arc::new(zip.clone()), SERVING);
+    let net = by_time(&server.url, 8);
+    let (_folder, cache) = cache();
+    let fetch = Fetch {
+        expect: Expect {
+            sha256: Some(sha256(&file)),
+            size: Some(MIB),
+            ..Expect::default()
+        },
+        member: Some("data/big.csv".to_owned()),
+        ..Fetch::new(server.url.clone())
+    };
+    let fetched = block_on(net.download(&fetch, &cache, &|_| Ok(()))).unwrap();
+    assert_eq!(fetched.digest, sha256(&file));
+    assert_eq!(fetched.size, MIB);
+    assert_eq!(
+        fetched.moved,
+        zip.len() as u64,
+        "no byte of the zip came twice"
+    );
+    assert_eq!(fs::read(cache.object_path(&fetched.digest)).unwrap(), *file);
+    assert!(cache.find(&sha256(&zip), None).is_none());
+    let parts = parts(&server);
+    assert_ne!(parts, Vec::<String>::new());
+    for head in &parts {
+        assert!(head.contains("if-range: \"v1\""), "{head}");
+    }
+    assert_eq!(from_the_start(&server), 1);
 }
 
 #[test]

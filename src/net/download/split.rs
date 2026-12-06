@@ -46,6 +46,10 @@ const FAILURES: u32 = 3;
 const LATE: u32 = 5;
 /// how many windows that second measurement takes.
 const LONG: u32 = 10;
+/// how long the rest of a file must take one slow stream before it hands over by time.
+const HORIZON: Duration = Duration::from_secs(10);
+/// the smallest piece a stream takes from another after a hand over by time.
+const LEAST_PIECE: u64 = 512 * 1024;
 
 /// the split settings a run starts with. tests set `FETCHLOOM_TEST_SPLIT` for small, quick
 /// splits, so a test of a slow download needs neither 64 MiB nor seconds.
@@ -58,6 +62,8 @@ pub(crate) fn starting(when: Splitting) -> Split {
             piece: 512 << 10,
             window: Duration::from_millis(200),
             slow: SLOW,
+            horizon: HORIZON,
+            least: LEAST_PIECE,
         };
     }
     Split {
@@ -66,6 +72,8 @@ pub(crate) fn starting(when: Splitting) -> Split {
         piece: SMALLEST_PIECE,
         window: WINDOW,
         slow: SLOW,
+        horizon: HORIZON,
+        least: LEAST_PIECE,
     }
 }
 
@@ -86,6 +94,8 @@ pub(super) struct Job<'a> {
     pub(super) on: Listener<'a>,
     /// the stream's measured rate before handover, in bytes a second.
     pub(super) measured: Option<f64>,
+    /// the smallest piece a stream takes from another.
+    pub(super) piece: u64,
 }
 
 pub(super) enum Streamed {
@@ -612,7 +622,7 @@ impl Net {
             let next = if board.stopped {
                 None
             } else {
-                board.assign(id, self.split.piece)
+                board.assign(id, shared.job.piece)
             };
             if next.is_none() {
                 board.give_back(id);
@@ -801,7 +811,7 @@ impl Net {
         }
         let permits = self.try_permit(shared.job.key)?;
         let id = board.shares.len();
-        board.assign(id, self.split.piece)?;
+        board.assign(id, shared.job.piece)?;
         tracing::debug!(id, "added a stream to a split download");
         Some((id, permits))
     }

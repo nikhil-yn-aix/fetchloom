@@ -218,12 +218,37 @@ pub(crate) struct Split {
     pub(crate) window: Duration,
     /// bytes a second below which one stream, over a window, hands over to be split.
     pub(crate) slow: u64,
+    /// a slow stream with fewer than two pieces left hands over still when it would take this
+    /// long or longer to fetch the rest.
+    pub(crate) horizon: Duration,
+    /// the smallest piece a stream takes from another after a hand over by time.
+    pub(crate) least: u64,
 }
 
 impl Split {
-    #[expect(clippy::cast_precision_loss, reason = "a rate is an estimate")]
-    fn hand_over(self, rate: f64, remaining: u64) -> bool {
-        rate < self.slow as f64 && remaining >= 2 * self.piece
+    /// the smallest piece a stream takes from another once one stream, measured at `rate` with
+    /// `remaining` bytes to go, hands its download over to be split, or none while it keeps it.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a rate is an estimate"
+    )]
+    fn hand_over(self, rate: f64, remaining: u64) -> Option<u64> {
+        // a rate that is no number is never slow
+        if rate.is_nan() || rate >= self.slow as f64 {
+            return None;
+        }
+        if remaining >= 2 * self.piece {
+            return Some(self.piece);
+        }
+        let seconds = self.horizon.as_secs_f64();
+        if remaining >= 2 * self.least && remaining as f64 >= rate * seconds {
+            // a quarter of the horizon at the rate, so a new stream's first round trips pay off
+            let piece = (rate * seconds / 4.0) as u64;
+            return Some(piece.clamp(self.least, self.piece.max(self.least)));
+        }
+        None
     }
 }
 

@@ -535,7 +535,7 @@ struct Told {
 
 /// the largest body read whole before it is written: one [`BATCH`], so it holds no more than a
 /// stream gathers for the writer thread.
-const SMALL_BODY: u64 = BATCH as u64;
+pub(super) const SMALL_BODY: u64 = BATCH as u64;
 
 /// what [`Net::attempt`] learned of an answer whose body [`Net::whole_small`] reads.
 struct Said {
@@ -754,6 +754,8 @@ enum Run {
         response: reqwest::Response,
         total: u64,
         rate: f64,
+        /// the smallest piece a stream takes from another.
+        piece: u64,
     },
 }
 
@@ -1605,8 +1607,10 @@ impl Net {
         let unproven = unproven(&fetch.sent(), &validators);
         let proven = unproven.is_none();
         let splits = state.split && self.may_split(total, status, &head, proven);
+        let measurable = state.split && self.may_measure(total, status, &head, proven);
         tracing::debug!(
             splits,
+            measurable,
             total,
             status = status.as_u16(),
             proven,
@@ -1641,9 +1645,10 @@ impl Net {
             self.started(on, total, 0, resumable)?;
         }
         let setup = Setup::new(self, fetch, &told, carried(&response));
+        // a body that may hand over to be split is measured as it streams, never read whole
         if offset == 0
             && status == StatusCode::OK
-            && !splits
+            && !measurable
             && let Some(total) = total.filter(|total| *total <= SMALL_BODY)
         {
             let opening = Opening {
@@ -1674,13 +1679,13 @@ impl Net {
         let short = headers::range_end(&head)
             .is_some_and(|last| total.is_some_and(|total| last.saturating_add(1) < total));
         let gaps = kept > 0 || (short && status == StatusCode::PARTIAL_CONTENT);
-        let at_once = self.split.when == Splitting::Always || gaps;
-        let watch = total.filter(|_| splits || gaps);
+        let at_once = (splits && self.split.when == Splitting::Always) || gaps;
+        let watch = total.filter(|_| measurable || gaps);
         // a stream held back by FETCHLOOM_RATE looks slow, and more streams share the same cap
         let monitor = watch.filter(|_| self.rate.is_none());
         let capped = bounded(fetch, offset, on);
-        let (writer, response, total, measured) = match watch {
-            Some(total) if at_once => (writer, response, total, None),
+        let (writer, response, total, measured, piece) = match watch {
+            Some(total) if at_once => (writer, response, total, None, self.split.piece),
             // a body of no stated length ends with its connection, so one that ends before the
             // pinned size was cut on its way, as a stated length would have shown
             _ => match self
@@ -1714,7 +1719,8 @@ impl Net {
                     response,
                     total,
                     rate,
-                } => (writer, response, total, Some(rate)),
+                    piece,
+                } => (writer, response, total, Some(rate), piece),
             },
         };
         let job = split::Job {
@@ -1723,10 +1729,12 @@ impl Net {
             validators: &validators,
             pinned: fetch.sent().pins(),
             mirror: fetch.mirror,
-            grow: splits,
+            // a file under the size that splits grows only once its one stream proved slow
+            grow: splits || measured.is_some(),
             total,
             on,
             measured,
+            piece,
         };
         let (writer, pieced) = match self
             .split(job, writer, response, &mut state.split, &mut state.permits)
@@ -1974,8 +1982,34 @@ impl Net {
         head: &reqwest::header::HeaderMap,
         proven: bool,
     ) -> bool {
-        self.split.when != Splitting::Never
+        Self::joins(self.split.when, status, head, proven)
             && total.is_some_and(|total| total >= self.split.above)
+    }
+
+    /// whether the one stream of a file of `total` bytes is measured, so it may hand over to be
+    /// split once it proves slow: one that holds two of the smallest pieces, from a server that
+    /// serves ranges, with proof the pieces belong to one version. a file under the size that
+    /// splits may split only once its stream handed over.
+    fn may_measure(
+        &self,
+        total: Option<u64>,
+        status: StatusCode,
+        head: &reqwest::header::HeaderMap,
+        proven: bool,
+    ) -> bool {
+        Self::joins(self.split.when, status, head, proven)
+            && total.is_some_and(|total| total >= self.split.above.min(2 * self.split.least))
+    }
+
+    /// whether answers to ranges may join into one file: splitting is on, the server serves
+    /// ranges, and there is proof the pieces belong to one version.
+    fn joins(
+        when: Splitting,
+        status: StatusCode,
+        head: &reqwest::header::HeaderMap,
+        proven: bool,
+    ) -> bool {
+        when != Splitting::Never
             && (status == StatusCode::PARTIAL_CONTENT || headers::accepts_ranges(head))
             && proven
     }
@@ -2107,10 +2141,11 @@ impl Net {
             .await
             .map_err(|err| Failure::Final(local(&io::Error::other(err))))?
             .map_err(|err| Failure::Final(local(&err)))?;
-        if let Some((total, rate)) = body? {
+        if let Some((total, rate, piece)) = body? {
             tracing::debug!(
                 url = %crate::shown::Shown(url),
                 rate,
+                piece,
                 at = writer.written(),
                 "one stream is slow, so the download splits"
             );
@@ -2119,6 +2154,7 @@ impl Net {
                 response,
                 total,
                 rate,
+                piece,
             });
         }
         if let Some(total) = total
@@ -2142,7 +2178,7 @@ impl Net {
         reached: u64,
         on: Listener<'_>,
         watch: Option<u64>,
-    ) -> Result<Option<(u64, f64)>, Failure> {
+    ) -> Result<Option<(u64, f64, u64)>, Failure> {
         let mut batch = Batch::default();
         let read = self
             .read_batches(url, response, sender, &mut batch, reached, on, watch)
@@ -2166,7 +2202,7 @@ impl Net {
         mut reached: u64,
         on: Listener<'_>,
         watch: Option<u64>,
-    ) -> Result<Option<(u64, f64)>, Failure> {
+    ) -> Result<Option<(u64, f64, u64)>, Failure> {
         let window = self.split.window;
         let lap = tokio::time::sleep(window);
         tokio::pin!(lap);
@@ -2217,9 +2253,9 @@ impl Net {
                     #[expect(clippy::cast_precision_loss, reason = "a rate needs no exact count")]
                     let rate = moved as f64 / seconds;
                     if let Some(total) = watch
-                        && self.split.hand_over(rate, total.saturating_sub(reached))
+                        && let Some(piece) = self.split.hand_over(rate, total.saturating_sub(reached))
                     {
-                        break Ok(Some((total, rate)));
+                        break Ok(Some((total, rate, piece)));
                     }
                     (since, moved) = (now, 0);
                     lap.as_mut().reset(tokio::time::Instant::now() + window);
