@@ -54,6 +54,24 @@ $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
 
 Commit `data.toml` and `data.lock` (and `data.lock.d` when it exists). Leave `data/` out; fetchloom writes its `.gitignore`. A teammate who clones the project runs `fetchloom sync` and gets the same bytes. Code asks for the folder instead of hardcoding it: `fetchloom path iris`, or `fetchloom.path("iris")` in Python.
 
+Don't know the exact link? Words open a picker at a terminal, here choosing the first match:
+
+```text
+$ fetchloom add iris
+  Searching hugging face, kaggle, zenodo, GEO and openneuro for "iris"
+  which one?  ↑↓ move · 1-9 or enter choose · q cancel
+  ›  1 kaggle:uciml/iris                    Iris Species      3.6 KiB  973k downloads
+     2 hf:datasets/scikit-learn/iris                         18.1 KiB   19k downloads
+     3 hf:datasets/Carraskito/IRIS                           71.6 GiB    7k downloads
+     …
+      Chose kaggle:uciml/iris
+   Resolved kaggle:uciml/iris@2 · Iris Species · 2 files · 15.0 KiB · license CC0: Public Domain
+ Downloaded 2 files · 15.0 KiB in 235 ms
+      Added iris-species, its files are in data/iris-species
+```
+
+Scripts get no picker: they name the exact id, such as `kaggle:uciml/iris`, and `fetchloom search iris` lists them.
+
 ## Install
 
 ```sh
