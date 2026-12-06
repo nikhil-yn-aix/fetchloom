@@ -284,6 +284,14 @@ impl Location {
         native::fstatfs(&self.root).map_or(Filesystem::Other, |stat| Filesystem::of_stat(&stat))
     }
 
+    /// the filesystem this location's own folder is on, which a nested mount makes differ from
+    /// the root's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn folder_filesystem(&self) -> Filesystem {
+        native::fstatfs(&self.parent.file)
+            .map_or(Filesystem::Other, |stat| Filesystem::of_stat(&stat))
+    }
+
     pub(super) fn other_device(&self) -> bool {
         // a folder that cannot be read is treated as another drive, which flushes its own copy
         self.parent

@@ -9,3 +9,4 @@ The first release. fetchloom puts the exact data a project needs onto any machin
 - `get` downloads one link without a project, and `search` finds datasets.
 - Installers for Linux, macOS and Windows, Python wheels, Debian packages and an apt repository. Release files carry a checksum and a build attestation, and the apt repository is signed.
 - A download of 256 KiB or less is written to the cache in one step, which makes many small files faster to fetch.
+- Placing cached files into a new project waits on fewer disk flushes. The `.gitignore` in `.fetchloom` takes its name without one, and on XFS a reflink of a cached file does too.

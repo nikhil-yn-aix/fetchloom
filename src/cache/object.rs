@@ -416,8 +416,9 @@ impl Batch {
     /// whether the cache is on xfs, where flushing 10,000 new small files took three times as
     /// long as on ext4, and a flush started while they were written made unpacking them faster.
     pub(crate) fn is_xfs(&self) -> bool {
-        const XFS_SUPER_MAGIC: i128 = 0x5846_5342;
-        rustix::fs::fstatfs(&self.file).is_ok_and(|stat| i128::from(stat.f_type) == XFS_SUPER_MAGIC)
+        rustix::fs::fstatfs(&self.file).is_ok_and(|stat| {
+            crate::space::Filesystem::of_stat(&stat) == crate::space::Filesystem::Xfs
+        })
     }
 
     /// whether the cache is on btrfs, where every create, link and unlink in it queues on the

@@ -132,6 +132,9 @@ pub(crate) struct Placer {
     /// what every clone does instead of asking the filesystem, as a disk that clones would.
     #[cfg(all(test, target_os = "linux"))]
     clone_with: Option<fn(&File, &File) -> io::Result<()>>,
+    /// the filesystem every clone's folder is taken to be on, rather than the one it is on.
+    #[cfg(all(test, target_os = "linux"))]
+    clone_filesystem: Option<Filesystem>,
     /// what a test sees of each new file [`Placer::flush_new`] flushes, right before the flush.
     #[cfg(test)]
     flushing: Option<Box<Flushing>>,
@@ -378,6 +381,8 @@ impl Placer {
             link_refusal: None,
             #[cfg(all(test, target_os = "linux"))]
             clone_with: None,
+            #[cfg(all(test, target_os = "linux"))]
+            clone_filesystem: None,
             #[cfg(test)]
             flushing: None,
             threads: Threads::default(),
@@ -602,7 +607,7 @@ impl Placer {
                 && placed
                     .1
                     .as_ref()
-                    .is_ok_and(|placed| flushes_alone(placed.method()));
+                    .is_ok_and(|placed| flushes_alone(placed.method(), this.filesystem()));
             done.push(placed);
             done.extend(if flushing {
                 run_flushing(rest, threads, put)
@@ -660,11 +665,13 @@ impl Placer {
         if self.can_reflink.load(Ordering::Relaxed) {
             check_object(object)?;
             #[cfg(target_os = "linux")]
-            let cloned = {
+            let cloned = if self.names_clones_unflushed(&location) {
+                self.clone_at(object, &location, writable, false, false)
+            } else {
                 let flush = Self::flushes_alone(&location, batch);
                 self.clone_at(object, &location, writable, batch && !flush, flush)
-                    .map(Ok)
-            };
+            }
+            .map(Ok);
             #[cfg(not(target_os = "linux"))]
             let cloned = reflink(object, &location, writable)
                 .map(|sealed| sealed.map(|metadata| Put::Placed(Method::Reflink, metadata)));
@@ -1073,7 +1080,8 @@ impl Placer {
     /// folder, and never a copy. each link is made under a hidden name beside its file. once
     /// `holds` says the file holds its object's bytes, the link is renamed over it while
     /// `unchanged` says it still looks as it did, so the file keeps its bytes until the link takes
-    /// its name. a linux clone in a batch of many waits for one flush first, as a copy does. the
+    /// its name. a linux clone in a batch of many waits for one flush first, as a copy does,
+    /// except on xfs. the
     /// first file goes alone to learn what the disk allows, and `holds` runs outside the folder
     /// permits, so reading a file holds up no change in its folder.
     pub(crate) fn relink_all(
@@ -1203,9 +1211,10 @@ impl Placer {
         failed.map_or(Ok(None), Err)
     }
 
-    /// a clone of `object` under a hidden name at `location`, with the mode a placed clone gets,
-    /// and whether it waits for the batch's flush: on linux a clone is held to a copy's rule,
-    /// since a crash can empty one whose blocks are not on disk yet.
+    /// a clone of the cache object `object` under a hidden name at `location`, with the mode a
+    /// placed clone gets, and whether it waits for the batch's flush: on linux a clone is held to
+    /// a copy's rule, since a crash can empty one whose blocks are not on disk yet, except where
+    /// [`Placer::names_clones_unflushed`] says it needs no flush.
     #[cfg(target_os = "linux")]
     fn stage_clone(
         &self,
@@ -1215,13 +1224,14 @@ impl Placer {
     ) -> io::Result<(Staged, bool)> {
         let source = read_unfollowed(object)?;
         let mode = clone_mode(&source.metadata()?.permissions(), false);
-        let waits = batch && !Self::flushes_alone(location, batch);
+        let unflushed = self.names_clones_unflushed(location);
+        let waits = !unflushed && batch && !Self::flushes_alone(location, batch);
         let (staged, file) = location.create(mode, !waits)?;
         self.seal_clone(&file, &source, mode)?;
         if waits {
             self.unflushed.store(true, Ordering::Relaxed);
-        } else {
-            file.sync_all()?;
+        } else if !unflushed {
+            self.flush_new(&file)?;
         }
         Ok((staged, waits))
     }
@@ -1279,6 +1289,8 @@ impl Placer {
     /// final mode, as an interrupted clone would leave an empty file. a crash can empty a clone
     /// whose blocks are not on disk yet, so it takes its name only once they are, as a copy does:
     /// with `batch` it waits for [`Placer::flush_copies`], else `flush` flushes it on its own.
+    /// a clone of a cache object where [`Placer::names_clones_unflushed`] says so asks for
+    /// neither.
     #[cfg(target_os = "linux")]
     fn clone_at(
         &self,
@@ -1299,9 +1311,29 @@ impl Placer {
         }
         let metadata = publish_new(location, mode, |file| {
             seal(file)?;
-            if flush { file.sync_all() } else { Ok(()) }
+            if flush { self.flush_new(file) } else { Ok(()) }
         })?;
         Ok(Put::Placed(Method::Reflink, metadata))
+    }
+
+    /// whether a clone of a cache object at `location` takes its name without a flush. only xfs,
+    /// read on the clone's own folder: its one ordered log recovers the clone before the rename
+    /// that names it, and the object's blocks were flushed before the object took its name.
+    /// btrfs's tree log gives no such order, and other filesystems that clone are unproven.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "tests choose the filesystem through the placer"
+        )
+    )]
+    fn names_clones_unflushed(&self, location: &Location) -> bool {
+        #[cfg(test)]
+        if let Some(filesystem) = self.clone_filesystem {
+            return filesystem == Filesystem::Xfs;
+        }
+        location.folder_filesystem() == Filesystem::Xfs
     }
 
     /// gives `file`, a new hidden file, a clone's `mode` and the blocks of `source`.
@@ -1549,12 +1581,12 @@ fn flushers(items: usize, cap: Threads) -> usize {
     cap.limit(threads.min(FLUSHERS).min(items))
 }
 
-/// whether a file placed by `method` outside a batch flushed on its own: a copy does, and on linux
-/// a clone, whose blocks a crash could otherwise lose.
-fn flushes_alone(method: Method) -> bool {
+/// whether a file placed by `method` on `filesystem` outside a batch flushed on its own: a copy
+/// does, and on linux a clone, whose blocks a crash could otherwise lose, except on xfs.
+fn flushes_alone(method: Method, filesystem: Filesystem) -> bool {
     match method {
         Method::Copy => true,
-        Method::Reflink => cfg!(target_os = "linux"),
+        Method::Reflink => cfg!(target_os = "linux") && filesystem != Filesystem::Xfs,
         Method::Hardlink => false,
     }
 }

@@ -43,7 +43,7 @@ Each entry gives its reason and its cost. The measured gains come from the 0.1.0
 
 **Start write-back early.** On Linux the disk is asked to begin writing each 8 MiB a download has written (`WRITEBACK_STEP` in `src/cache/partial.rs`), unless those bytes took more than 10 s to arrive. *Why:* a big download that waited for the closing flush to start writing made the end of every run slow. *Cost:* advice only; the closing flush still decides durability. <!-- number from the benchmark -->
 
-**Place by reflink, hardlink, then copy.** The cheapest way that works, in the order [cache and placement](../cache-and-placement.md#placing) gives. *Why:* ten projects share one cached file at no bytes. *Cost:* hardlinks need sealing and damage marks to catch edits through them. A `Placer` remembers what a disk refused. <!-- number from the benchmark -->
+**Place by reflink, hardlink, then copy.** The cheapest way that works, in the order [cache and placement](../cache-and-placement.md#placing) gives. A hardlink, and on XFS a clone of a cached file, takes its name without a flush, as [decisions](../decisions.md#name-a-clone-without-a-flush-only-on-xfs) explains. *Why:* ten projects share one cached file at no bytes, and a flush there would wait on blocks already on disk. *Cost:* hardlinks need sealing and damage marks to catch edits through them. A `Placer` remembers what a disk refused. <!-- number from the benchmark -->
 
 **Byte-aware verification workers.** Verification threads are sized by bytes as well as file count, so a few huge files don't leave CPUs idle. *Cost:* more scheduling code. <!-- number from the benchmark -->
 

@@ -428,6 +428,7 @@ fn a_clone_takes_the_place_of_a_copy_only_once_flushed() {
         let mut placer = Placer::starting_at(root.clone(), Method::Reflink, None);
         // the test's disk may clone nothing, so its clone writes the bytes instead
         placer.clone_with = Some(|file, source| io::copy(&mut &*source, &mut &*file).map(drop));
+        placer.clone_filesystem = Some(Filesystem::Other);
         // syncfs rejects an O_PATH handle, so a batch that waits for one flush fails
         let handle = rustix::fs::open(folder.path(), OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
         placer.batch.set(Some(File::from(handle.unwrap()))).unwrap();
@@ -1320,52 +1321,165 @@ fn only_a_placement_of_many_copies_waits_for_one_flush() {
     }
 }
 
-/// a clone takes its name only once its blocks are on disk, as a copy does, since a crash can
-/// empty a clone whose blocks are not. in a placement of many files it waits for the one flush,
-/// which names none when it fails. in a placement of a few it is flushed on its own.
+/// a placer under `root` whose clones copy bytes, as the test's disk may clone nothing, and whose
+/// clones' folders are taken to be on `filesystem`. its batch flush always fails, since syncfs
+/// rejects an `O_PATH` handle, and it counts each file flushed on its own.
+#[cfg(target_os = "linux")]
+fn cloning_placer(
+    folder: &Path,
+    root: PathBuf,
+    filesystem: Filesystem,
+) -> (Placer, Arc<std::sync::Mutex<Vec<u64>>>) {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
+    let flushed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&flushed);
+    let mut placer = Placer::starting_at(root, Method::Reflink, None)
+        .observing_flushes(move |file| seen.lock().unwrap().push(file.metadata().unwrap().ino()));
+    placer.clone_with = Some(|file, source| io::copy(&mut &*source, &mut &*file).map(drop));
+    placer.clone_filesystem = Some(filesystem);
+    let handle = rustix::fs::open(folder, OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
+    placer.batch.set(Some(File::from(handle.unwrap()))).unwrap();
+    (placer, flushed)
+}
+
+/// places the cached `object` at each of `destinations`, as sync does.
+#[cfg(target_os = "linux")]
+fn place_each(
+    placer: &mut Placer,
+    object: &Path,
+    destinations: &[PathBuf],
+) -> Vec<io::Result<(Method, u64)>> {
+    placer.place_all(
+        destinations.len(),
+        |index| Order {
+            object: object.to_path_buf(),
+            destination: destinations[index].clone(),
+            writable: false,
+            size: CONTENTS.len() as u64,
+        },
+        Metadata::len,
+    )
+}
+
+/// on xfs a clone of a cache object takes its name at once, as a hardlink does: the object's
+/// blocks were flushed before it took its name, and xfs's log recovers the clone before the rename
+/// that names it. so no clone is flushed, alone or in the batch flush that would fail here, when
+/// placing or relinking a few files or many.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_clone_waits_for_the_flush_as_a_copy_does() {
+fn a_clone_on_xfs_takes_its_name_without_a_flush() {
     use crate::volume::MOST_FLUSHED_ALONE;
-    use rustix::fs::{Mode, OFlags};
 
     let (folder, object) = cache(true);
     for files in [MOST_FLUSHED_ALONE, MOST_FLUSHED_ALONE + 1] {
         let root = folder.path().join(format!("data-{files}"));
-        let mut placer = Placer::starting_at(root.clone(), Method::Reflink, None);
-        // the test's disk may clone nothing, so its clone writes the bytes instead
-        placer.clone_with = Some(|file, source| io::copy(&mut &*source, &mut &*file).map(drop));
-        // syncfs rejects an O_PATH handle, so a placement that waits for one flush fails
-        let handle = rustix::fs::open(folder.path(), OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
-        placer.batch.set(Some(File::from(handle.unwrap()))).unwrap();
+        let (mut placer, flushed) = cloning_placer(folder.path(), root.clone(), Filesystem::Xfs);
         let destinations: Vec<PathBuf> = (0..files)
-            .map(|index| root.join(format!("{index}.csv")))
+            .map(|index| root.join("placed").join(format!("{index}.csv")))
+            .collect();
+        let copies: Vec<PathBuf> = (0..files)
+            .map(|index| root.join("copied").join(format!("{index}.csv")))
             .collect();
 
-        let results = placer.place_all(
+        let results = place_each(&mut placer, &object, &destinations);
+        fs::create_dir(root.join("copied")).unwrap();
+        for copy in &copies {
+            fs::write(copy, CONTENTS).unwrap();
+        }
+        let relinked = placer.relink_all(
             files,
-            |index| Order {
+            |index| Relink {
                 object: object.clone(),
-                destination: destinations[index].clone(),
-                writable: false,
-                size: CONTENTS.len() as u64,
+                destination: copies[index].clone(),
             },
-            Metadata::len,
+            |_| Some(true),
+            |_, _| true,
         );
 
-        if files > MOST_FLUSHED_ALONE {
-            for result in &results {
-                let failed = result.as_ref().unwrap_err();
-                assert!(failed.to_string().contains("could not flush"), "{failed}");
+        for result in &results {
+            assert_eq!(result.as_ref().unwrap().0, Method::Reflink, "{results:?}");
+        }
+        assert!(
+            relinked
+                .iter()
+                .all(|result| matches!(result, Relinked::Linked(Method::Reflink, _))),
+            "{relinked:?}"
+        );
+        for path in destinations.iter().chain(&copies) {
+            assert_eq!(fs::read_to_string(path).unwrap(), CONTENTS);
+        }
+        assert_eq!(placed_names(&root.join("placed")).len(), files);
+        assert_eq!(placed_names(&root.join("copied")).len(), files);
+        assert_eq!(*flushed.lock().unwrap(), Vec::<u64>::new());
+    }
+}
+
+/// a crash can empty a clone whose blocks are not on disk yet, and only xfs is shown to order a
+/// clone before its name, so on btrfs or a filesystem not told apart a clone takes its name only
+/// once flushed, as a copy does. in a placement of many it waits for the one flush, which names
+/// none when it fails, and in a placement of a few each is flushed on its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_clone_elsewhere_still_flushes() {
+    use crate::volume::MOST_FLUSHED_ALONE;
+    use std::os::unix::fs::MetadataExt;
+
+    let (folder, object) = cache(true);
+    for filesystem in [Filesystem::Btrfs, Filesystem::Other] {
+        for files in [MOST_FLUSHED_ALONE, MOST_FLUSHED_ALONE + 1] {
+            let root = folder.path().join(format!("data-{filesystem:?}-{files}"));
+            let (mut placer, flushed) = cloning_placer(folder.path(), root.clone(), filesystem);
+            let destinations: Vec<PathBuf> = (0..files)
+                .map(|index| root.join(format!("{index}.csv")))
+                .collect();
+
+            let results = place_each(&mut placer, &object, &destinations);
+
+            if files > MOST_FLUSHED_ALONE {
+                for result in &results {
+                    let failed = result.as_ref().unwrap_err();
+                    assert!(failed.to_string().contains("could not flush"), "{failed}");
+                }
+                assert!(destinations.iter().all(|path| !path.exists()));
+                assert!(flushed.lock().unwrap().is_empty());
+            } else {
+                for result in &results {
+                    assert_eq!(result.as_ref().unwrap().0, Method::Reflink, "{results:?}");
+                }
+                let mut named: Vec<u64> = destinations
+                    .iter()
+                    .map(|path| fs::metadata(path).unwrap().ino())
+                    .collect();
+                let mut flushed = flushed.lock().unwrap().clone();
+                named.sort_unstable();
+                flushed.sort_unstable();
+                assert_eq!(flushed, named, "{filesystem:?}");
             }
-            assert!(destinations.iter().all(|path| !path.exists()));
-        } else {
-            for result in &results {
-                assert_eq!(result.as_ref().unwrap().0, Method::Reflink, "{results:?}");
-            }
-            assert_eq!(fs::read_to_string(&destinations[0]).unwrap(), CONTENTS);
         }
     }
+}
+
+/// copying a project file clones bytes that may not be on disk yet, so even on xfs the clone is
+/// flushed before it takes its name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_clone_of_a_project_file_still_flushes() {
+    use std::os::unix::fs::MetadataExt;
+
+    let folder = TempDir::new().unwrap();
+    let root = folder.path().join("data");
+    fs::create_dir(&root).unwrap();
+    let from = root.join("iris.csv");
+    fs::write(&from, CONTENTS).unwrap();
+    let to = root.join("iris.csv.changed");
+    let (placer, flushed) = cloning_placer(folder.path(), root, Filesystem::Xfs);
+
+    assert_eq!(placer.copy_file(&from, &to, true).unwrap(), Method::Reflink);
+
+    assert_eq!(fs::read_to_string(&to).unwrap(), CONTENTS);
+    assert_eq!(*flushed.lock().unwrap(), [fs::metadata(&to).unwrap().ino()]);
 }
 
 #[test]

@@ -12,7 +12,8 @@ pub(crate) const FAT_LARGEST: u64 = (1 << 32) - 1;
 
 /// what a disk is formatted as, as far as fetchloom's work changes with it. FAT and exFAT make no
 /// links and change one folder at a time, FAT holds no file past [`FAT_LARGEST`], HFS+ keeps
-/// creation times to the whole second, and btrfs places files faster on a few threads.
+/// creation times to the whole second, btrfs places files faster on a few threads, and xfs names
+/// a clone of a cache object without a flush.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Filesystem {
     /// FAT32, or FAT12 and FAT16 on smaller disks.
@@ -21,6 +22,7 @@ pub(crate) enum Filesystem {
     /// HFS+, or the HFS before it.
     Hfs,
     Btrfs,
+    Xfs,
     Other,
 }
 
@@ -37,6 +39,8 @@ impl Filesystem {
             Filesystem::Hfs
         } else if is(&["btrfs"]) {
             Filesystem::Btrfs
+        } else if is(&["xfs"]) {
+            Filesystem::Xfs
         } else {
             Filesystem::Other
         }
@@ -50,6 +54,7 @@ impl Filesystem {
             0x2011_bab0 => Filesystem::Exfat,
             0x482b | 0x4244 => Filesystem::Hfs,
             0x9123_683e => Filesystem::Btrfs,
+            0x5846_5342 => Filesystem::Xfs,
             _ => Filesystem::Other,
         }
     }
@@ -266,7 +271,7 @@ mod tests {
         for name in ["hfs", "HFS", "hfsplus"] {
             assert_eq!(Filesystem::named(name), Filesystem::Hfs, "{name}");
         }
-        for name in ["ntfs", "refs", "apfs", "ext4", "xfs", "not-exfat", ""] {
+        for name in ["ntfs", "refs", "apfs", "ext4", "not-exfat", ""] {
             assert_eq!(Filesystem::named(name), Filesystem::Other, "{name}");
         }
         assert_eq!(Filesystem::from_magic(0x4d44), Filesystem::Fat);
@@ -275,9 +280,11 @@ mod tests {
         assert_eq!(Filesystem::from_magic(0x4244), Filesystem::Hfs);
         assert_eq!(Filesystem::from_magic(0x9123_683e), Filesystem::Btrfs);
         assert_eq!(Filesystem::named("btrfs"), Filesystem::Btrfs);
+        assert_eq!(Filesystem::from_magic(0x5846_5342), Filesystem::Xfs);
+        assert_eq!(Filesystem::named("xfs"), Filesystem::Xfs);
         assert!(!Filesystem::Hfs.serializes() && Filesystem::Exfat.serializes());
         assert!(!Filesystem::Btrfs.serializes() && Filesystem::Btrfs.holds(FAT_LARGEST + 1));
-        for magic in [-1, 0, 0xef53, 0x5846_5342] {
+        for magic in [-1, 0, 0xef53] {
             assert_eq!(Filesystem::from_magic(magic), Filesystem::Other);
         }
     }

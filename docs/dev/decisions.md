@@ -3,7 +3,7 @@
 These are the choices a newcomer asks about first, each with a concrete case, the reason, what it costs, and what would make us look again. The headings are stable: other pages link to them, and a decision that is replaced stays here, with a line under its heading that reads `Replaced by` and links its successor.
 
 - Data: [identity by SHA-256](#files-are-identified-by-sha-256-and-size), [three files](#the-wish-the-finding-and-the-local-facts-are-three-files), [resolve only what drifted](#resolve-only-what-drifted), [archive trees](#an-archive-is-pinned-by-one-tree-hash), [exclude in data.toml](#exclude-is-a-pattern-in-datatoml-not-a-deletion)
-- Disk: [placing order](#place-by-reflink-then-hardlink-then-copy), [no-clobber publishing](#publish-by-a-name-that-refuses-a-taken-name), [birth-time dating](#date-each-object-by-its-birth), [batched flushing](#flush-a-group-of-small-files-once), [keep your edit](#keep-an-edited-file-and-move-it-aside-before-replacing)
+- Disk: [placing order](#place-by-reflink-then-hardlink-then-copy), [no-clobber publishing](#publish-by-a-name-that-refuses-a-taken-name), [birth-time dating](#date-each-object-by-its-birth), [batched flushing](#flush-a-group-of-small-files-once), [unflushed XFS clones](#name-a-clone-without-a-flush-only-on-xfs), [keep your edit](#keep-an-edited-file-and-move-it-aside-before-replacing)
 - Network: [split when slow](#split-a-download-only-after-it-proves-slow), [waiting for the network](#wait-for-a-lost-network-without-spending-tries), [silence, not total time](#limit-silence-not-total-time)
 - Trust: [mirrors from settings](#mirrors-come-from-settings-never-from-datatoml), [ask without a key first](#ask-without-a-key-first), [one host, one key](#a-key-goes-to-its-own-host-and-port-only), [never follow links](#never-follow-a-link-below-a-root), [reuse reads, never links](#reuse-other-caches-by-copying-never-linking)
 - Interface: [answer and story](#stdout-is-the-answer-stderr-is-the-story), [stable kinds and a harmless fix](#stable-error-kinds-and-a-fix-that-cant-hurt), [settings read once](#settings-are-read-once-in-one-order)
@@ -98,6 +98,16 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 **Cost.** Complexity in `src/cache/deferred.rs`, and a power cut loses unnamed partials.
 
 **Revisit if.** A cheaper per-file durability primitive appears.
+
+## Name a clone without a flush only on XFS
+
+**Context.** A new project takes 1,000 cached files as reflinks on XFS. A Linux clone waited for a flush before it took its name, since a crash can empty a clone whose blocks the filesystem hasn't committed. That flush was one `syncfs` of the whole filesystem, on the critical path of every such sync.
+
+**Choice.** A clone of a cache object on XFS takes its name without a flush, as a hardlink does. It writes no block of its own, since the object's blocks were flushed before the object took its name. XFS commits the clone and the rename that names it through one ordered log, and recovery replays a prefix of that log, so a recovered name means a recovered clone. Every other filesystem keeps the flush: btrfs, whose tree log doesn't promise that order, and NFS, overlayfs, OCFS2, bcachefs and any filesystem fetchloom can't identify, where it isn't proven. `Placer::copy_file` keeps the flush everywhere, because it clones a project file that may hold unflushed bytes. [Cache internals](cache-and-placement.md#placing) has the mechanism.
+
+**Cost.** A `statfs` per clone, and trust in XFS's log order. A crash test on Linux 7.0 backs it: XFS on a loop image under `dm-log-writes`, a cache of 1,000 objects, six of them 64 to 256 MiB in up to 162 extents. They were placed as reflinks into a new project, then 8,000 of them into another, then 8,000 more while another program forced the log every 100 ms. The log was replayed to 1,609 points, every entry across each placement and its state flush, and at each point every named file hashed to its pin, including nine states with only some files named. Seventeen shutdowns of XFS without a log flush, during and right after placing, gave the same.
+
+**Revisit if.** A crash test shows another filesystem recovers a clone before its name, or XFS stops logging a clone before the rename that follows it.
 
 ## Keep an edited file and move it aside before replacing
 
