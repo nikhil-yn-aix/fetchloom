@@ -74,7 +74,8 @@ struct Site {
     /// a request for a closed range was answered with the whole file.
     whole_sent: (Mutex<bool>, Condvar),
     stopped: AtomicBool,
-    active: AtomicUsize,
+    /// the connections being answered, each under the index of its request.
+    open: Mutex<Vec<(usize, TcpStream)>>,
     most: AtomicUsize,
 }
 
@@ -112,7 +113,7 @@ fn serve(body: Arc<Vec<u8>>, serving: Serving) -> Server {
         heads: Mutex::default(),
         whole_sent: (Mutex::new(false), Condvar::new()),
         stopped: AtomicBool::new(false),
-        active: AtomicUsize::new(0),
+        open: Mutex::default(),
         most: AtomicUsize::new(0),
     });
     let shared = site.clone();
@@ -165,10 +166,20 @@ fn answer(mut stream: TcpStream, site: &Site) {
         heads.push(head.clone());
         heads.len() - 1
     };
-    let now = site.active.fetch_add(1, Ordering::SeqCst) + 1;
+    // a client frees a slot when it drops a connection, which the thread answering it sees only
+    // at its next write, so the ones the client let go are dropped before this one is counted
+    let now = {
+        let mut open = site.open.lock().unwrap();
+        open.retain(|(_, other)| held(other));
+        open.push((index, stream.try_clone().unwrap()));
+        open.len()
+    };
     site.most.fetch_max(now, Ordering::SeqCst);
     respond(&mut stream, &head, site, index);
-    site.active.fetch_sub(1, Ordering::SeqCst);
+    site.open
+        .lock()
+        .unwrap()
+        .retain(|(other, _)| *other != index);
     let closed = head
         .lines()
         .any(|line| line.starts_with("range: bytes=") && !line.ends_with('-'));
@@ -269,6 +280,22 @@ fn respond(stream: &mut TcpStream, head: &str, site: &Site, index: usize) {
         if written.is_err() {
             return;
         }
+    }
+}
+
+/// whether the client still holds a connection another thread answers. it waits briefly for a
+/// byte rather than switching to non-blocking, which would also switch the answering thread's
+/// writes.
+fn held(stream: &TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+    match stream.peek(&mut [0u8; 1]) {
+        Ok(read) => read > 0,
+        Err(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
     }
 }
 
