@@ -33,7 +33,6 @@ pub(crate) struct Access {
     pub(crate) pace: &'static [Pace],
 }
 
-/// a set of origins.
 pub(crate) enum Origins {
     /// these origins alone, as `https://zenodo.org`. `https://*.ebi.ac.uk` stands for every host
     /// below `ebi.ac.uk` on https's own port.

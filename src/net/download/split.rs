@@ -806,7 +806,8 @@ impl Net {
         added
     }
 
-    /// a new stream, bounded by the host and job permits and the smallest useful range.
+    /// a new stream and its slots: none once the split stopped or may not grow, while the host has
+    /// no free slot, or when the board has no range for it.
     fn add_stream(
         &self,
         shared: &Streams<'_>,

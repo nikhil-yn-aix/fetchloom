@@ -151,7 +151,7 @@ impl Drop for Server {
     }
 }
 
-/// counts overlapping server responses; request permits are checked separately without sockets.
+/// answers one request, counting how many the server answers at once.
 fn answer(mut stream: TcpStream, site: &Site) {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))

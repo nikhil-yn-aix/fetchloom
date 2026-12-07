@@ -17,8 +17,9 @@ const PREFIX: &str = "site:";
 
 /// header names a saved header may not take. they are the names that frame a request or belong
 /// to one connection, which a server or a proxy would misread. they also include the cookie
-/// names, which `--cookies` keeps by cookie rules. the rest are names fetchloom sets itself to
-/// resume and check downloads.
+/// names, which `--cookies` keeps by cookie rules. the rest fetchloom keeps for itself: the range
+/// and validators that resume a download, the encoding that would change the bytes it checks,
+/// and its user agent.
 const REFUSED: [&str; 22] = [
     "host",
     "content-length",

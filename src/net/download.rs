@@ -683,7 +683,8 @@ struct Sent {
     permits: Option<super::Permits>,
 }
 
-/// splitting and request ownership across this file's retries.
+/// what one file's tries carry from one to the next: whether it may split, the slots it holds and
+/// how its earlier requests were answered.
 struct Transfer {
     split: bool,
     permits: Option<super::Permits>,
@@ -748,7 +749,7 @@ impl Drop for Unfinished<'_> {
 enum Run {
     /// every byte arrived.
     Whole(PartialWriter),
-    /// a measured stream hands its accepted bytes and remaining answer to the range scheduler.
+    /// a slow stream hands over its writer and the rest of its answer to be split.
     Handover {
         writer: PartialWriter,
         response: reqwest::Response,
@@ -2106,8 +2107,8 @@ impl Net {
         Ok(Ok(response))
     }
 
-    /// batches a single body on a writer thread, measuring eligible downloads before handing
-    /// their accepted offset and remaining response to the range scheduler.
+    /// writes one body through a writer thread, in batches. a stream that may split is measured,
+    /// and a slow one hands over its writer and the rest of its answer to be split.
     async fn stream(
         &self,
         url: &Url,
@@ -2769,7 +2770,6 @@ fn two_lengths(url: &Url, stated: u64, received: u64) -> Error {
     .help("the server states two lengths for the file, so neither can be trusted: ask its owner to fix the length it states, or download the file from another link")
 }
 
-/// whether a pinned version could not be read: refused, 401 or 403, or gone, 404 or 410.
 /// `fetch` for the object at `current` as it is now, not its pinned version: what it held or was
 /// pinned at stays behind. every field is named, so a new one gets decided here.
 fn as_it_is_now(fetch: &Fetch, current: Url) -> Fetch {
@@ -2797,6 +2797,8 @@ fn as_it_is_now(fetch: &Fetch, current: Url) -> Fetch {
     }
 }
 
+/// whether `error` says a pinned version could not be read: refused, 401 or 403, or gone,
+/// 404 or 410.
 fn unreadable(error: &Error) -> bool {
     matches!(error.kind, Kind::AuthRequired | Kind::ReferenceUnresolved)
 }

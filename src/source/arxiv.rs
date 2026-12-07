@@ -240,7 +240,6 @@ pub(crate) struct Paper {
 }
 
 impl Paper {
-    /// the paper at `version`.
     fn at(&self, version: u32) -> Paper {
         Paper {
             id: self.id.clone(),

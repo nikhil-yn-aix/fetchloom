@@ -176,9 +176,6 @@ fn summed(log: &mut [u8], page_size: usize) {
     }
 }
 
-/// a log whose page size is not the database's adds nothing: one SQLite wrote for a database
-/// of other pages, or this database's own frames under a header that names another size. SQLite
-/// before 3.54.0 read such a pair into memory it had not filled (CVE-2026-119375).
 /// a browser that checkpoints its log into its file and starts a new log between the reads of
 /// the two leaves pages of two moments, which hold the rows of neither. the read goes again.
 #[test]
@@ -215,6 +212,9 @@ fn a_log_restarted_while_the_file_was_read_is_read_again() {
     assert_eq!(rows.as_ref().ok(), Some(&120), "{rows:?}");
 }
 
+/// a log whose page size is not the database's adds nothing: one SQLite wrote for a database
+/// of other pages, or this database's own frames under a header that names another size. SQLite
+/// before 3.54.0 read such a pair into memory it had not filled (CVE-2026-119375).
 #[test]
 fn a_log_of_another_page_size_adds_nothing() {
     let folder = tempfile::tempdir().unwrap();

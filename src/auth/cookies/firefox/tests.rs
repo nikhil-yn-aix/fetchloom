@@ -108,7 +108,7 @@ fn the_profile_used_last_is_read_unless_one_is_named() {
         ),
     )
     .unwrap();
-    // times fat can hold: from 1980, in steps of two seconds
+    // even seconds after 1980, which a fat disk keeps exactly
     let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
     for (file, changed) in [
         (&used, 1_700_000_200),

@@ -220,8 +220,8 @@ fn a_missing_release_and_a_hidden_project_say_which_they_are() {
     assert!(keyed.need.is_none(), "a key went already");
 }
 
-/// a project gitlab.com shows no key it was sent names that key, as hugging face's refusal does.
-/// a person then checks the key as well as the path.
+/// a project gitlab.com does not show to the key sent with the request names that key, as hugging
+/// face's refusal does. a person then checks the key as well as the path.
 #[test]
 fn a_hidden_project_names_the_key_that_went() {
     crate::source::TEST_VARIABLES.with_borrow_mut(|set| set.push(("GITLAB_TOKEN", "glpat-test")));

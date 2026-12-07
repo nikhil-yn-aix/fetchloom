@@ -540,8 +540,6 @@ fn a_refusal_names_what_was_saved_and_how_to_save_it_again() {
     assert!(mark("https://elsewhere.lab/file").is_none());
 }
 
-/// a web page where a file was expected, once a saved credential went, is the site's sign-in
-/// page, unless the person asked for a page or the link names one.
 /// the refusal, if any, of a web page of `kind` that came from `from` for `link` once `net`
 /// sent its saved credential, the person having `asked` for a page or not.
 fn judged(net: &Net, link: &str, from: &str, kind: &str, asked: bool) -> Option<Error> {
@@ -556,6 +554,8 @@ fn judged(net: &Net, link: &str, from: &str, kind: &str, asked: bool) -> Option<
     sign_in_page(&response, &Url::parse(from).unwrap(), &link, asked)
 }
 
+/// a web page where a file was expected, once a saved credential went, is the site's sign-in
+/// page, unless the person asked for a page or the link names one.
 #[test]
 fn a_web_page_after_a_saved_credential_went_is_its_sign_in_page() {
     let net = net(vec![

@@ -32,7 +32,7 @@ async fn a_stalled_adaptive_stream_keeps_its_idle_deadline() {
     let mut reading =
         std::pin::pin!(net.read_stream(&url, &mut chunks, &sender, 0, &listener, Some(4096)));
     assert!(poll(reading.as_mut()).is_pending());
-    // only 1024 bytes remain, so probe windows cannot hand the body to another stream
+    // with 1024 bytes left, under two pieces, no window hands the body over
     for _ in 0..12 {
         tokio::time::advance(std::time::Duration::from_millis(20)).await;
         assert!(poll(reading.as_mut()).is_pending());
@@ -222,7 +222,7 @@ async fn an_uncontended_claim_rechecks_bytes_published_after_the_cache_miss() {
                 },
             )
             .unwrap();
-        // publication wins before the first claim attempt, so no contention was observed
+        // the bytes were published before the claim, so the claim finds them and asks nothing
         let fetched = tokio::select! {
             result = net.claim_and_download(&fetch, &cache, None, &|_| Ok(())) => result.unwrap(),
             _ = server.accept() => panic!("a newly claimed download fetched bytes already published after its cache miss"),
@@ -2937,7 +2937,7 @@ async fn waiting_for_an_answer_is_no_network_silence() {
     let first = std::sync::atomic::AtomicBool::new(true);
     let asking = |_: Event| {
         if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            // advancing the virtual clock happens before advance's first yield
+            // one poll of `advance` moves the paused clock, so the answer takes 800 ms
             let mut answer =
                 std::pin::pin!(tokio::time::advance(std::time::Duration::from_millis(800)));
             let _ = poll(answer.as_mut());
@@ -3356,7 +3356,8 @@ fn the_transfer_time_leaves_out_the_wait_for_an_answer() {
     };
     // its last byte came 6 s in, after 4 s of waiting for the answer
     assert_eq!(took(&[fetched(6, 4)]), (2, 6));
-    // the download that did not wait ends later than the one that did, once it leaves its out
+    // the download that did not wait ends later than the one that did, once that one leaves its
+    // wait out
     assert_eq!(took(&[fetched(6, 4), fetched(3, 0)]), (3, 7));
     // one that waited is still the last to end when its own time is the longest
     assert_eq!(took(&[fetched(9, 1), fetched(3, 0)]), (8, 9));

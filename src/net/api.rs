@@ -45,7 +45,6 @@ pub(crate) struct Pin {
 }
 
 impl Pin {
-    /// the pin of `paths`.
     pub(crate) fn of<'a>(paths: impl IntoIterator<Item = &'a str>) -> Pin {
         use std::hash::Hasher as _;
         let mut pin = Pin { files: 0, paths: 0 };
@@ -743,7 +742,8 @@ impl Net {
     }
 }
 
-/// local catalog replay for CLI tests; release builds never read these overrides.
+/// where a CLI test's server stands in for a source's api, as a variable such as
+/// `FETCHLOOM_TEST_HF_API` names it, at the same path and query. only debug builds read these.
 #[cfg(debug_assertions)]
 fn test_endpoint(url: &Url) -> Option<Url> {
     let variable = match url.host_str()? {

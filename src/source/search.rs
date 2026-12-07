@@ -1,4 +1,5 @@
-//! dataset discovery across public catalogs, with no download or automatic selection.
+//! search of public catalogs for datasets and papers that match some words. it downloads nothing
+//! and picks nothing.
 
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};

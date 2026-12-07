@@ -1409,10 +1409,10 @@ const TELL_OUTAGE_AFTER: Duration = Duration::from_secs(5);
 /// no network, an address it no longer has, or a lookup DNS could not answer for now. that try
 /// spends none of the request's tries. the request waits, each wait a random part of a ceiling
 /// that doubles from a second up to 15 s, and goes on at once when any host answers. waiting
-/// ends [`LONGEST_OUTAGE`] after the first such failure, after which tries count as before. the
-/// person hears of the wait once the network has been silent for [`TELL_OUTAGE_AFTER`]. a host
-/// that refused a connection answered, and a host that cannot be reached while others answer is
-/// down alone, so both spend tries as before.
+/// ends [`LONGEST_OUTAGE`] after the first such failure, or [`UNWATCHED_OUTAGE`] where nobody
+/// watches, after which tries count as before. the person hears of the wait once the network
+/// has been silent for [`TELL_OUTAGE_AFTER`]. a host that refused a connection answered, and a
+/// host that cannot be reached while others answer is down alone, so both spend tries as before.
 #[derive(Default)]
 pub(super) struct Outage {
     /// answers from any host this run.

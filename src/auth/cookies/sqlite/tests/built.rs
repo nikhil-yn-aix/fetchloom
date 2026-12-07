@@ -657,7 +657,6 @@ fn fill(fill: Fill, rng: &mut Rng, long: Option<usize>) -> Value {
     }
 }
 
-/// a row of a table.
 #[derive(Clone)]
 struct Row {
     rowid: i64,

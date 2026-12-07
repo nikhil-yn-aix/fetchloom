@@ -746,7 +746,6 @@ impl Folder {
             .then(|| Folder { url: url.clone() })
     }
 
-    /// the folder's link.
     pub(crate) fn link(&self) -> &Url {
         &self.url
     }

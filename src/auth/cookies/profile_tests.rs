@@ -179,7 +179,6 @@ fn sqlite_rows(db: &Connection, table: &str) -> (Vec<String>, Vec<Vec<Value>>) {
     (names, rows)
 }
 
-/// a count SQLite gives.
 fn count(db: &Connection, sql: &str) -> i64 {
     db.query_row(sql, [], |row| row.get(0)).unwrap()
 }

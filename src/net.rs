@@ -196,7 +196,7 @@ pub(crate) struct Options {
     pub(crate) split: Splitting,
 }
 
-/// when a large download that may split across streams does.
+/// when a large download splits across streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Splitting {
     /// every file comes over one stream.
@@ -935,8 +935,8 @@ impl Net {
     /// a GET to `url`, shaped by `shape`, following redirects one checked hop at a time and
     /// waiting out its host's rate limit. a credential goes to its own host alone, and past a
     /// redirect only when it answers every hop, as a saved login does. the answer is marked
-    /// [`Carried`] when one went with any hop. the trust boundaries section of
-    /// the network page, which the code map leads to, has the rest.
+    /// [`Carried`] when one went with any hop. "where a request may go" in docs/dev/security.md
+    /// has the rest.
     #[expect(
         clippy::too_many_lines,
         reason = "each hop's checks, credentials and answer stay in order in one loop"

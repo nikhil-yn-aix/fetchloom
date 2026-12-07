@@ -34,7 +34,8 @@ enum ItemKind {
 }
 
 impl Item {
-    /// reads a file, folder or unresolved open reference.
+    /// reads the part after `drive:`: a file's id, `folders/<id>`, or `open/<id>` for an open link
+    /// that does not say which, each with an optional `?resourcekey=`.
     pub(super) fn parse(text: &str) -> Result<Item, Error> {
         let text = text.trim();
         let bad = || {
@@ -166,7 +167,8 @@ pub(crate) fn trust(id: &str) -> String {
     )
 }
 
-/// the lock's file identity, separate from the download host and its confirmation fields.
+/// the link data.lock keeps for a drive file, apart from the download host and the fields its
+/// confirmation form adds.
 fn file_url(id: &str, resource: Option<&str>) -> Result<Url, Error> {
     let mut url = Url::parse("https://drive.google.com/uc").map_err(|err| {
         Error::new(

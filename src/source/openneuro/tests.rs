@@ -1031,7 +1031,6 @@ impl Kept {
 struct Draws(u64);
 
 impl Draws {
-    /// a number below `below`.
     fn below(&mut self, below: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;

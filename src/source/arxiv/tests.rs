@@ -387,7 +387,7 @@ fn a_paper_withdrawn_at_its_newest_version_is_refused_with_its_earlier_one() {
     );
 }
 
-/// a license under a creative commons license may be shared, so its listing says public.
+/// a paper under a creative commons license may be shared, so its listing says public.
 #[test]
 fn a_creative_commons_paper_is_public() {
     let key = "arxiv/arxiv/pdf/1706/1706.03762v7.pdf";

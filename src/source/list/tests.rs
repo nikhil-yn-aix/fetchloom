@@ -31,8 +31,6 @@ fn refused(text: &str) -> Error {
     read("SUMS", text.as_bytes(), 100).unwrap_err()
 }
 
-/// GNU's two modes and `md5 -r`'s one space, BSD's tagged lines, pooch's registry and a list of
-/// links all read as the same files with the same hashes.
 /// a list that powershell 5.1's `>` wrote says it is UTF-16 and how to save it as UTF-8, while
 /// other bytes that are not UTF-8 get the plain error.
 #[test]
@@ -61,6 +59,8 @@ fn a_utf16_list_says_so_and_a_list_of_other_bytes_does_not() {
     assert_eq!(later.message, "links.txt is not UTF-8 text");
 }
 
+/// GNU's two modes and `md5 -r`'s one space, BSD's tagged lines, pooch's registry and a list of
+/// links all read as the same files with the same hashes.
 #[test]
 fn every_published_form_reads_as_the_same_files() {
     let same = [

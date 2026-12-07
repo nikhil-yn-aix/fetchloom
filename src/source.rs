@@ -1352,8 +1352,9 @@ fn single(url: &Url) -> Listing {
 
 /// checks a listing as hostile input. every path must stay inside the dataset and appear once,
 /// every file's link must point where its source's files come from, and it holds at most `most`
-/// files. a listing of only a readme and git files gets a warning, since its data has usually
-/// moved elsewhere. the title loses the spaces around it.
+/// entries, unavailable ones included. a listing of only files that describe the dataset, as a
+/// readme, a license or git's own files, gets a warning, since its data has usually moved
+/// elsewhere. the title loses the spaces around it.
 fn check(reference: &Reference, mut listing: Listing, most: usize) -> Result<Listing, Error> {
     listing.title = listing
         .title

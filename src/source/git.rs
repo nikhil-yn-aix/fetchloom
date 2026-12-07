@@ -298,8 +298,8 @@ impl Folder {
     }
 
     /// [`Folder::resolve`], where `signed_in` says whether a key goes with the requests to the
-    /// host's api. github shows a key whether it keeps the repository private, whose files then
-    /// download from its api, with the key.
+    /// host's api. with a key, github says whether it keeps the repository private, and a private
+    /// one's files download from its api, with the key.
     async fn listing(&self, api: &impl Api, signed_in: bool) -> Result<Listing, Error> {
         let private = match &self.host {
             Host::GitHub(repo) if signed_in => repo.private(api).await?,

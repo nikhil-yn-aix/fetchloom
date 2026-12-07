@@ -20,7 +20,6 @@ use crate::auth::{Origin, S2_HOST, S2_KEYS};
 use crate::error::{Error, Kind};
 use crate::net::{Api, Response};
 
-/// semantic scholar's API.
 const API: &str = "https://api.semanticscholar.org";
 /// what to write for a reference that is no paper or dataset of semantic scholar's.
 const FORMS: &str = "s2:<paper id>, or an id from another index after its prefix: s2:DOI:<doi>, s2:ARXIV:<id>, s2:CorpusId:<number>, s2:PMID:<number>, s2:PMCID:<number>, s2:MAG:<number> or s2:ACL:<id>; or a dataset, as s2:papers, with @<release> to pin one, as s2:papers@2026-11-10";

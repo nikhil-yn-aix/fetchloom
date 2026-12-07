@@ -169,7 +169,7 @@ fn object(
         .and_then(|size| size.parse().ok())
         .ok_or_else(|| invalid(prefix, &format!("the size of \"{key}\" is not a number")))?;
     let mut url = object_url(&endpoint.base, &key);
-    // s3 reserves the exact key soap on a bucket host for its legacy SOAP endpoint
+    // S3 keeps the exact key `soap` on a bucket's host for its old SOAP endpoint
     if key == "soap" && prefix.endpoint.is_none() && !prefix.bucket.contains('.') {
         let service = endpoint
             .base

@@ -366,7 +366,6 @@ fn version_number(text: &str) -> Option<u64> {
     text.parse::<u64>().ok().filter(|version| *version > 0)
 }
 
-/// the files listed so far, and the entries without bytes to download.
 /// a folder's first part, asked ahead, with the requests asked ahead beside it, which go on
 /// while its later parts are asked.
 type Ahead<'w, 'a> = (
@@ -374,6 +373,7 @@ type Ahead<'w, 'a> = (
     &'w mut super::ahead::Ahead<'a, (String, String)>,
 );
 
+/// the files listed so far, and the entries without bytes to download.
 #[derive(Default)]
 struct Found {
     files: Vec<Remote>,
