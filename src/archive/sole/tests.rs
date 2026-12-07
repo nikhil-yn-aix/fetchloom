@@ -125,7 +125,8 @@ fn a_directory_no_sole_entry_could_fill_is_never_read() {
     LARGEST_READ.with(|largest| largest.set(0));
     let len = u64::try_from(bytes.len()).unwrap();
     assert!(sole_entry(&file, len, "big.csv").unwrap().is_none());
-    assert!(LARGEST_READ.with(std::cell::Cell::get) <= END_MOST.max(MOST_DIRECTORY));
+    // a record of one file is at most 46 bytes and three fields of 65,535 each
+    assert!(LARGEST_READ.with(std::cell::Cell::get) <= 196_651);
 }
 
 /// any bytes read as kaggle's zip of `data/file.csv`: nothing panics, no read is larger than a
@@ -156,4 +157,50 @@ fn fuzz_sole_zips() {
             assert_eq!((out.len() as u64, crc.sum()), (entry.size, entry.crc));
         }
     });
+}
+
+/// a reader that hands out its steps one read at a time.
+struct Steps(std::collections::VecDeque<io::Result<Vec<u8>>>);
+
+impl Read for Steps {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.0.pop_front() {
+            None => Ok(0),
+            Some(Err(err)) => Err(err),
+            Some(Ok(bytes)) => {
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+        }
+    }
+}
+
+/// filling a buffer reads past an interrupted read, hands out the bytes before a failure and the
+/// failure on the next read, and a failure before any byte at once.
+#[test]
+fn a_filled_read_keeps_bytes_before_a_failure() {
+    let broke = || io::Error::other("broke");
+    let mut steps = Steps(
+        [
+            Ok(b"ab".to_vec()),
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(b"cd".to_vec()),
+            Err(broke()),
+        ]
+        .into(),
+    );
+    let mut filled = Filled {
+        inner: &mut steps,
+        failure: None,
+    };
+    let mut buffer = [0; 8];
+    assert_eq!(filled.read(&mut buffer).unwrap(), 4);
+    assert_eq!(&buffer[..4], b"abcd");
+    assert_eq!(filled.read(&mut buffer).unwrap_err().to_string(), "broke");
+    let mut failing = Steps([Err(broke())].into());
+    let mut filled = Filled {
+        inner: &mut failing,
+        failure: None,
+    };
+    assert_eq!(filled.read(&mut buffer).unwrap_err().to_string(), "broke");
 }

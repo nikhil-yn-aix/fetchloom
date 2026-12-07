@@ -524,3 +524,119 @@ fn a_zip_cut_anywhere_is_never_taken_out() {
         }
     }
 }
+
+/// where `signature` starts in `zip`, which holds it once.
+fn at(zip: &[u8], signature: &[u8]) -> usize {
+    let found: Vec<usize> = zip
+        .windows(signature.len())
+        .enumerate()
+        .filter(|(_, window)| *window == signature)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(found.len(), 1, "{signature:?}");
+    found[0]
+}
+
+/// layouts other zip writers make are read: a comment on the file's record as long as a comment
+/// can be, a timestamp field before the zip64 one as Info-ZIP writes, one size alone marked as
+/// zip64 in the local header, and a streamed zip64 file whose local sizes are zero.
+#[test]
+fn zips_other_writers_lay_out_are_read() {
+    let csv = csv();
+    let packed = deflated(&csv);
+    let (size, compressed) = (csv.len() as u64, packed.len() as u64);
+    let mut commented = Zip::of("wine.csv", &csv);
+    commented.central_comment = vec![b'#'; 0xffff];
+    let mut stamped = Zip::of("wine.csv", &csv).wide();
+    let timestamp = [
+        &0x5455_u16.to_le_bytes()[..],
+        &5_u16.to_le_bytes(),
+        &[1, 0, 0, 0, 0],
+    ]
+    .concat();
+    stamped.central_extra = Some(
+        [
+            timestamp,
+            zip64_field(&[size.to_le_bytes(), compressed.to_le_bytes()].concat()),
+        ]
+        .concat(),
+    );
+    // the local header marks only the packed size as zip64, its own size fitting 32 bits
+    let mut one_marked = Zip::of("wine.csv", &csv).wide().bytes();
+    one_marked[22..26].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+    // sizes after the bytes, in 8 bytes each since the local header holds a zip64 field
+    let mut streamed = Zip::of("wine.csv", &csv);
+    streamed.local_flags |= DEFERRED;
+    streamed.central_flags |= DEFERRED;
+    streamed.local_crc = 0;
+    streamed.local_sizes = wide(0, 0);
+    streamed.descriptor = [
+        &DESCRIPTOR[..],
+        &crc_of(&csv).to_le_bytes(),
+        &compressed.to_le_bytes(),
+        &size.to_le_bytes(),
+    ]
+    .concat();
+    let mut streamed = streamed.bytes();
+    streamed[18..26].fill(0);
+    for (case, zip) in [
+        ("a longest comment", commented.bytes()),
+        ("a timestamp first", stamped.bytes()),
+        ("one size marked", one_marked),
+        ("streamed zip64", streamed),
+    ] {
+        check(
+            case,
+            &zip,
+            "wine.csv",
+            &Limits::default(),
+            Expected::Out(&csv),
+        );
+    }
+}
+
+/// a zip64 end record of another disk or entry count, or a directory without its signature, is
+/// no zip of the file, and packed bytes past where the file's stream ends, more than one read
+/// takes, are refused.
+#[test]
+fn zips_whose_records_say_otherwise_are_not_taken() {
+    let csv = csv();
+    let wide = Zip::stored("wine.csv", &csv).wide().bytes();
+    let end64 = at(&wide, END64);
+    for (field, (from, to), value) in [
+        ("its disk", (16, 20), 1_u64),
+        ("the directory's disk", (20, 24), 1),
+        ("entries on this disk", (24, 32), 2),
+        ("entries in all", (32, 40), 2),
+    ] {
+        let mut zip = wide.clone();
+        zip[end64 + from..end64 + to].copy_from_slice(&value.to_le_bytes()[..to - from]);
+        check(
+            field,
+            &zip,
+            "wine.csv",
+            &Limits::default(),
+            Expected::NotZip,
+        );
+    }
+    let mut unsigned = Zip::stored("wine.csv", &csv).bytes();
+    let central = at(&unsigned, CENTRAL);
+    unsigned[central + 3] = 3;
+    check(
+        "no signature",
+        &unsigned,
+        "wine.csv",
+        &Limits::default(),
+        Expected::NotZip,
+    );
+    let mut packed = deflated(&csv);
+    packed.extend(vec![0; 3 * BUFFER]);
+    let padded = Zip::packed("wine.csv", &csv, DEFLATED, packed).bytes();
+    check(
+        "bytes past the stream",
+        &padded,
+        "wine.csv",
+        &Limits::default(),
+        Expected::Damaged("ends before its packed bytes do"),
+    );
+}

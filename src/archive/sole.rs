@@ -83,10 +83,7 @@ pub(crate) fn sole_entry(zip: &File, len: u64, path: &str) -> Result<Option<Entr
             .seek(SeekFrom::Start(at))
             .and_then(|_| reader.read_exact(&mut bytes))
             .map(|()| Some(bytes))
-            .or_else(|err| match err.kind() {
-                io::ErrorKind::UnexpectedEof => Ok(None),
-                _ => Err(unread(&err)),
-            })
+            .map_err(|err| unread(&err))
     };
     if len < 22 || read(0, 4)?.as_deref() != Some(LOCAL) {
         return Ok(None);
