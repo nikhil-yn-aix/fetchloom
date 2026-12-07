@@ -2911,8 +2911,9 @@ fn adopt(
     // changed since is the person's, as after the run
     let mut found = adoption(target, seen, &destination, cache, survey.started, true);
     // a clone of these bytes whose look alone changed shares its blocks with the cache's copy
-    // still, and no look tells it from a copy
+    // still, and no look tells it from a copy. a dataset that asks for copies keeps its copies
     if found.method == Method::Copy
+        && !target.copy
         && survey.state.files.get(&target.path).is_some_and(|placed| {
             placed.method == Method::Reflink && placed.sha256 == target.sha256
         })
