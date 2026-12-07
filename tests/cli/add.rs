@@ -2381,8 +2381,8 @@ fn a_hugging_face_gitattributes_is_left_out_until_selected() -> Result {
     Ok(())
 }
 
-/// a file `--select` keeps of a dataset names the dataset after the dataset, also when the hub
-/// lists only that file's folder, as get names its folder.
+/// a file `--select` keeps of a dataset gives the entry the dataset's name, also when the hub lists
+/// only that file's folder, as get names its folder.
 #[cfg(debug_assertions)]
 #[test]
 fn a_file_selected_from_a_dataset_names_it_after_the_dataset() -> Result {

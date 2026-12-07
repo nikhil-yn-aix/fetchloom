@@ -1137,9 +1137,9 @@ fn a_settled_sync_finds_every_change_before_reading_data_lock() -> Result {
 }
 
 /// a settled project's sync with nothing changed builds none of its pins, so it answers in a
-/// container whose memory would not hold them, as a status there would not, though it holds the
-/// state it reads; once a file changed, the sync reads its pins and the container refuses it
-/// before it reads them, as before: files listed in data.lock itself and in data.lock.d.
+/// container with room for the state it reads but not for the pins. once a file changed, the sync
+/// needs its pins and the container refuses it before it reads them. both with the file list in
+/// data.lock itself and in data.lock.d.
 #[test]
 fn a_settled_sync_answers_in_a_container_too_small_for_its_pins() -> Result {
     for inline in ["", "1"] {

@@ -278,7 +278,7 @@ fn an_archive_whose_list_no_reader_takes_is_pushed_whole() -> Result {
 /// as a cache a group shares does, and nothing every user may write. a folder there the group
 /// cannot write, as another tool or an older push left, stops a member's push naming it, its
 /// owner and the `chmod` that owner runs. a debug build told it runs as another user stands for
-/// that member, and a folder its owner may not write either for one they may not.
+/// that member, and a folder not even its owner may write for one only they may.
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn a_push_into_a_folder_a_group_shares_lets_the_group_push_there() -> Result {

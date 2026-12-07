@@ -1523,7 +1523,6 @@ fn a_script_never_gets_the_cache_reminder_and_nothing_is_freed() -> Result {
     added(&sandbox, &server)?;
     let removed = sandbox.run(&["remove", "iris"])?;
     assert_eq!(removed.status.code(), Some(0), "{}", text(&removed.stderr)?);
-    // the reminder only runs for a person at a terminal, and it never deletes
     assert!(!sandbox.cache().join("reminded").exists());
     let info = json(&sandbox.run(&["--json", "cache"])?)?;
     assert_eq!(info["result"]["objects"], 1);
@@ -3445,7 +3444,6 @@ fn adding_as_a_waiting_dataset_asks_no_source() -> Result {
             routes.requests()
         );
     }
-    // without --as the link is resolved first, to find which dataset it is
     let added = run_in(&clone, &["--json", "add", &link, "--no-sync"])?;
     let document = json(&added)?;
     assert_eq!(added.status.code(), Some(50), "{document}");

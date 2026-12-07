@@ -11,7 +11,7 @@ use super::{Result, Routes, Sandbox, file, ok, skipped, text};
 pub(crate) fn git(sandbox: &Sandbox, folder: &Path, args: &[&str]) -> Result<Option<Output>> {
     let home = sandbox.folder("home")?;
     // git refuses a repository on a disk that records no owner, as FAT does, unless the person
-    // trusts it; fetchloom's git, run with this home too, then reads the base as theirs does
+    // trusts it. the git fetchloom runs shares this home, so it trusts the repository too
     let config = home.join(".gitconfig");
     if !config.exists() {
         fs::write(&config, "[safe]\n\tdirectory = *\n")?;

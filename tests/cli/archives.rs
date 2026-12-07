@@ -567,7 +567,8 @@ fn an_archive_another_project_places_as_a_file_stays_in_the_cache() -> Result {
     Ok(())
 }
 
-/// gc forgets a registered project whose data.toml is gone, as when its folder was deleted.
+/// an unpacked zip still leaves the cache when a registered project's data.toml is gone, as when
+/// its folder was deleted.
 #[test]
 fn an_unpack_drops_the_archive_though_a_registered_project_is_gone() -> Result {
     let sandbox = Sandbox::new()?;
@@ -723,8 +724,8 @@ fn path_of_an_empty_archive_explains_why_it_has_no_folder() -> Result {
     Ok(())
 }
 
-/// python-v7.tar holds dataset/README.md and dataset/data/train.csv, and train.csv's bytes start
-/// at byte 1536.
+/// the SHA-256 of python-v7.tar, which holds dataset/README.md and dataset/data/train.csv, with
+/// train.csv's bytes from byte 1536.
 const V7_SHA256: &str = "9a2f3adae7925e1f1db798d92b4c394d2883f42aeb04ee00363e6e851ab56fdd";
 const V7_TREE: &str = "aac41d8ac40805957f5260c833a02f89a62665783d5a02ef907b532a205ff4fd";
 
@@ -2356,10 +2357,9 @@ fn a_failed_download_ends_alike_when_archives_unpack_early() -> Result {
     Ok(())
 }
 
-/// an archive that fails to unpack, b past `FETCHLOOM_ARCHIVE_FILES`, beside one whose download
-/// fails, a, ends a clone's sync whose archives unpack as their downloads end as it ends one whose
-/// archives unpack once they all end, as `-vv` tells only of the first: the unpack's error goes
-/// first, with the same exit code and lines, and nothing is placed.
+/// b fails to unpack, past `FETCHLOOM_ARCHIVE_FILES`, and a fails to download. a clone's sync ends
+/// alike whether its archives unpack as their downloads end, as `-vv` then says, or once they all
+/// end: the unpack's error goes first, with the same exit code and lines, and nothing is placed.
 #[test]
 fn an_unpack_error_goes_before_a_download_error_when_archives_unpack_early() -> Result {
     let sandbox = Sandbox::new()?;

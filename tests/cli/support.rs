@@ -94,8 +94,8 @@ pub(crate) struct Sandbox {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Links {
     pub(crate) reflink: bool,
-    /// the drive links, and removes a read-only file, which a placed link shares with the cache,
-    /// as `ReFS` on windows server 2022 does not, so fetchloom places no hardlink there.
+    /// the drive makes hardlinks and can remove a read-only file, whose flag a placed link shares
+    /// with the cache. `ReFS` on windows server 2022 cannot, so fetchloom places no hardlink there.
     pub(crate) hardlink: bool,
 }
 
@@ -181,9 +181,9 @@ impl Sandbox {
         Ok(links)
     }
 
-    /// [`Sandbox::filters`] for `story`, which tells how files were placed: where the drive clones
-    /// its clone wording, and where it links nothing its copy wording, which must be there, reads
-    /// as linking, so one snapshot holds all three.
+    /// [`Sandbox::filters`] for `story`, a run that tells how it placed files: clone and copy
+    /// wording read as linking, so one snapshot fits every drive. a drive that links nothing must
+    /// say so.
     pub(crate) fn placed_filters(&self, story: &str) -> Result<insta::Settings> {
         let mut settings = self.filters();
         let links = self.links()?;
@@ -688,9 +688,8 @@ pub(crate) fn json(output: &Output) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-/// the help's way to let one run reach `value`, the whole list of allowed origins, as the shell
-/// fetchloom writes for sets a variable: before the command in bash, zsh and fish, with `$env:` in
-/// powershell.
+/// the help's way to let one run reach `value`, the whole list of allowed origins: a variable put
+/// before the command, or on windows one set first with powershell's `$env:`.
 pub(crate) fn allowed_for_one_run(value: &str) -> String {
     if cfg!(windows) {
         format!("run `$env:FETCHLOOM_ALLOWED_ORIGINS = '{value}'` first for this terminal alone")

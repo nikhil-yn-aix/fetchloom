@@ -1340,8 +1340,8 @@ impl<'s> Teammate<'s> {
     }
 }
 
-/// the c4 case with the team's mirror set: the author pushed the first pin there, pinned a second
-/// run and pushed nothing. until a sync asks the mirror, `status --check` names sync, as the
+/// a [`Teammate`] with the team's mirror set: the author pushed the first pin there, pinned a
+/// second run and pushed nothing. until a sync asks the mirror, `status --check` names sync, as the
 /// mirror may hold the files. once a sync found them in no cache or mirror, status and `status
 /// --check` say so in sync's words, so a gate on status stops sending people to a sync that places
 /// nothing. a newer pin, which no sync asked the mirror for, names sync again, and once the author
@@ -1403,7 +1403,7 @@ fn lacked_ways(pin: &str, back: &str) -> String {
     )
 }
 
-/// the c4m case where the teammate then adds a file of their own to the output's folder, which a
+/// a [`Teammate`] who then adds a file of their own to the output's folder, which a
 /// plain sync leaves whole and asks no mirror about. once a sync found the new pin's files in no
 /// cache or mirror, status, sync and an add offer no `sync --force`, which would place nothing,
 /// across plain syncs too, and name the way back instead. `sync --force` asks the mirror again,
@@ -3322,8 +3322,8 @@ fn force_updates_a_tracked_copy_sync_placed_as_a_plain_sync_does() -> Result {
 /// the re-pin's refusal and a forced sync say so, with the .gitattributes line and the fresh
 /// checkout that write the bytes git keeps. none offers a re-pin, which would only move the
 /// difference to the other system, nor casts a doubt about `at`. it stays not ready, as a pin is
-/// exact bytes, until
-/// that checkout, which writes the file even where git trusts its record of the CRLF one.
+/// exact bytes, until that checkout, which writes the file even where git trusts its record of the
+/// CRLF one.
 #[test]
 fn an_outputs_line_ends_git_converted_are_told_with_their_fix() -> Result {
     let sandbox = Sandbox::new()?;

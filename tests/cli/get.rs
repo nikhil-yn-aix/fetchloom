@@ -2267,8 +2267,6 @@ fn a_synced_folder_gets_a_reflink_or_a_copy() -> Result {
         .output()?;
     let stderr = text(&output.stderr)?;
     assert_eq!(output.status.code(), Some(0), "{stderr}");
-    // sync clients keep a reflink like any file of its own but break a hardlink, so a filesystem
-    // without reflinks gets a copy, and the copy is explained
     let name = if sandbox.links()?.reflink {
         "a_synced_folder_gets_a_reflink"
     } else {

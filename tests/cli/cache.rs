@@ -345,7 +345,7 @@ fn a_folder_the_group_cannot_write_in_a_shared_cache_is_told() -> Result {
 /// group's other members from downloading. a run warns of it as of a folder of objects. the
 /// download it refuses names the folder, its owner and the `chmod` that gives the group its write,
 /// and never says the member should leave the group's cache. a debug build told it runs as another
-/// user stands for the member, and a folder its owner may not write either for one they may not.
+/// user stands for the member, and a folder not even its owner may write for one only they may.
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn a_partial_folder_the_group_cannot_write_is_told_with_its_fix() -> Result {
@@ -1659,7 +1659,6 @@ fn gc_forgets_a_project_only_when_its_manifest_is_missing() -> Result {
     let registrations = sandbox.cache().join("projects");
     assert_eq!(fs::read_dir(&registrations)?.count(), 1);
     fs::remove_file(sandbox.work().join("data.toml"))?;
-    // a report changes nothing, since the manifest may only be on an unplugged drive
     let output = sandbox.run(&["--json", "cache"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
     assert_eq!(fs::read_dir(&registrations)?.count(), 1);

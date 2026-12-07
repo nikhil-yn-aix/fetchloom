@@ -1253,7 +1253,7 @@ fn a_file_no_one_can_read_is_unreadable_not_untracked() -> Result {
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(50), "{stderr}");
     assert!(stderr.contains("could not place "), "{stderr}");
-    // what the steps say
+    // the steps: fix its permissions, then sync
     fs::set_permissions(&placed, fs::Permissions::from_mode(0o644))?;
     ok(&sandbox.run(&["sync"])?)?;
     ok(&sandbox.run(&["status", "--check"])?)?;

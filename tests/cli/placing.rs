@@ -472,8 +472,8 @@ fn an_edit_a_coarse_clock_hides_is_found_by_hashing() -> Result {
     let status = text(&sandbox.run(&["status"])?.stdout)?;
     let links = sandbox.links()?;
     if links.hardlinks_read_only() {
-        // a hardlink is the cache's own copy, so the edit changed what every project reads, and
-        // the sync path runs downloads the file again to put it back
+        // a hardlink is the cache's own copy, so the edit changed what every project reads, and the
+        // sync `path` runs downloads the file again to put it back
         assert!(status.contains("Damaged data/iris/iris.csv"), "{status}");
         let path = text(&sandbox.run(&["path", "iris"])?.stderr)?;
         assert!(

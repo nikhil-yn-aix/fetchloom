@@ -415,7 +415,6 @@ fn every_setting_is_documented_and_every_documented_one_is_read() -> Result {
     Ok(())
 }
 
-/// `completions` is left out, since its `--json` is always a usage error.
 /// the kinds a warning has, which the match of `Warning::name` names all of.
 fn warning_kinds(source: &str) -> BTreeSet<&str> {
     source
@@ -426,6 +425,8 @@ fn warning_kinds(source: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+/// the json reference has a result row for each command and a line for each warning kind.
+/// `completions` is left out, since its `--json` is always a usage error.
 #[test]
 fn the_json_reference_has_every_command_result_and_warning_kind() -> Result {
     let cli = cli()?;

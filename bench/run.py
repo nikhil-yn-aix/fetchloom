@@ -896,8 +896,8 @@ def rounds_of(args, filesystem, case, names):
 
 
 def estimate(args, adapters, cases):
-    """seconds of timed work plus warmups, for planning: a minute a run, 30 s an interrupted one and
-    3 s a smoke run."""
+    """seconds of timed work plus warmups, for planning: a minute a run, 3 s a smoke run, and 30 s an
+    s7 run, smoke or not."""
     total = 0
     for filesystem in args.fs:
         for case in cases_on(args, filesystem, cases):

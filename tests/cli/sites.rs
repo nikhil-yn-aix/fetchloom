@@ -465,8 +465,6 @@ fn a_sign_in_page_after_a_saved_login_names_the_command_that_saves_a_new_one() -
     Ok(())
 }
 
-/// a website that refuses a link and names no way in is offered each way to sign in: in its
-/// help, and at a terminal as a choice that saves the key and runs the command again.
 /// a page the site moved the link to, below the link's own path, as a release's notes moved to
 /// their newest version are, is the data when asked for, though a saved token went; unasked, or
 /// moved beside the link, the help names the link the page is at, which works when asked for.
@@ -530,6 +528,8 @@ fn a_page_a_signed_in_site_moved_the_link_to_is_the_data_when_asked() -> Result 
     Ok(())
 }
 
+/// a website that refuses a link and names no way in is offered each way to sign in: in its
+/// help, and at a terminal as a choice that saves the key and runs the command again.
 #[test]
 fn a_website_that_refuses_is_offered_each_way_in() -> Result {
     let sandbox = Sandbox::new()?;
@@ -2093,9 +2093,6 @@ fn a_kept_page_is_refused_unless_asked_for_on_every_path() -> Result {
     Ok(())
 }
 
-/// a page pinned with `web_page = true` follows that line. sync takes it while data.toml asks
-/// for it, and once the line is gone, the link is asked again and its page refused, also when
-/// the server says the page is unchanged.
 /// a project's download that waited while another fetchloom took the same link is handed the
 /// page that run kept, without asking the server, and takes it only as the page rule allows.
 #[test]
@@ -2224,6 +2221,9 @@ fn a_page_pin_is_never_carried_once_web_page_goes() -> Result {
     Ok(())
 }
 
+/// a page pinned with `web_page = true` follows that line. sync takes it while data.toml asks
+/// for it, and once the line is gone, the link is asked again and its page refused, also when
+/// the server says the page is unchanged.
 #[test]
 fn a_pinned_page_follows_web_page_in_data_toml() -> Result {
     let sandbox = Sandbox::new()?;

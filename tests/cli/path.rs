@@ -345,7 +345,8 @@ fn ready_paths_read_and_plan_once() -> Result {
         let stderr = text(&output.stderr)?;
         assert!(output.status.success(), "{stderr}");
         let events: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(&trace)?)?;
-        // a ready path reads the cache's records as status does, never opening, so making, it
+        // a ready path reads the cache's records as status does, never opening the cache, so
+        // never making it
         for (name, once) in [
             ("read_manifest", 1),
             ("read_lock", 1),
