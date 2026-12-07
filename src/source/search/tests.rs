@@ -1057,8 +1057,7 @@ fn openneuro_is_asked_for_public_datasets_alone() {
         .unwrap()
         .query_pairs()
         .find(|(name, _)| name == "query")
-        .map(|(_, query)| query.into_owned())
-        .unwrap_or_default();
+        .map_or_default(|(_, query)| query.into_owned());
     assert!(
         query.contains("advancedSearch(query:{keywords:$words,publicOnly:true}"),
         "{query}"

@@ -425,29 +425,20 @@ fn described(command: &clap::Command, parent: &str) -> Vec<Described> {
         .filter(|inner| !inner.is_hide_set())
     {
         let name = format!("{parent}{}", inner.get_name()).trim().to_owned();
-        let after = inner
-            .get_after_help()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        let examples = after
-            .split_once("examples:\n")
-            .map(|(_, rest)| {
-                rest.lines()
-                    .take_while(|line| line.starts_with("  "))
-                    .map(|line| line.trim().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let after = inner.get_after_help().map_or_default(ToString::to_string);
+        let examples = after.split_once("examples:\n").map_or_default(|(_, rest)| {
+            rest.lines()
+                .take_while(|line| line.starts_with("  "))
+                .map(|line| line.trim().to_owned())
+                .collect()
+        });
         let arguments = arguments(inner, false);
         found.push(Described {
             usage: {
                 let usage = inner.clone().render_usage().to_string();
                 usage.trim().trim_start_matches("Usage:").trim().to_owned()
             },
-            about: inner
-                .get_about()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            about: inner.get_about().map_or_default(ToString::to_string),
             name: name.clone(),
             arguments,
             examples,
@@ -492,7 +483,7 @@ fn arguments(command: &clap::Command, top: bool) -> Vec<Argument> {
                 name,
                 short,
                 value: value.filter(|_| !arg.is_positional() && arg.get_action().takes_values()),
-                help: arg.get_help().map(ToString::to_string).unwrap_or_default(),
+                help: arg.get_help().map_or_default(ToString::to_string),
                 required: arg.is_required_set(),
                 repeats,
             }
@@ -659,10 +650,7 @@ pub(super) fn short(topic: &[String]) -> Option<String> {
     } else {
         // the examples, without what the command leaves on disk or its page
         root = mut_command(root, topic, &|command| {
-            let after = command
-                .get_after_help()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+            let after = command.get_after_help().map_or_default(ToString::to_string);
             let examples = after
                 .split("\n\n")
                 .find(|part| part.starts_with("examples:"))
@@ -1048,10 +1036,7 @@ mod tests {
             .get_arguments()
             .find(|arg| arg.is_positional())
             .unwrap();
-        let argument = argument
-            .get_help()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let argument = argument.get_help().map_or_default(ToString::to_string);
         let unknown = super::unknown(&["nothing".to_owned()]);
         let details = unknown.details.join(" ");
         let full = args::command()

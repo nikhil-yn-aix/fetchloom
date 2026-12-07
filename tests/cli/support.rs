@@ -1200,8 +1200,7 @@ impl Ranged {
         self.site
             .requests
             .lock()
-            .map(|requests| requests.clone())
-            .unwrap_or_default()
+            .map_or_default(|requests| requests.clone())
     }
 
     /// the requests that asked for a range with an end, as the added streams of a split
@@ -1324,10 +1323,7 @@ impl Proxy {
 
     /// the first line of every request so far.
     pub(crate) fn asked(&self) -> Vec<String> {
-        self.asked
-            .lock()
-            .map(|asked| asked.clone())
-            .unwrap_or_default()
+        self.asked.lock().map_or_default(|asked| asked.clone())
     }
 }
 
@@ -1417,10 +1413,7 @@ impl Relay {
 
     /// the head of every request so far, lowercased, as it came.
     pub(crate) fn requests(&self) -> Vec<String> {
-        self.heads
-            .lock()
-            .map(|heads| heads.clone())
-            .unwrap_or_default()
+        self.heads.lock().map_or_default(|heads| heads.clone())
     }
 }
 
@@ -1704,8 +1697,7 @@ impl Routes {
     fn heads(&self) -> Vec<String> {
         self.requests
             .lock()
-            .map(|requests| requests.clone())
-            .unwrap_or_default()
+            .map_or_default(|requests| requests.clone())
     }
 }
 

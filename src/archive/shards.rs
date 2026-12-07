@@ -57,7 +57,7 @@ impl Shards<'_> {
         } else {
             format!("{}/", glob::escape(self.folder))
         };
-        let ending = self.ending.map(glob::escape).unwrap_or_default();
+        let ending = self.ending.map_or_default(glob::escape);
         format!("{folder}{}*{ending}", glob::escape(self.prefix))
     }
 }

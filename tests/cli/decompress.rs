@@ -369,9 +369,7 @@ fn a_name_that_cannot_hold_the_unpacked_file_is_refused() -> Result {
     )?;
     assert_eq!(server.requests().len(), 1);
     assert_eq!(
-        fs::read_dir(sandbox.cache().join("unpacked"))
-            .map(Iterator::count)
-            .unwrap_or_default(),
+        fs::read_dir(sandbox.cache().join("unpacked")).map_or_default(Iterator::count),
         0,
         "nothing was decompressed"
     );
@@ -636,9 +634,7 @@ fn a_stopped_decompression_leaves_nothing_and_the_next_run_finishes() -> Result 
     );
     assert_eq!(fs::read_dir(sandbox.cache().join("tmp"))?.count(), 0);
     let unpacked = sandbox.cache().join("unpacked");
-    let records = fs::read_dir(&unpacked)
-        .map(Iterator::count)
-        .unwrap_or_default();
+    let records = fs::read_dir(&unpacked).map_or_default(Iterator::count);
     assert_eq!(records, 0, "nothing records what the file holds");
     ok(&sandbox.run(&["sync"])?)?;
     assert_eq!(

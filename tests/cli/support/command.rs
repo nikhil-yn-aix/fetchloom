@@ -194,7 +194,6 @@ impl Fetchloom {
     }
 
     /// [`Fetchloom::output`] with `input` on stdin, as a person types it.
-    #[expect(clippy::panic, reason = "a stall fails the test that ran the command")]
     pub(crate) fn output_with(&mut self, input: Option<&[u8]>) -> io::Result<Output> {
         if !self.set.stdin {
             self.command.stdin(if input.is_some() {
@@ -283,7 +282,6 @@ impl Spawned {
     /// # Panics
     ///
     /// once the command runs past its deadline, after ending it, with the end of its debug log.
-    #[expect(clippy::panic, reason = "a stall fails the test that ran the command")]
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         let mut pause = Duration::from_millis(1);
         loop {
@@ -304,7 +302,6 @@ impl Spawned {
     /// # Panics
     ///
     /// as [`Spawned::wait`].
-    #[expect(clippy::panic, reason = "a stall fails the test that ran the command")]
     #[expect(
         clippy::unnecessary_wraps,
         reason = "it stands in for `Child::wait_with_output`, which tests end with `?`"

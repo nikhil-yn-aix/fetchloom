@@ -12,8 +12,7 @@ fn rendered() -> String {
     let definition = crate::cli::definition();
     let examples = definition
         .get_after_help()
-        .map(ToString::to_string)
-        .unwrap_or_default();
+        .map_or_default(ToString::to_string);
     let commands: Vec<(String, String)> = definition
         .get_subcommands()
         .filter(|command| !command.is_hide_set())

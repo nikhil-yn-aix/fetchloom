@@ -2496,9 +2496,7 @@ fn a_stopped_unpacking_ends_alike_when_archives_unpack_early() -> Result {
             text(&stopped.stderr)?
         );
         assert_eq!(placed(&clone)?, Vec::<String>::new(), "{most}");
-        let records = fs::read_dir(cache.join("unpacked"))
-            .map(Iterator::count)
-            .unwrap_or_default();
+        let records = fs::read_dir(cache.join("unpacked")).map_or_default(Iterator::count);
         assert_eq!(records, 0, "{most}");
         assert_eq!(fs::read_dir(cache.join("tmp"))?.count(), 0, "{most}");
         let asked = (a_server.requests().len(), b_server.requests().len());

@@ -1049,8 +1049,7 @@ fn a_clash_in_an_add_gives_the_exclude_that_ends_it() -> Result {
         assert_eq!(error["help"], help, "{error}");
         let pattern = help
             .rsplit_once("--exclude ")
-            .map(|(_, pattern)| pattern.trim_matches(['\'', '"']))
-            .unwrap_or_default();
+            .map_or_default(|(_, pattern)| pattern.trim_matches(['\'', '"']));
         let added = sandbox.run(&["add", list, "--exclude", pattern])?;
         assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
         let name = list.trim_start_matches("list:").trim_end_matches(".txt");

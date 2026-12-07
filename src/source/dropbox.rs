@@ -51,8 +51,7 @@ impl Link {
         let parts: Vec<&str> = self
             .url
             .path_segments()
-            .map(|parts| parts.filter(|part| !part.is_empty()).collect())
-            .unwrap_or_default();
+            .map_or_default(|parts| parts.filter(|part| !part.is_empty()).collect());
         let guess = match parts.as_slice() {
             ["s", _, name, ..] | ["scl", "fi", _, name, ..] => {
                 percent_decode_str(name).decode_utf8_lossy().into_owned()

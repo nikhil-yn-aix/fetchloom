@@ -862,8 +862,7 @@ fn tell_latest(output: &Output, dataset: &Dataset) {
     let at = latest
         .link
         .as_ref()
-        .map(|link| format!(", at {link}"))
-        .unwrap_or_default();
+        .map_or_default(|link| format!(", at {link}"));
     output.step(
         "Newest",
         &format!(

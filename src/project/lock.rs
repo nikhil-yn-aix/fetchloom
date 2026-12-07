@@ -552,8 +552,7 @@ pub(crate) fn listed(text: &str) -> Vec<(String, Vec<String>)> {
         .map(|parsed| {
             let parts = parsed
                 .listed()
-                .map(|listed| listed.parts.clone())
-                .unwrap_or_default();
+                .map_or_default(|listed| listed.parts.clone());
             (parsed.name().to_owned(), parts)
         })
         .collect()

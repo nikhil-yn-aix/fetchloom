@@ -148,8 +148,7 @@ impl Loop<'_> {
         // a dataset that this add brings is no candidate for removal
         let mut largest = lock
             .or(pinned.as_ref())
-            .map(|lock| cache_budget::largest(lock, usize::MAX))
-            .unwrap_or_default();
+            .map_or_default(|lock| cache_budget::largest(lock, usize::MAX));
         largest.retain(|(name, _)| !self.told.contains(name));
         largest.truncate(cache_budget::LARGEST);
         let over = cache_budget::Over {

@@ -217,8 +217,7 @@ fn proxies(pairs: &[(&'static str, &'static str)]) -> Proxies {
     let first = |pair: [&str; 2]| {
         pair.iter()
             .find_map(|name| var(name))
-            .map(|value| value.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .map_or_default(|value| value.to_string_lossy().into_owned())
     };
     Proxies {
         matcher: Matcher::builder()

@@ -103,8 +103,7 @@ pub(super) fn names(roots: &[PathBuf]) -> Vec<String> {
             name.unwrap_or_else(|| {
                 let folder = folder
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|name| name.to_string_lossy().into_owned());
                 match folder.split_once('.') {
                     Some((_, name)) if !name.is_empty() => name.to_owned(),
                     _ => folder,
@@ -132,8 +131,7 @@ pub(super) fn file(roots: &[PathBuf], named: Option<&str>) -> Option<PathBuf> {
             named.is_none_or(|named| {
                 let folder_name = folder
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|name| name.to_string_lossy().into_owned());
                 name.as_deref() == Some(named)
                     || folder_name == named
                     || folder_name.ends_with(&format!(".{named}"))

@@ -47,9 +47,7 @@ pub(crate) fn read(var: Var<'_>) -> Vec<Entry> {
     if too_open(&path) && !OPEN_TOLD.swap(true, Ordering::Relaxed) {
         tracing::warn!(path = %path.display(), "other users can open this .netrc");
     }
-    super::store::read_text(&path)
-        .map(|text| parse(&text))
-        .unwrap_or_default()
+    super::store::read_text(&path).map_or_default(|text| parse(&text))
 }
 
 /// whether users other than its owner may open the file, which python's netrc module refuses.

@@ -481,8 +481,7 @@ fn hardlink(
 ) -> Result<(), Error> {
     let target = entry
         .link_name_bytes()
-        .map(|target| String::from_utf8_lossy(&target).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|target| String::from_utf8_lossy(&target).into_owned());
     // looked up before the link's own name is added, so a link to itself finds nothing
     let earlier = guard.earlier_file(&target);
     match guard.name(raw, false)? {

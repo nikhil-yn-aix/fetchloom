@@ -496,8 +496,7 @@ impl Survey {
         let folder = Some(folder).filter(|folder| !folder.is_empty() && !holds_data(folder));
         let others = folder
             .as_deref()
-            .map(|folder| self.not_placed(root, folder))
-            .unwrap_or_default();
+            .map_or_default(|folder| self.not_placed(root, folder));
         Some(LeftBehind {
             folder,
             files,
@@ -1306,9 +1305,9 @@ fn spelled_otherwise(root: &Path, path: &str, listings: &mut Listings) -> bool {
     let mut folder = root.to_path_buf();
     for part in path.split('/') {
         let names = listings.entry(folder.clone()).or_insert_with(|| {
-            fs::read_dir(&folder)
-                .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
-                .unwrap_or_default()
+            fs::read_dir(&folder).map_or_default(|entries| {
+                entries.flatten().map(|entry| entry.file_name()).collect()
+            })
         });
         if !names.contains(std::ffi::OsStr::new(part)) {
             return true;

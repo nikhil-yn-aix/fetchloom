@@ -1119,8 +1119,7 @@ pub(crate) fn outside(text: &str) -> Result<String, Error> {
     let names: Vec<String> = document
         .get("datasets")
         .and_then(Item::as_table_like)
-        .map(|datasets| datasets.iter().map(|(name, _)| name.to_owned()).collect())
-        .unwrap_or_default();
+        .map_or_default(|datasets| datasets.iter().map(|(name, _)| name.to_owned()).collect());
     for name in &names {
         remove(&mut document, name);
     }

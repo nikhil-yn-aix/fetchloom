@@ -230,7 +230,7 @@ fn report(context: &Context, args: &args::Diff) -> Result<Report, Error> {
     } else {
         let mut now = project.lock()?;
         // a list the project folder lacks leaves its dataset's files uncompared, as a commit's does
-        let unlisted = now.as_mut().map(Lock::unwait).unwrap_or_default();
+        let unlisted = now.as_mut().map_or_default(Lock::unwait);
         let after = Read {
             found: now.is_some(),
             lock: now.unwrap_or_default(),
@@ -560,7 +560,7 @@ fn renamed(datasets: Vec<Dataset>, before: &Lock, after: &Lock) -> Vec<Dataset> 
             continue;
         }
         let same = pinned(dataset);
-        let links = |lock, name| Pin::of(lock, name).map(Pin::links).unwrap_or_default();
+        let links = |lock, name| Pin::of(lock, name).map_or_default(Pin::links);
         let linked = links(after, &dataset.name);
         let Some(at) = gone
             .iter()
@@ -638,8 +638,8 @@ fn dataset(
     let fields = fields(before, after);
     let files = if unlisted.is_empty() {
         let changed = files(
-            before.map(Pin::files).unwrap_or_default(),
-            after.map(Pin::files).unwrap_or_default(),
+            before.map_or_default(Pin::files),
+            after.map_or_default(Pin::files),
         );
         match (before, after) {
             (Some(before), Some(after)) => with_links(changed, before, after),
@@ -824,7 +824,7 @@ fn manifest_at(git: &Path, root: &Path, commit: &str) -> Option<Manifest> {
 /// the fields that differ: every field of a dataset added or removed, else each field with another
 /// value.
 fn fields(before: Option<Pin<'_>>, after: Option<Pin<'_>>) -> Vec<Field> {
-    let listed = |pin: Option<Pin<'_>>| pin.map(Pin::fields).unwrap_or_default();
+    let listed = |pin: Option<Pin<'_>>| pin.map_or_default(Pin::fields);
     let (was, now) = (listed(before), listed(after));
     let value = |fields: &[(&'static str, Option<String>)], name: &str| {
         fields
@@ -1081,10 +1081,7 @@ fn line(dataset: &str, file: &File, arrow: &str) -> String {
     let path = plain(&file.path);
     let dataset = plain(dataset);
     let moved = file.link.as_ref().and_then(|link| link.moved(arrow));
-    let link = moved
-        .as_ref()
-        .map(|moved| format!(", {moved}"))
-        .unwrap_or_default();
+    let link = moved.as_ref().map_or_default(|moved| format!(", {moved}"));
     match (file.change, file.before, file.after) {
         (Change::Relinked, _, Some(after)) => {
             let at = match (

@@ -2975,8 +2975,7 @@ fn shared_with(
         return Vec::new();
     }
     crate::cli::cache::needing(cache, (&project.root, None), &linked, stop)
-        .map(|needing| needing.others)
-        .unwrap_or_default()
+        .map_or_default(|needing| needing.others)
 }
 
 /// counts a replaced file as restored when no edit of this project's put it in the survey.

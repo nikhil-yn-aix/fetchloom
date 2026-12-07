@@ -133,10 +133,7 @@ impl Dataset {
             url.set_query(Some(&format!("page={page}&per_page={PAGE}")));
             let response = api.get(&url).await?;
             let answer: Page<Versions> = super::json(self, &response)?;
-            let listed = answer
-                .embedded
-                .map(|embedded| embedded.versions)
-                .unwrap_or_default();
+            let listed = answer.embedded.map_or_default(|embedded| embedded.versions);
             if let Some(found) = listed.iter().find(|version| version.number == number) {
                 let id = found
                     .links
@@ -211,10 +208,7 @@ impl Dataset {
                 ));
             }
             total = answer.total;
-            let listed = answer
-                .embedded
-                .map(|embedded| embedded.files)
-                .unwrap_or_default();
+            let listed = answer.embedded.map_or_default(|embedded| embedded.files);
             if listed.is_empty() {
                 break;
             }

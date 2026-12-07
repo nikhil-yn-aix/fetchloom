@@ -481,8 +481,7 @@ fn cookie_header(
 ) -> Option<HeaderValue> {
     fn pairs(value: Option<&HeaderValue>) -> impl Iterator<Item = &str> {
         value
-            .map(|value| value.to_str().unwrap_or_default())
-            .unwrap_or_default()
+            .map_or_default(|value| value.to_str().unwrap_or_default())
             .split(';')
             .map(str::trim)
             .filter(|pair| !pair.is_empty())

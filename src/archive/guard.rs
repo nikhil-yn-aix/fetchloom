@@ -368,7 +368,7 @@ impl<'a> Guard<'a> {
                     "\"{path}\" grew past {ratio} times its compressed size as it decompressed, which is how compression bombs fill disks"
                 ),
                 (_, at) => {
-                    let at = at.map(|path| format!(" at \"{path}\"")).unwrap_or_default();
+                    let at = at.map_or_default(|path| format!(" at \"{path}\""));
                     format!(
                         "the archive grew past {ratio} times its compressed size{at}, which is how zip bombs fill disks"
                     )

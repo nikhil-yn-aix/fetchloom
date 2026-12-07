@@ -1081,8 +1081,7 @@ impl Output {
     pub(crate) fn bars_due(&self) -> Vec<Instant> {
         self.joining
             .as_ref()
-            .map(|joining| joining.due())
-            .unwrap_or_default()
+            .map_or_default(|joining| joining.due())
     }
 
     /// [`Output::wait`] with a [`Output::short_bar`] for its bar. its plain lines, where no bar

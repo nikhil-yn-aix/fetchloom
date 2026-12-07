@@ -604,7 +604,7 @@ fn a_cached_archive_swapped_once_judged_is_never_read() {
         !scratch.cache.object_path(&leaked).exists(),
         "the private archive's file landed in the cache"
     );
-    let err = unpacked.err().map(|err| err.message).unwrap_or_default();
+    let err = unpacked.err().map_or_default(|err| err.message);
     assert!(err.contains("is not the file fetchloom checked"), "{err}");
 }
 

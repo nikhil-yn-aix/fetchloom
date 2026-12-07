@@ -540,8 +540,7 @@ impl Reader<'_> {
         let archives: Vec<&str> = table
             .get("members")
             .and_then(Item::as_table_like)
-            .map(|members| members.iter().map(|(archive, _)| archive).collect())
-            .unwrap_or_default();
+            .map_or_default(|members| members.iter().map(|(archive, _)| archive).collect());
         let example = archives.first().copied().unwrap_or("<archive>");
         let links_to = |reference: &str| {
             let bare = reference.split(['?', '#']).next().unwrap_or(reference);

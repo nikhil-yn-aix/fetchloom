@@ -835,15 +835,11 @@ fn cells(candidates: &[Candidate], bylines: bool) -> Vec<[String; 4]> {
                 candidate.note.clone()
             };
             [
-                candidate.size.map(units::size).unwrap_or_default(),
+                candidate.size.map_or_default(units::size),
                 candidate
                     .time
-                    .map(crate::net::estimate::Time::words)
-                    .unwrap_or_default(),
-                candidate
-                    .downloads
-                    .map(worded_downloads)
-                    .unwrap_or_default(),
+                    .map_or_default(crate::net::estimate::Time::words),
+                candidate.downloads.map_or_default(worded_downloads),
                 note.unwrap_or_default(),
             ]
         })

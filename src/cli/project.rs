@@ -264,10 +264,7 @@ async fn sync_held(
             .as_ref()
             .map(|(_, text)| digest::sha256(text.as_bytes())),
     };
-    let waiting = read
-        .as_ref()
-        .map(|(lock, _)| waiting_in(lock))
-        .unwrap_or_default();
+    let waiting = read.as_ref().map_or_default(|(lock, _)| waiting_in(lock));
     if dry_run {
         let seen = (!back).then_some(&seen);
         return preview_sync(context, &project, &manifest, read, seen, &args, scope)
@@ -387,7 +384,7 @@ async fn sync_plain(
                 .map(|(_, text)| digest::sha256(text.as_bytes())),
         };
         let old = lock.map(|(lock, _)| lock);
-        let waiting = old.as_ref().map(waiting_in).unwrap_or_default();
+        let waiting = old.as_ref().map_or_default(waiting_in);
         (old, seen, waiting)
     };
     let work = Loop::new(context, project, Arc::new(context.net()), open_cache()?).filling();
@@ -409,7 +406,7 @@ async fn sync_plain(
                 .as_ref()
                 .map(|(_, text)| digest::sha256(text.as_bytes()));
             old = lock.map(|(lock, _)| lock);
-            waiting = old.as_ref().map(waiting_in).unwrap_or_default();
+            waiting = old.as_ref().map_or_default(waiting_in);
         }
         let whole = Project::parse_manifest(text)?;
         let whole = super::drop::placed_owned(whole, &Scope::All, &dropped);
@@ -939,7 +936,7 @@ async fn preview_sync(
     scope: Scope,
 ) -> Result<Report, Error> {
     let old = read.map(|(lock, _)| lock);
-    let waits = old.as_ref().map(waiting_in).unwrap_or_default();
+    let waits = old.as_ref().map_or_default(waiting_in);
     let work = Loop::new(context, project, Arc::new(context.net()), peek_cache()?)
         .within(scope)
         .filling();

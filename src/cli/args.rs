@@ -510,10 +510,7 @@ fn linked(root: clap::Command) -> clap::Command {
         _ => format!("{SITE}user/commands/{name}/"),
     };
     let append = |command: clap::Command, line: String| {
-        let before = command
-            .get_after_help()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let before = command.get_after_help().map_or_default(ToString::to_string);
         let text = if before.is_empty() {
             line
         } else {
@@ -1940,14 +1937,13 @@ mod tests {
     #[test]
     fn every_command_shows_examples_to_copy_and_what_it_changes_on_disk() {
         for (name, help) in every_help() {
-            let examples: Vec<&str> = help
-                .split_once("\nexamples:\n")
-                .map(|(_, rest)| {
-                    rest.lines()
-                        .take_while(|line| line.starts_with("  "))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let examples: Vec<&str> =
+                help.split_once("\nexamples:\n")
+                    .map_or_default(|(_, rest)| {
+                        rest.lines()
+                            .take_while(|line| line.starts_with("  "))
+                            .collect()
+                    });
             assert!(
                 (2..=4).contains(&examples.len()),
                 "{name} shows {} examples\n{help}",

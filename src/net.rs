@@ -466,7 +466,7 @@ impl Wire {
     ) -> Result<Wire, Error> {
         let proxies = Arc::new(address::Proxies::read(&|name| std::env::var_os(name))?);
         // the process may already have a provider, which is fine
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::net::roots::provider().install_default();
         let (by, through) = (typed.clone(), Arc::clone(&proxies));
         let cookies = cookies.carrying(move |url| site::carried(&by, &through, url));
         Ok(Wire {
@@ -1705,7 +1705,7 @@ mod tests {
     /// a bad signature is refused before the request goes, not sent without the header it spoils.
     #[test]
     fn a_signature_no_request_header_can_carry_is_refused() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::net::roots::provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let headers = vec![
             ("x-amz-date", "20241001T100000Z".to_owned()),

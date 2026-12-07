@@ -11,8 +11,7 @@ fn home(sandbox: &Sandbox) -> std::path::PathBuf {
     sandbox
         .work()
         .parent()
-        .map(|root| root.join("home"))
-        .unwrap_or_default()
+        .map_or_default(|root| root.join("home"))
 }
 
 /// on windows fetchloom's own key file takes its folder's permissions: inside the user profile

@@ -34,15 +34,12 @@ fn rerun(project: &Path) -> Result {
 
 /// the paths of one kind status lists, as `--json` gives them.
 fn listed(document: &serde_json::Value, kind: &str) -> Vec<String> {
-    document["result"][kind]
-        .as_array()
-        .map(|paths| {
-            paths
-                .iter()
-                .filter_map(|path| path.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+    document["result"][kind].as_array().map_or_default(|paths| {
+        paths
+            .iter()
+            .filter_map(|path| path.as_str().map(str::to_owned))
+            .collect()
+    })
 }
 
 /// the pipeline's folder is pinned where it is: data.toml names it as the output's `at`, and its

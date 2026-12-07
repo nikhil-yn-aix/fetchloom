@@ -140,10 +140,7 @@ impl Cache {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
-        let mut copies = marked
-            .as_ref()
-            .map(|mark| mark.copies.clone())
-            .unwrap_or_default();
+        let mut copies = marked.as_ref().map_or_default(|mark| mark.copies.clone());
         if copies.contains(&copy) {
             return Ok(());
         }
@@ -176,9 +173,7 @@ impl Cache {
         replacement: Option<u64>,
         copies: &[Identity],
     ) -> io::Result<()> {
-        let mut text = replacement
-            .map(|written| written.to_string())
-            .unwrap_or_default();
+        let mut text = replacement.map_or_default(|written| written.to_string());
         for copy in copies {
             text.push('\n');
             text.push_str(&copy.to_string());
@@ -188,9 +183,7 @@ impl Cache {
 
     /// the copies an earlier mark for `digest` names, none when it cannot be read.
     fn marked_copies(&self, digest: &Sha256) -> Vec<Identity> {
-        Mark::read(&self.changed_folder().join(digest.hex()))
-            .map(|mark| mark.copies)
-            .unwrap_or_default()
+        Mark::read(&self.changed_folder().join(digest.hex())).map_or_default(|mark| mark.copies)
     }
 
     /// every object found changed, with when it was found, in nanoseconds since 1970.

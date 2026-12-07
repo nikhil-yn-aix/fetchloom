@@ -796,8 +796,7 @@ impl Project {
     /// the lists data.lock on disk names, by the SHA-256 of each; none when it is no file.
     fn named_lists(&self) -> std::collections::HashSet<crate::digest::Sha256> {
         self.own_text(lock::FILE)
-            .map(|text| lock::named_lists(&text))
-            .unwrap_or_default()
+            .map_or_default(|text| lock::named_lists(&text))
     }
 
     /// removes the parts of file lists that `lock` no longer names, any part a run left half

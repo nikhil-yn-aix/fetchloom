@@ -700,9 +700,7 @@ impl Proxies {
         Proxies {
             matcher: Matcher::builder().all(proxy.to_owned()).build(),
             direct: false,
-            named: proxy_address(proxy)
-                .map(|uri| vec![(variable, uri)])
-                .unwrap_or_default(),
+            named: proxy_address(proxy).map_or_default(|uri| vec![(variable, uri)]),
             looked_up: Mutex::default(),
             checked: Mutex::default(),
             test_lookup: None,
@@ -1290,8 +1288,7 @@ mod tests {
         let prefix = help
             .split_once("put `")
             .and_then(|(_, rest)| rest.split_once('`'))
-            .map(|(prefix, _)| prefix)
-            .unwrap_or_default();
+            .map_or_default(|(prefix, _)| prefix);
         let line = format!("{prefix} printenv FETCHLOOM_ALLOWED_ORIGINS");
         for shell in [
             &["bash", "--norc", "--noprofile", "-c"][..],

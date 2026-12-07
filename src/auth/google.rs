@@ -264,8 +264,7 @@ fn read(bytes: &[u8], path: &Path, named: bool) -> Result<Credentials, Error> {
         .filter(|uri| !KNOWN_ENDPOINTS.contains(uri))
     {
         let origin = url::Url::parse(uri)
-            .map(|url| format!(": {}", url.origin().ascii_serialization()))
-            .unwrap_or_default();
+            .map_or_default(|url| format!(": {}", url.origin().ascii_serialization()));
         return Err(Error::new(
             Kind::AuthRequired,
             format!("{shown} sends its token requests to a server other than google's{origin}"),

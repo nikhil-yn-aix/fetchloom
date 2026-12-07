@@ -167,8 +167,7 @@ fn a_list_taller_than_the_terminal_scrolls_in_place() -> Result {
     let last = frames
         .len()
         .checked_sub(2)
-        .map(|index| frames[index])
-        .unwrap_or_default();
+        .map_or_default(|index| frames[index]);
     assert!(
         last.lines()
             .any(|line| line.contains("› 8 ") || line.contains("> 8 ")),

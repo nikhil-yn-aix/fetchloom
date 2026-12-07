@@ -1091,8 +1091,7 @@ fn warn_packed(context: &Context, remote: &Remote, fetched: &Fetched, destinatio
     let saved = destination
         .path
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     if archive::by_name(came) != Some(Packed::Archive) || archive::by_name(&saved).is_some() {
         return;
     }
@@ -1183,8 +1182,7 @@ fn got(
         path: destination
             .path
             .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+            .map_or_default(|name| name.to_string_lossy().into_owned()),
         size,
         sha256,
         // what get reports, so a secret in the link stays masked

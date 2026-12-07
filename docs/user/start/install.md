@@ -58,7 +58,7 @@ pip install fetchloom
 cargo install --locked fetchloom
 ```
 
-`pip install fetchloom` brings the same program plus the [Python helper](../reference/python-and-r.md), and needs Python 3.10 or later. `cargo install` builds from source, with Rust 1.99 or later.
+`pip install fetchloom` brings the same program plus the [Python helper](../reference/python-and-r.md), and needs Python 3.10 or later. `cargo install` builds from source, with Rust 1.100 or later.
 
 ## Check that it works
 

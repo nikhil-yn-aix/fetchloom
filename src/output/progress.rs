@@ -1618,8 +1618,7 @@ fn report(
             Some(total) => {
                 let done = done.min(total);
                 let left = left_at(done, total, elapsed)
-                    .map(|left| format!(", {} left", units::about(left)))
-                    .unwrap_or_default();
+                    .map_or_default(|left| format!(", {} left", units::about(left)));
                 format!(
                     "{} of {} · {so_far}{left}",
                     units::size(done),

@@ -404,10 +404,7 @@ fn tell_old_cache(context: &Context, changed: &crate::settings::edit::Changed) {
         return;
     }
     let cache = crate::cache::Cache::unopened(before.clone()).ok();
-    let imported = cache
-        .as_ref()
-        .map(crate::cache::Cache::imported)
-        .unwrap_or_default();
+    let imported = cache.as_ref().map_or_default(crate::cache::Cache::imported);
     let held = cache
         .and_then(|cache| cache.scan_objects(context.threads, &context.stop).ok())
         .filter(|scan| scan.unreadable.is_empty())
@@ -760,7 +757,7 @@ where
         value: value.into(),
         origin: vec![origin],
         variable: crate::settings::variable(name),
-        said: value.try_into().map(units::grouped).unwrap_or_default(),
+        said: value.try_into().map_or_default(units::grouped),
         only_variable: false,
     }
 }

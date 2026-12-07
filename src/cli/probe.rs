@@ -97,9 +97,7 @@ impl<'a> Pinned<'a> {
         let Stated::Contradicts(checksum) = stated(listing, self.url, self.sha256, self.md5) else {
             return None;
         };
-        let host = Url::parse(self.url)
-            .map(|url| crate::net::host(&url).to_owned())
-            .unwrap_or_default();
+        let host = Url::parse(self.url).map_or_default(|url| crate::net::host(&url).to_owned());
         Some(Lack::Restated {
             checksum,
             host,
