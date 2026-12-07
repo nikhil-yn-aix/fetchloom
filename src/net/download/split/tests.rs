@@ -50,7 +50,7 @@ const SERVING: Serving = Serving {
     drift: None,
     ranges: true,
     whole_for_parts: false,
-    rate: 2 * MIB,
+    rate: MIB,
     version: None,
     malformed: false,
     mixed: false,
@@ -303,14 +303,16 @@ fn net(url: &Url, jobs: usize) -> Net {
         slow: 4 * MIB,
         horizon: HORIZON,
         least: LEAST_PIECE,
+        opening: f64::INFINITY,
     };
     net.typed(url);
     net
 }
 
 /// [`net`] scaled down for splitting by time left: every file here is under the size that splits,
-/// none holds two whole pieces, and a stream at the server's 2 MiB/s is slow with more than
-/// 200 ms of its file to go.
+/// none holds two whole pieces, and a stream at the server's 1 MiB/s is slow with more than
+/// 200 ms of its file to go. no stream counts as opening up, so on a busy machine a test server's
+/// uneven windows never put the hand over past the second one.
 fn by_time(url: &Url, jobs: usize) -> Net {
     let mut net = net(url, jobs);
     net.split = Split {
@@ -321,6 +323,7 @@ fn by_time(url: &Url, jobs: usize) -> Net {
         slow: 4 * MIB,
         horizon: Duration::from_millis(200),
         least: 16 * KIB,
+        opening: f64::INFINITY,
     };
     net
 }
@@ -484,10 +487,8 @@ fn a_pinned_file_keeps_its_parts_when_another_server_labels_them_differently() {
         hasher.update(&body);
         hasher.finish()
     };
-    // a second for the file, so a measure or two before the hand over leaves parts to take
     let drifting = Serving {
         drift: Some("\"v2\""),
-        rate: MIB,
         ..SERVING
     };
     for (expect, why) in [
@@ -834,10 +835,8 @@ fn a_whole_answer_to_a_range_of_a_small_file_stops_splitting() {
 #[test]
 fn a_small_file_whose_parts_change_version_starts_over_once_unless_pinned() {
     let body = body(MIB);
-    // a second for the file, so a measure or two before the hand over leaves parts to take
     let drifting = Serving {
         drift: Some("\"v2\""),
-        rate: MIB,
         ..SERVING
     };
     let server = serve(body.clone(), drifting);

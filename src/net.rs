@@ -223,12 +223,9 @@ pub(crate) struct Split {
     pub(crate) horizon: Duration,
     /// the smallest piece a stream takes from another after a hand over by time.
     pub(crate) least: u64,
+    /// how many times faster than its previous window a slow stream reads while still opening up.
+    pub(crate) opening: f64,
 }
-
-/// how much faster a stream must get from one window to the next to count as still opening up.
-/// a new connection at least doubles each round trip, so over a window it more than doubles,
-/// while a slow stream's noise seldom does.
-const OPENING: f64 = 2.0;
 
 impl Split {
     /// the smallest piece a stream takes from another once one stream, measured at `rate` with
@@ -247,7 +244,7 @@ impl Split {
         if rate.is_nan() || rate >= self.slow as f64 {
             return None;
         }
-        if previous.is_none_or(|previous| rate > previous * OPENING) {
+        if previous.is_none_or(|previous| rate > previous * self.opening) {
             return None;
         }
         if remaining >= 2 * self.piece {

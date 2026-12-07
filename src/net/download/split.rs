@@ -50,6 +50,10 @@ const LONG: u32 = 10;
 const HORIZON: Duration = Duration::from_secs(10);
 /// the smallest piece a stream takes from another after a hand over by time.
 const LEAST_PIECE: u64 = 512 * 1024;
+/// how much faster a stream must get from one window to the next to count as still opening up.
+/// a new connection at least doubles each round trip, so over a window it more than doubles,
+/// while a slow stream's noise seldom does.
+const OPENING: f64 = 2.0;
 
 /// the split settings a run starts with. tests set `FETCHLOOM_TEST_SPLIT` for small, quick
 /// splits, so a test of a slow download needs neither 64 MiB nor seconds.
@@ -64,6 +68,7 @@ pub(crate) fn starting(when: Splitting) -> Split {
             slow: SLOW,
             horizon: HORIZON,
             least: LEAST_PIECE,
+            opening: OPENING,
         };
     }
     Split {
@@ -74,6 +79,7 @@ pub(crate) fn starting(when: Splitting) -> Split {
         slow: SLOW,
         horizon: HORIZON,
         least: LEAST_PIECE,
+        opening: OPENING,
     }
 }
 
