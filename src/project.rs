@@ -2141,6 +2141,18 @@ mod tests {
         assert_eq!(fs::read(&ignore).unwrap(), IGNORE);
     }
 
+    /// [`Project::hold`], taken again while the lock reads busy, as the cli waits. a child that
+    /// another test starts holds a copy of a dropped lock until it runs its program.
+    fn hold_when_free(project: &Project, command: &str) -> Hold {
+        for _ in 0..500 {
+            match project.hold(command).unwrap() {
+                Hold::Busy(_) => std::thread::sleep(Duration::from_millis(10)),
+                hold => return hold,
+            }
+        }
+        panic!("the project stayed busy for 5 s")
+    }
+
     fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Project) {
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in files {
@@ -2285,7 +2297,7 @@ mod tests {
     #[test]
     fn one_command_changes_the_project_at_a_time() {
         let (_dir, project) = project(&[("data.toml", "")]);
-        let Hold::Held(held) = project.hold("sync").unwrap() else {
+        let Hold::Held(held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         assert!(matches!(
@@ -2304,7 +2316,7 @@ mod tests {
     #[test]
     fn a_waiting_command_learns_which_command_holds_the_project() {
         let (_dir, project) = project(&[("data.toml", "")]);
-        let Hold::Held(held) = project.hold("add").unwrap() else {
+        let Hold::Held(held) = hold_when_free(&project, "add") else {
             panic!("free")
         };
         // without OS locks the owner record itself answers, through `Hold::Owner`
@@ -2344,7 +2356,7 @@ mod tests {
             assert_eq!(owner.pid, std::process::id());
             assert_eq!(owner.command, "sync");
         }));
-        let Hold::Held(held) = project.hold("sync").unwrap() else {
+        let Hold::Held(held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         assert!(
@@ -2579,7 +2591,7 @@ mod tests {
             (other, None),
         ] {
             fs::write(&path, record(os, elsewhere.clone())).unwrap();
-            let Hold::Held(mut held) = project.hold("remove").unwrap() else {
+            let Hold::Held(mut held) = hold_when_free(&project, "remove") else {
                 panic!("an owner record written for another folder keeps nobody out: {elsewhere:?}")
             };
             assert_eq!(held.removed_unread(), Some(path.clone()));
@@ -2595,7 +2607,7 @@ mod tests {
         fs::write(&path, record(other, Some(here))).unwrap();
         assert!(
             matches!(
-                project.hold("remove").unwrap(),
+                hold_when_free(&project, "remove"),
                 Hold::Owner(_) | Hold::Unchecked { .. }
             ),
             "one written for this folder by another system holds it"
@@ -2642,7 +2654,7 @@ mod tests {
                 None if linked(&target, &path) => {}
                 None => continue,
             }
-            let Hold::Held(mut held) = project.hold("remove").unwrap() else {
+            let Hold::Held(mut held) = hold_when_free(&project, "remove") else {
                 panic!("{what}: a record no fetchloom writes keeps nobody out")
             };
             assert_eq!(held.removed_unread(), Some(path.clone()), "{what}");
@@ -2881,13 +2893,13 @@ mod tests {
     fn releasing_the_hold_removes_its_owner() {
         let (_dir, project) = project(&[]);
         let path = project.own_folder().join("owner");
-        let Hold::Held(held) = project.hold("sync").unwrap() else {
+        let Hold::Held(held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         assert!(path.is_file());
         drop(held);
         assert!(!path.exists());
-        assert!(matches!(project.hold("sync").unwrap(), Hold::Held(_)));
+        assert!(matches!(hold_when_free(&project, "sync"), Hold::Held(_)));
         assert!(!path.exists());
     }
 
@@ -2937,7 +2949,7 @@ mod tests {
                 .count()
         };
         assert_eq!(staged(), 1);
-        let Hold::Held(_held) = project.hold("sync").unwrap() else {
+        let Hold::Held(_held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         assert_eq!(staged(), 0);
@@ -2978,7 +2990,7 @@ mod tests {
             (&format!(".fetchloom/{left}"), "{}"),
             (&format!(".fetchloom/{kept}"), "x"),
         ]);
-        let Hold::Held(_held) = project.hold("sync").unwrap() else {
+        let Hold::Held(_held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         assert!(!project.own_folder().join(left).exists());
@@ -3028,7 +3040,7 @@ mod tests {
         for file in [staged, part] {
             crate::volume::set_read_only(&project.root.join(file), true).unwrap();
         }
-        let Hold::Held(_held) = project.hold("sync").unwrap() else {
+        let Hold::Held(_held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         project.sweep_lists(&Lock::default());
@@ -3191,7 +3203,7 @@ mod tests {
         }
         fs::create_dir_all(&root).unwrap();
         let project = Project::at(root);
-        let Hold::Held(_held) = project.hold("sync").unwrap() else {
+        let Hold::Held(_held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         project.write("data.lock", b"first").unwrap();
@@ -3233,14 +3245,14 @@ mod tests {
     fn a_project_never_started_leaves_its_folder_as_it_was() {
         let (dir, project) = project(&[]);
         let data = project.root.join("data");
-        let Hold::Held(held) = project.hold("add").unwrap() else {
+        let Hold::Held(held) = hold_when_free(&project, "add") else {
             panic!("free")
         };
         fs::create_dir_all(data.join("iris").join("empty")).unwrap();
         project.unstart(held, Some(&data), true);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 
-        let Hold::Held(held) = project.hold("add").unwrap() else {
+        let Hold::Held(held) = hold_when_free(&project, "add") else {
             panic!("free")
         };
         fs::create_dir_all(data.join("iris")).unwrap();
@@ -3259,7 +3271,7 @@ mod tests {
             !project.own_folder().join("owner").exists(),
             "the hold ended all the same"
         );
-        assert!(matches!(project.hold("add").unwrap(), Hold::Held(_)));
+        assert!(matches!(hold_when_free(&project, "add"), Hold::Held(_)));
     }
 
     /// a lock on a file that lost its name keeps nobody out, as when a command that started no
@@ -3285,7 +3297,7 @@ mod tests {
             );
         }
         assert!(!names(&path, &waiting).unwrap());
-        let Hold::Held(held) = project.hold("sync").unwrap() else {
+        let Hold::Held(held) = hold_when_free(&project, "sync") else {
             panic!("free")
         };
         assert!(names(&path, held.lock.as_ref().unwrap()).unwrap());
