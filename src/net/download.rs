@@ -1549,7 +1549,7 @@ impl Net {
             // a refusal's headers tell of the refusal, not of the file
             let describes = status != StatusCode::RANGE_NOT_SATISFIABLE;
             let named = if describes {
-                describe_response(&response, &fetch.url, on)?
+                describe_response(&response, fetch, on)?
             } else {
                 None
             };
@@ -1600,7 +1600,7 @@ impl Net {
         };
         let total = headers::total_length(&head, status);
         let told = Told {
-            name: describe_response(&response, &fetch.url, on)?,
+            name: describe_response(&response, fetch, on)?,
             page: headers::is_html(&head),
         };
         refuse_other_length(fetch, total)?;
@@ -2417,10 +2417,14 @@ impl Net {
 
 fn describe_response(
     response: &reqwest::Response,
-    url: &Url,
+    fetch: &Fetch,
     on: Listener<'_>,
 ) -> Result<Option<String>, Failure> {
-    let name = served_name(response, url).map_err(Failure::Final)?;
+    let url = &fetch.url;
+    // a file taken out of a zip is named by its member, never by the name its server gives the zip
+    let name = served_name(response, url)
+        .map_err(Failure::Final)?
+        .filter(|_| fetch.member.is_none());
     if headers::is_html(response.headers()) {
         on(Event::WebPage {
             name: name.clone(),
@@ -2676,11 +2680,30 @@ fn refuse_other_length(fetch: &Fetch, total: Option<u64>) -> Result<(), Failure>
         (Some(size), _, Some(total)) if size != total => {
             Err(Failure::Final(wrong_size(&fetch.url, size, Some(total))))
         }
-        (None, Some(most), Some(total)) if total > most => {
-            Err(Failure::Final(wrong_size(&fetch.url, most, Some(total))))
-        }
+        (None, Some(most), Some(total)) if total > most => match fetch.binding().size {
+            Some(size) if fetch.member.is_some() => {
+                Err(Failure::Final(too_long_zip(&fetch.url, size, total)))
+            }
+            _ => Err(Failure::Final(wrong_size(&fetch.url, most, Some(total)))),
+        },
         _ => Ok(()),
     }
+}
+
+/// the error for `got` bytes sent for a file of `size` bytes its server may zip: more than any zip
+/// of it could take.
+fn too_long_zip(url: &Url, size: u64, got: u64) -> Error {
+    Error::new(
+        Kind::IntegrityMismatch,
+        format!(
+            "{} sent {} for {}, more than the {} file or a zip of it",
+            host(url),
+            units::size(got),
+            crate::shown::Shown(url),
+            units::size(size)
+        ),
+    )
+    .detail(format!("the file is {size} bytes, the answer {got}"))
 }
 
 /// `on` for a body starting at `offset`, refusing bytes past the pinned size, which bounds a body

@@ -753,3 +753,64 @@ fn a_crafted_zip_is_refused_as_the_sites_fault_with_nothing_kept() {
         served.left_nothing(case);
     }
 }
+
+/// the name a server gives the zip, as `wine.csv.zip`, is the zip's, not the file's taken out of
+/// it, so the file keeps the name its dataset gives it, and no progress line names the zip.
+#[test]
+fn a_zip_named_by_its_server_does_not_name_the_file_taken_out() {
+    let csv = csv();
+    let zip = zipped("wine.csv", &csv);
+    let answer = reply(
+        "200 OK",
+        &[
+            ("ETag", "\"z1\""),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"wine.csv.zip\"",
+            ),
+        ],
+        &zip,
+    );
+    let served = served(vec![answer]);
+    let named = Mutex::new(Vec::new());
+    let on = |event: Event| {
+        if let Event::Named(name) = event {
+            named.lock().unwrap().push(name);
+        }
+        Ok(())
+    };
+    let fetch = served.fetch("reviews/wine.csv", pin(&csv));
+    let fetched = block_on(net(&served.url).download(&fetch, &served.cache, &on)).unwrap();
+    assert_eq!(fetched.digest, crate::digest::sha256(&csv));
+    assert!(
+        fetched
+            .name
+            .as_deref()
+            .is_none_or(|name| name == "wine.csv"),
+        "{:?}",
+        fetched.name
+    );
+    assert!(
+        named.lock().unwrap().iter().all(|name| name == "wine.csv"),
+        "{:?}",
+        named.lock().unwrap()
+    );
+}
+
+/// an answer longer than any zip of the file could be is refused, and the refusal names the
+/// file's pinned size and the zip, not the bound fetchloom allows a zip, which is neither.
+#[test]
+fn a_zip_too_long_for_the_file_names_the_pinned_size() {
+    let csv = csv();
+    let most = csv.len() as u64 + csv.len() as u64 / 1024 + (256 << 10);
+    let long = vec![b'x'; usize::try_from(most).unwrap() + 1];
+    let served = served(vec![tagged(&long, "\"z1\"")]);
+    let error = served
+        .download(&net(&served.url), &served.fetch("wine.csv", pin(&csv)))
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::IntegrityMismatch, "{error:?}");
+    let told = format!("{} {}", error.message, error.details.join(" "));
+    assert!(!told.contains(&most.to_string()), "{told}");
+    assert!(told.contains(&csv.len().to_string()), "{told}");
+    served.left_nothing("too long");
+}

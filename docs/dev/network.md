@@ -62,7 +62,7 @@ Once the zip is whole, `PartialWriter::finish` takes the file out through `cache
 
 - **A zip that doesn't take out.** One joined from a resumed answer starts over once as one stream (`Restart::Mismatched`), as a pin mismatch does. A second one is refused, and nothing of either is kept.
 - **Bytes that aren't a zip of the file.** They're the file as sent, as a small file comes, and are checked as usual. A pin that matches the bytes as sent decides first, so a dataset file that is itself a zip stays whole.
-- **A stop.** The zip stays, so the next run takes the file out again from its start without a request.
+- **A stop.** The zip stays, so the next run takes the file out again from its start. With the file pinned in `data.lock`, whose size says the zip is whole, that takes no request; with only a stated hash, as `get --sha256`, one request first checks the zip is whole.
 
 `Net::probe` asks the `raw=true` link, since a zip's length isn't the size `data.lock` pins.
 
