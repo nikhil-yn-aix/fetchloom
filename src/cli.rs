@@ -2196,7 +2196,7 @@ mod tests {
             });
         let _ = context.net().credential_hosts();
         let _ = context.net().credential_hosts();
-        let told = context.output.told();
+        let told = context.output.warned();
         let about = told
             .iter()
             .filter(|text| text.contains("a key for lab.example.org is never sent"))
@@ -2258,9 +2258,9 @@ mod tests {
                 .filter(|text| text.contains("a key for lab.example.org is never sent"))
                 .count()
         };
-        assert_eq!(about(context.output.told()), 0);
+        assert_eq!(about(context.output.warned()), 0);
         let _ = net.credential_hosts();
-        assert_eq!(about(context.output.told()), 1);
+        assert_eq!(about(context.output.warned()), 1);
     }
 
     /// ctrl-c and SIGTERM both count as an interrupt, and the first is told as the one it was.

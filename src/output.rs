@@ -551,12 +551,6 @@ impl Output {
         }
     }
 
-    /// [`Output::warned`] under another name.
-    #[cfg(test)]
-    pub(crate) fn told(&self) -> Vec<String> {
-        self.warned()
-    }
-
     /// a warning of `kind`, which `--json` names so a script can tell it from the others.
     pub(crate) fn warn(&self, kind: Warning, text: &str) {
         self.warn_detailed(kind, text, None, std::iter::empty::<&str>());
