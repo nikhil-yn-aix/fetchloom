@@ -2949,6 +2949,25 @@ mod tests {
         }
     }
 
+    /// only the exact name an owner record is staged under counts as a killed run's: a process id
+    /// of digits, then 16 hex digits. any other name in `.fetchloom` is never swept as one.
+    #[test]
+    fn only_an_owner_records_stage_name_is_taken_for_one() {
+        for (name, staged) in [
+            ("owner.4242.0123456789abcdef.tmp", true),
+            ("owner.1.ffffffffffffffff.tmp", true),
+            ("owner..0123456789abcdef.tmp", false),
+            ("owner.42a.0123456789abcdef.tmp", false),
+            ("owner.4242.0123456789abcde.tmp", false),
+            ("owner.4242.0123456789abcdefa.tmp", false),
+            ("owner.4242.0123456789abcdeg.tmp", false),
+            ("owner.4242.0123456789abcdef", false),
+            ("other.4242.0123456789abcdef.tmp", false),
+        ] {
+            assert_eq!(is_owner_stage(name), staged, "{name}");
+        }
+    }
+
     /// a run killed while it published its owner record leaves the record's stage, which the
     /// next command to hold the project removes. a name of another shape stays.
     #[test]

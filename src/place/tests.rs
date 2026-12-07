@@ -2946,3 +2946,20 @@ fn a_folder_another_machine_just_made_is_found_where_the_view_is_stale() {
 
     real_folder(dir.path(), &dir.path().join("83"), FolderUse::Cache).unwrap();
 }
+
+/// only a reserved name, `.fetchloom-` with 16 hex digits and `.copy` or `.probe`, is taken for a
+/// placement a stopped run left, so a person's own file is never swept as one.
+#[test]
+fn only_a_reserved_name_is_taken_for_a_stopped_placement() {
+    for (name, reserved) in [
+        (".fetchloom-0123456789abcdef.copy", true),
+        (".fetchloom-0123456789abcdef.probe", true),
+        (".fetchloom-0123456789abcde.copy", false),
+        (".fetchloom-0123456789abcdefa.probe", false),
+        (".fetchloom-0123456789abcdeg.copy", false),
+        (".fetchloom-0123456789abcdef.tmp", false),
+        ("fetchloom-0123456789abcdef.copy", false),
+    ] {
+        assert_eq!(is_copy_temporary(name), reserved, "{name}");
+    }
+}
