@@ -1920,7 +1920,7 @@ mod tests {
             .unwrap();
         // fetchloom installs the crypto provider only once it goes online, and a test may run
         // in a process of its own; no proxy, so the refusal is the port's own
-        let _ = crate::net::roots::provider().install_default();
+        let _ = crate::net::tls_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let err = runtime
             .block_on(client.get(url.clone()).send())
@@ -1960,7 +1960,7 @@ mod tests {
             let mut head = [0; 1024];
             let _ = std::io::Read::read(&mut stream, &mut head);
         });
-        let _ = crate::net::roots::provider().install_default();
+        let _ = crate::net::tls_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let err = crate::test_support::block_on(client.get(url.clone()).send()).unwrap_err();
         server.join().unwrap();
@@ -2047,7 +2047,7 @@ mod tests {
     #[test]
     fn a_certificate_this_machine_does_not_trust_ends_the_request_and_says_why() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        let _ = crate::net::roots::provider().install_default();
+        let _ = crate::net::tls_provider().install_default();
         let fixture = |name: &str| {
             let tls = crate::test_paths::workspace().join("tests/fixtures/tls");
             std::fs::read(tls.join(name)).unwrap()

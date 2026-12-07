@@ -196,6 +196,16 @@ pub(crate) struct Options {
     pub(crate) split: Splitting,
 }
 
+/// the TLS provider of every client: ring's. rustls deprecates it for lacking post-quantum key
+/// exchange; `docs/dev/decisions.md` says why it stays for now.
+#[expect(
+    deprecated,
+    reason = "aws-lc-rs, the provider with post-quantum key exchange, adds a C build to every target"
+)]
+pub(crate) fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// when a large download splits across streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Splitting {
@@ -463,7 +473,7 @@ impl Wire {
     ) -> Result<Wire, Error> {
         let proxies = Arc::new(address::Proxies::read(&|name| std::env::var_os(name))?);
         // the process may already have a provider, which is fine
-        let _ = crate::net::roots::provider().install_default();
+        let _ = crate::net::tls_provider().install_default();
         let (by, through) = (typed.clone(), Arc::clone(&proxies));
         let cookies = cookies.carrying(move |url| site::carried(&by, &through, url));
         Ok(Wire {
@@ -1702,7 +1712,7 @@ mod tests {
     /// a bad signature is refused before the request goes, not sent without the header it spoils.
     #[test]
     fn a_signature_no_request_header_can_carry_is_refused() {
-        let _ = crate::net::roots::provider().install_default();
+        let _ = crate::net::tls_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let headers = vec![
             ("x-amz-date", "20241001T100000Z".to_owned()),

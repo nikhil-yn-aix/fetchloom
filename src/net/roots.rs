@@ -55,22 +55,12 @@ pub(super) fn tls(http1_only: bool) -> Result<rustls::ClientConfig, Error> {
     Ok(config)
 }
 
-/// the TLS provider of every client: ring's. rustls deprecates it for lacking post-quantum key
-/// exchange; `docs/dev/decisions.md` says why it stays for now.
-#[expect(
-    deprecated,
-    reason = "aws-lc-rs, the provider with post-quantum key exchange, adds a C build to every target"
-)]
-pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 /// the configuration reqwest would build, around the roots [`read`] finds.
 fn configured() -> Result<rustls::ClientConfig, Error> {
     let roots = read()?;
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| std::sync::Arc::new(provider()));
+        .unwrap_or_else(|| std::sync::Arc::new(super::tls_provider()));
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::ALL_VERSIONS)
         .map_err(|err| {

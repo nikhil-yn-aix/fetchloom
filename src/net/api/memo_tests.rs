@@ -543,7 +543,7 @@ fn azure_sas_values_and_anonymous_requests_cannot_share_a_metadata_entry() {
         )
     };
     let mut net = net(&url).with_azure(azure("sv=2022-11-02&sr=c&sp=rl&sig=first"));
-    let _ = crate::net::roots::provider().install_default();
+    let _ = crate::net::tls_provider().install_default();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

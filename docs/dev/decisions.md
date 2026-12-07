@@ -253,7 +253,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** rustls offers two crypto providers. ring is pure Rust and assembly; aws-lc-rs wraps a C library. Since rustls 0.23.48, ring's provider is deprecated because it has no post-quantum key exchange (X25519MLKEM768), which aws-lc-rs has and browsers use.
 
-**Choice.** Every client takes its provider from `provider()` in `src/net/roots.rs`, which is ring's. Switching means a C and assembly build on every release target, musl and Windows arm64 included, and a release is no time to debug those.
+**Choice.** Every client takes its provider from `tls_provider()` in `src/net.rs`, which is ring's. Switching means a C and assembly build on every release target, musl and Windows arm64 included, and a release is no time to debug those.
 
 **Cost.** Key exchange is classical. Someone who records a download today could read it once a large enough quantum computer exists. Most of what fetchloom fetches is public, but tokens travel in those connections too.
 

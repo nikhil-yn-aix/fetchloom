@@ -136,7 +136,7 @@ pub(super) fn lines(asked: &Mutex<Vec<String>>) -> Vec<String> {
 /// a client that carries the requests `send` shapes to a local server. it installs the crypto
 /// provider itself, since fetchloom installs it only when it first goes online.
 pub(super) fn transport() -> reqwest::Client {
-    let _ = crate::net::roots::provider().install_default();
+    let _ = crate::net::tls_provider().install_default();
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

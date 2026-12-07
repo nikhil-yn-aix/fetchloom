@@ -43,7 +43,7 @@ impl Net {
         wait: Duration,
     ) -> Result<Result<reqwest::Response, Unheard>, Failure> {
         // the process may already have a provider, which is fine
-        let _ = crate::net::roots::provider().install_default();
+        let _ = crate::net::tls_provider().install_default();
         let client = reqwest::Client::builder()
             .user_agent(concat!("fetchloom/", env!("CARGO_PKG_VERSION")))
             .no_proxy()
