@@ -52,7 +52,7 @@ impl Loop<'_> {
     /// refuses, before anything downloads, a file that the data folder's disk cannot take, such as
     /// a file of 4 GiB on FAT32, and names it. no answer makes the disk hold it, so an earlier yes
     /// waives nothing. a disk without such a limit costs one look. a file that the cache's disk
-    /// cannot take either is refused for the cache, as before.
+    /// cannot take either is left for `download_room` to refuse for the cache.
     pub(super) fn refuse_too_large(&self, placing: &Placing<'_>) -> Result<(), Error> {
         let folder = placing.data_folder();
         let Some(at) = folder.ancestors().find(|path| path.is_dir()) else {

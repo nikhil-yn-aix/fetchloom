@@ -724,8 +724,8 @@ async fn resolve_all(
         .collect())
 }
 
-/// the files a resolved link keeps and the downloads they need. a lone link checks its known
-/// destination before downloading; batches check once final names and suffixes are known.
+/// the files a resolved link keeps and the downloads they need. a lone link's folder is checked
+/// before anything downloads; several links' folders once their names and `-2` endings are known.
 fn prepare(
     cache: &Cache,
     args: &Get,
@@ -747,7 +747,7 @@ fn prepare(
         }
     }
     let (names, foreseen) = foresee(cache, &files, (extract, decompress));
-    // a batch's final folder can gain a suffix or a server-provided name after downloading
+    // a folder of several links can gain a `-2` ending, or a name the server gives, once they came
     let lone = (args.input_file.is_none() && args.links.len() == 1).then(|| {
         folder_for(
             chosen,

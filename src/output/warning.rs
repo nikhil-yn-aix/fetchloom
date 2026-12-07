@@ -155,7 +155,7 @@ pub(crate) enum Warning {
     SettingsBroken,
     /// `FETCHLOOM_COLORS` holds entries fetchloom cannot read.
     SettingsColorsUnread,
-    /// `settings set` saved a mirror or push folder that does not exist.
+    /// `settings set` saved a mirror, reuse, data link or push folder that does not exist.
     SettingsMissingFolder,
     /// a variable set here holds a setting the settings file just changed, so runs where it is
     /// set keep the variable's value.

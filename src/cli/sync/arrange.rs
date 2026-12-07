@@ -1115,7 +1115,8 @@ impl<'a> Placing<'a> {
         Self::from_plan(project, manifest, plan, force, scope, survey)
     }
 
-    /// compares an already validated plan without reading archive member records again.
+    /// [`Placing::new`] from a `plan` the caller already made, so the cache's records of what
+    /// archives unpack to are not read again.
     pub(crate) fn from_plan(
         project: &'a Project,
         manifest: &'a Manifest,

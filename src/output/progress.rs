@@ -1402,7 +1402,8 @@ impl Begun {
         first
     }
 
-    /// this, telling the live line `told` names once the batch says what it does.
+    /// this, setting `told` when it is first to say what the batch does, so that live line then
+    /// tells only its time.
     pub(super) fn naming(self, told: Arc<AtomicBool>) -> Begun {
         Begun(self.0, Some(told))
     }

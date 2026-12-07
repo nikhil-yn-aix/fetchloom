@@ -70,7 +70,8 @@ pub(super) fn check(folder: &Path, paths: Option<&[String]>) -> Result<(), Error
     .help("choose another folder with --dir, or empty this one"))
 }
 
-/// a generated name cannot grant the root-link exception an explicit output folder gets.
+/// refuses a folder `get` named itself that is a link or no folder: only one the person named may
+/// be a link.
 pub(super) fn check_generated_root(folder: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(folder) {
         Ok(metadata) => crate::place::found_folder(
@@ -99,7 +100,7 @@ pub(super) fn put_all(
     }
     .with_threads(context.threads)
     .with_stop(std::sync::Arc::clone(&context.stop));
-    // an empty archive still leaves the output folder, bound before later path changes
+    // the output folder is made and checked before any file goes in, so an empty archive leaves it
     placer
         .check_folders(&folder.join(".fetchloom-root"), true)
         .map_err(|error| local(folder, &error))?;
@@ -185,7 +186,7 @@ pub(super) fn put_all(
     Ok(outcomes)
 }
 
-/// a read-only decision made before any destination is removed.
+/// what [`inspect`] decides for a file by reading alone, before anything in the folder is removed.
 enum Checked {
     AlreadyThere,
     Place {

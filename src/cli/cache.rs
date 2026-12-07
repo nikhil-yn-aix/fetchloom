@@ -1075,10 +1075,11 @@ struct Found {
     waiting: Vec<WaitingIn>,
 }
 
-/// what registered projects, and `current`, need. unreadable registrations, manifests and locks
-/// stop gc rather than lose protection. `collect_stale` queues roots whose data.toml is gone for
-/// the sweep, so inspection does not discard removal errors or delete records early. a `report`
-/// notes a project it cannot read in [`Found::unread`] and goes on.
+/// what registered projects, and `current`, need. a registration, data.toml or data.lock that
+/// cannot be read stops gc, which would otherwise free what that project needs. `collect_stale`
+/// gathers the projects whose data.toml is gone for the sweep to forget, so only the sweep removes
+/// their records and tells what failed. a `report` notes a project it cannot read in
+/// [`Found::unread`] and goes on.
 fn needed_with(
     cache: &Cache,
     current: Option<&Lock>,

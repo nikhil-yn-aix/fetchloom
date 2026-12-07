@@ -177,9 +177,9 @@ impl Output {
         self.asking(ask)
     }
 
-    /// a line typed at the terminal stdin is, shown as nothing, such as a key `--with-token` reads
-    /// where no pipe brings it. a person sees `prompt`, then the masked key once enter ends it.
-    /// `--json` writes nothing on stderr.
+    /// a line typed at the terminal on stdin, shown as nothing while typed, such as a key
+    /// `--with-token` reads where no pipe brings it. a person sees `prompt`, then the masked key
+    /// once enter ends it. `--json` writes nothing on stderr.
     pub(crate) fn read_hidden(&self, prompt: &str) -> Result<String, Error> {
         self.asking(|| self.hidden(prompt))
     }

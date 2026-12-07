@@ -284,7 +284,7 @@ fn same(text: &str, whole: Option<[String; 2]>) -> Sides {
     }
 }
 
-/// `error`, a merge that needs a choice, with whose each side is and its commit. a rebase turns
+/// `error`, a merge that needs a choice, naming whose each side is and its commit. a rebase turns
 /// git's ours and theirs around from the branch a person is on. any other error stays as it is.
 fn whose(mut error: Error, git: Option<&Path>, root: &Path, stashed: bool) -> Error {
     let Some(git) = git.filter(|_| error.kind == Kind::Unconfirmed) else {

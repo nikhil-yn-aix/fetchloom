@@ -12,9 +12,9 @@ use crate::error::{Error, Kind};
 use crate::name;
 use crate::output::{ColorChoice, Level, Output, Style};
 
-/// turns a command-line mistake into one of our errors, printed as the document `--json` asks for
-/// or as text with the detail and colors the options clap read ask for. argument reading routes
-/// JSON help itself.
+/// turns a command line clap could not read into fetchloom's own error, printed as the `--json`
+/// document or as text with the detail and colors the options clap did read ask for. `-h` and
+/// `--help` print their text here; with `--json`, [`args::read`] makes them `help --json` first.
 pub(super) fn answer(err: &clap::Error, started: Instant) -> ExitCode {
     if err.kind() == ErrorKind::DisplayHelp {
         let color = args::color();

@@ -498,7 +498,7 @@ fn ready_path(
     if planned.unknown.iter().any(|(dataset, _)| *dataset == name) {
         return Ok(None);
     }
-    // reject a known impossible member before a missing file can trigger downloads
+    // a path the plan never places is refused before a missing file could start a download
     let answer = planned_path(project, manifest, &planned, name, file)?;
     // a file or folder named inside the dataset is all that has to be ready
     let wanted = match file.filter(|file| !file.is_empty()) {

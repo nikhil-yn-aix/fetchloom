@@ -12,7 +12,8 @@ use super::{Context, args, finish};
 use crate::error::{Error, Kind, site};
 use crate::name;
 
-/// `fetchloom help concepts`: what a beginner needs to know, in the same kitchen as the first run.
+/// `fetchloom help concepts`: what a beginner needs to know, told as a kitchen. the welcome names
+/// the files plainly and leaves the analogy here.
 const CONCEPTS: &str = "fetchloom concepts
 
 fetchloom keeps the data a project reads exact, and the same on every machine.

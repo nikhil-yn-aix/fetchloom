@@ -1812,8 +1812,8 @@ fn failure_text(error: &Error, level: Level, color: bool) -> String {
     error_text(error, level, color)
 }
 
-/// a stop the person asked for. it is a `Stopped` line made from the error's sentence, which
-/// every stop starts with "stopped", with its supporting lines dim under it and its help as a hint.
+/// a stop the person asked for, as a `Stopped` line: the error's sentence after its leading
+/// "stopped", its supporting lines dim under it and its help as a hint.
 fn stopped_text(error: &Error, color: bool) -> String {
     let style = toned(color, Tone::Warn);
     let dim = paint(color, Paint::new().dimmed());

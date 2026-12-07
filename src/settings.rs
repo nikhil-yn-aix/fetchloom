@@ -717,7 +717,8 @@ impl Settings {
         }
     }
 
-    /// the CPU budget for checksum lanes; lean must not retain an extra lane's byte batches.
+    /// how many workers may hash downloads: one where lean caps the workers, since lean must not
+    /// hold a second lane's batches, else every processor.
     pub(crate) fn hash_workers(&self) -> usize {
         if matches!(
             self.threads,
@@ -1026,9 +1027,9 @@ fn count<T: FromStr + PartialOrd + fmt::Display + Copy>(
 
 /// a byte size as a person writes it or fetchloom prints it: a whole or decimal number, then an
 /// optional unit, in any case and after a space or not. the units are `B`; `K`, `M`, `G`, `T` or
-/// `KiB` to `TiB` for powers of 1024; and `KB` to `TB` for powers of 1000. a bare number, which
-/// [`sized`] takes only as 0, is bytes, so `10G`, `10GiB` and `10.0 GiB` are the same and `10GB`
-/// is 10 000 000 000 bytes. none for what is no size.
+/// `KiB` to `TiB` for powers of 1024; and `KB` to `TB` for powers of 1000. a bare number is bytes,
+/// though [`sized`] takes one only as 0. `10G`, `10GiB` and `10.0 GiB` are the same, and `10GB` is
+/// 10 000 000 000 bytes. none for what is no size.
 fn bytes_in(text: &str) -> Option<u64> {
     let text = text.trim();
     let end = text
@@ -1061,9 +1062,8 @@ fn bytes_in(text: &str) -> Option<u64> {
     whole.checked_add(fraction)
 }
 
-/// the bytes `text` gives `named`, or the message for what is no size, or a size of none. a
-/// whole or decimal number with no unit is refused, as 10 meant as 10G would budget 10 bytes.
-/// 0 needs none.
+/// the bytes `text` gives `named`, or the message for what is no size or comes to 0 bytes. a
+/// number with no unit is refused, as 10 meant as 10G would budget 10 bytes, except 0.
 fn sized(named: &str, text: &str) -> Result<u64, String> {
     let number = text.trim();
     let unitless = number

@@ -510,9 +510,9 @@ async fn arrived(
 
 /// the bytes the file at the path takes once the link's file, which came by the name `came`,
 /// decompressed as `to`. these are the bytes the cache's record says they decompress to, when the
-/// cache or the file there already holds them. otherwise they are decompressed now through the
-/// archive guard. the bytes as they came are used when they are no compressed stream to
-/// decompress. it is none when they left the cache before they decompressed.
+/// cache or the file there already holds them. otherwise they are decompressed now, as a sync
+/// unpacks, within its archive limits. the bytes as they came are used when they are no compressed
+/// stream to decompress. it is none when they left the cache before they decompressed.
 async fn decompressed(
     context: &Context,
     cache: &Cache,

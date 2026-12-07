@@ -696,7 +696,7 @@ mod tests {
             fit(row, 40),
             "  Signed in to 127.0.0.1:18871 with a\n            token · ~/.config/\n            fetchloom/credentials.json"
         );
-        // a number too wide for the line, which the separator after it cannot be left behind by
+        // a number that fills the line still takes the separator after it to the next line
         let wide = " Downloaded 11111111111111111111111111 · 2.0 MiB in 4.0 s";
         assert_eq!(
             fit(wide, 40),

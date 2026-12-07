@@ -1,4 +1,4 @@
-//! public catalog search and explicit selection for add and get.
+//! `fetchloom search`, and the match a person picks when add or get is given search words.
 
 use serde::Serialize;
 
@@ -488,9 +488,10 @@ async fn find(
     })
 }
 
-/// about how long `candidate`'s listed size takes, as [`estimate::time`](crate::net::estimate::time)
-/// plans it. its first host sets the pacing and the requests at once; the throughput is the
-/// remembered speed of the first host that has one, which can be another. none without a size or a speed.
+/// about how long `candidate`'s listed size takes, as
+/// [`estimate::time`](crate::net::estimate::time) plans it. its first host sets the pacing and how
+/// many requests run at once; the speed is the one remembered for the first of its hosts that has
+/// one. none without a size or a speed.
 fn estimate_download_time(
     context: &Context,
     candidate: &Candidate,

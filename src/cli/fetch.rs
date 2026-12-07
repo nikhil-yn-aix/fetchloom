@@ -228,7 +228,8 @@ pub(in crate::cli) fn page_refused(job: &Job, named: bool, slashed: bool) -> Err
     .help(format!("{listing}open it in a browser, copy the link of each file you want, and give fetchloom those links. if the page itself is the data, {asked}"))
 }
 
-/// the batch facts retained while a validated job waits for an admission slot.
+/// what a batch keeps of a checked download while it waits its turn, so a large batch holds no
+/// whole job: [`prepared`] makes the job again from its link once the turn comes.
 pub(super) struct Description {
     pub(super) label: String,
     pub(super) size: Option<u64>,
@@ -238,7 +239,7 @@ pub(super) struct Description {
 }
 
 impl Description {
-    /// drops the fetch and recovery copies, keeping one parsed URL for infallible reconstruction.
+    /// the description of `job` and its link, kept parsed so making the job again cannot fail.
     pub(super) fn take(job: Job) -> (Self, Url) {
         let host = crate::net::host(&job.fetch.from).to_ascii_lowercase();
         (
@@ -285,8 +286,9 @@ struct Batched<'f> {
     counted: Option<Counted>,
 }
 
-/// builds a listed download, revalidating unpinned links on later runs. cached members can stand
-/// for an archive when `name` identifies one and extraction is enabled.
+/// the download of a listed file. one whose source states no checksum asks its server again on
+/// later runs. with `extract`, the files the cache unpacked from an archive `name` names can stand
+/// for it.
 pub(super) fn listed_job(remote: &Remote, name: &str, extract: bool) -> Job {
     Job {
         fetch: Fetch {
@@ -1974,7 +1976,8 @@ pub(super) async fn all_telling(
     collected(results, published, &labels)
 }
 
-/// admits validated pinned jobs without keeping their full fetch and recovery values in memory.
+/// [`all`] for checked, pinned downloads, holding only their descriptions and links while they
+/// wait, each made into its job by `make` once its turn comes.
 pub(super) async fn prepared(
     context: &Context,
     net: &Arc<Net>,

@@ -664,7 +664,7 @@ fn gathered(context: &Context, report: &mut Report, pinned: &[Pinned<'_>], found
                 dataset
                     .mirrors
                     .insert(context.mirrors.mirrors.list[index].to_string());
-                // an import has no source that could lose it: the mirror simply serves it
+                // an import has no source, so a mirror's copy of one is no file its source lost
                 if let Some(lack) =
                     source.filter(|lack| lack.lost() && !matches!(lack, Lack::Imported))
                 {

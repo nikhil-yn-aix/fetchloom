@@ -242,10 +242,10 @@ pub(crate) enum ColorChoice {
 pub(crate) struct Style {
     pub(crate) color: bool,
     pub(crate) unicode: bool,
-    /// a person watches stderr: it is a terminal, outside CI, and not a dumb one.
+    /// a person watches stderr: it is a terminal, not a dumb one, outside CI and coding agents.
     pub(crate) interactive: bool,
-    /// stdout and stderr are both terminals, so a person reads the answer and the story, and no
-    /// script does.
+    /// stdout and stderr are both terminals and no coding agent runs this, so a person reads the
+    /// answer and the story, and no script does.
     pub(crate) watched: bool,
     /// the terminal turns OSC 8 sequences into links a person can click.
     pub(crate) links: bool,

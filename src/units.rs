@@ -57,7 +57,7 @@ pub(crate) fn size_beside(bytes: u64, other: u64) -> String {
 const TRICKLE: &str = "<1 B/s";
 
 /// a rate in binary units per second: `84.0 MiB/s`, or `<1 B/s` for bytes that came slower than
-/// one a second, which is not no rate at all.
+/// one a second, so a trickle never reads as zero.
 pub(crate) fn rate(bytes: u64, elapsed: Duration) -> String {
     let millis = elapsed.as_millis().max(1);
     let per_second = u64::try_from(u128::from(bytes) * 1000 / millis).unwrap_or(u64::MAX);
@@ -67,8 +67,8 @@ pub(crate) fn rate(bytes: u64, elapsed: Duration) -> String {
     size(per_second) + "/s"
 }
 
-/// how long downloads took: until their last byte `arrived`, and `all` of it, the time the disk
-/// took to keep them included, as `Fetched::transfer` measures both.
+/// how long downloads took: until their last byte `arrived`, and `all` of it with the disk's
+/// writes, as `Fetched::transfer` measures both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Took {
     pub(crate) arrived: Duration,
@@ -87,8 +87,8 @@ impl From<Duration> for Took {
 /// what downloads brought, as `79.6 MiB in 3.2 s · 17.7 MiB/s · 23.0 MiB from an earlier run`, from
 /// each file's size, the bytes this run moved for it and those an earlier run kept. the rate counts
 /// only bytes this run moved, until the last arrived, so a resume or a slow disk never skews it. a
-/// disk that kept the files a second or more after is named, with the whole time, and a zipped
-/// answer with the bytes it moved.
+/// disk wait of a second or more is named with the whole time, and a zipped answer with the bytes
+/// it moved.
 pub(crate) fn downloaded(
     files: impl IntoIterator<Item = (u64, u64, u64)>,
     took: impl Into<Took>,
@@ -389,7 +389,7 @@ pub(crate) fn clip_middle(text: &str, most: usize, more: &str) -> String {
     format!("{head}{more}{tail}")
 }
 
-/// a compact decimal count for catalog popularity.
+/// a count as a catalog shows popularity, in thousands and up: `950`, `1.2k`, `34k`, `5M`.
 pub(crate) fn compact(n: u64) -> String {
     const UNITS: [&str; 6] = ["k", "M", "B", "T", "P", "E"];
     if n < 1000 {

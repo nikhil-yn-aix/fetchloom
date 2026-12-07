@@ -2597,11 +2597,10 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// the workers that read blob objects are sized by the bytes they read, as main sized them.
-    /// in a cache that others may write, that is every record's bytes, since none stands unread
-    /// and the cache's doubts cannot be read. in a cache that only this user writes, at first it
-    /// is only the pins' bytes, since a look tells the cache's own records apart without reading
-    /// them.
+    /// the workers that read blob objects are sized by the bytes they read. in a cache that others
+    /// may write, that is every record's bytes, since none stands unread and the cache's doubts
+    /// cannot be read. in a cache that only this user writes, at first it is only the pins' bytes,
+    /// since a look tells the cache's own records apart without reading them.
     #[cfg(unix)]
     #[test]
     fn blob_proofs_are_sized_by_the_bytes_they_read() {

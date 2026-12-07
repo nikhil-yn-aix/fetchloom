@@ -331,8 +331,8 @@ fn given(key: &str, values: &[String], places: Places<'_>) -> Result<Value, Erro
 }
 
 /// the folders `value` names for `key` that are not there: a mirror's or a reuse folder, which
-/// runs skip until it is, or the push folder, which the first push makes. a run makes the cache
-/// folder itself.
+/// runs skip until it is, a `data_links` folder, which no data folder links into until it is, or
+/// the push folder, which the first push makes. a run makes the cache folder itself.
 fn missing(key: &str, value: &Value) -> Vec<PathBuf> {
     if !matches!(key, "mirrors" | "push_to" | "reuse" | "data_links") {
         return Vec::new();

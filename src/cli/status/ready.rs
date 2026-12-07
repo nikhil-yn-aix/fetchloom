@@ -419,8 +419,6 @@ fn outdated(status: &Status, path: &String) -> Unready {
 mod tests {
     use super::*;
 
-    /// the help names sync alone only for what a plain sync puts in place: replacing a file a
-    /// sync keeps is the person's call.
     /// a file only made writable, or only asked to be a copy, is not called a file of an older
     /// data.lock, since data.lock did not change.
     #[test]
@@ -437,6 +435,8 @@ mod tests {
         assert!(said(Unready::NeedsCopy(path())).contains("copy = true"));
     }
 
+    /// the help names sync alone only for what a plain sync puts in place: replacing a file a
+    /// sync keeps is the person's call.
     #[test]
     fn only_what_a_plain_sync_puts_in_place_gets_it_as_the_next_step() {
         let missing = || Unready::Missing("data/iris/iris.csv".to_owned());

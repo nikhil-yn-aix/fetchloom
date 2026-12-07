@@ -1888,7 +1888,8 @@ mod tests {
     }
 
     /// a disk short by less than the sizes' last digit says by how much, so a refusal never reads
-    /// "needs at least 4.0 GiB ... which has 4.0 GiB free". a disk short by more reads as before.
+    /// "needs at least 4.0 GiB ... which has 4.0 GiB free". a disk short by more names its free
+    /// size.
     #[test]
     fn a_shortage_the_sizes_round_away_names_the_gap() {
         let place = "the data folder at R:\\p\\data";
