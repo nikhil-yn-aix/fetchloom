@@ -9,6 +9,8 @@ mod sevenz;
 mod shards;
 mod single;
 mod sole;
+#[cfg(test)]
+pub(crate) use sole::crafted;
 mod store;
 mod tar;
 mod zip;

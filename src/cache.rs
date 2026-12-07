@@ -716,7 +716,8 @@ impl Room {
         let said = self.said;
         #[cfg(not(test))]
         let said = None;
-        if state.running == 0 {
+        let measured = state.running == 0;
+        if measured {
             state.free = said.or_else(free);
             state.taken = 0;
         }
@@ -724,6 +725,7 @@ impl Room {
         Share {
             room: self,
             free: state.free,
+            measured,
             own: std::cell::Cell::new(0),
             kept: std::cell::Cell::new(false),
         }
@@ -736,6 +738,8 @@ impl Room {
 pub(crate) struct Share<'r> {
     room: &'r Room,
     free: Option<u64>,
+    /// whether the room was measured as this unpack began, not by one already running.
+    measured: bool,
     own: std::cell::Cell<u64>,
     kept: std::cell::Cell<bool>,
 }
@@ -744,6 +748,12 @@ impl Share<'_> {
     /// what the disk had free when the first of the unpacks running at once began, none if unknown.
     pub(crate) fn free(&self) -> Option<u64> {
         self.free
+    }
+
+    /// whether the room was measured as this unpack began, so it leaves out what the disk
+    /// already held then.
+    pub(crate) fn measured_now(&self) -> bool {
+        self.measured
     }
 
     /// takes `more` bytes of the room. the first answer is false once the unpacks running at once

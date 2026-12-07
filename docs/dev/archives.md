@@ -69,7 +69,7 @@ Kaggle sends a large dataset file as a zip of only that file ([Network](network.
 - The local header agrees with it on the name, flags, method, CRC-32 and sizes, the zip64 ones included, and the file's bytes start the zip and end where the directory starts. A zip with a data descriptor is checked against the descriptor.
 - Only stored and deflated entries come out, and never an encrypted one.
 
-The file then goes through the same `Guard` as any archive (`Unpacking::Zipped`): the archive limits from the settings, the room the cache's disk had free counting the zip beside the file, and a stop. A size Kaggle lists only plans the download; a pinned size must be the one the zip states, which caps the file exactly. The CRC-32 and the exact size are checked as the bytes come out, and the pin once they're in.
+The file then goes through the same `Guard` as any archive (`Unpacking::Zipped`): the archive limits from the settings, the room the cache's disk had free (the zip already on it is left out of a room measured as the file starts coming out, and counted beside the file in a room another unpack measured before), and a stop. A size Kaggle lists only plans the download; a pinned size must be the one the zip states, which caps the file exactly. The CRC-32 and the exact size are checked as the bytes come out, and the pin once they're in.
 
 ## Where the speed comes from
 

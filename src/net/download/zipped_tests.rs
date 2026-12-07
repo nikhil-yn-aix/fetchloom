@@ -103,7 +103,7 @@ struct Served {
     url: Url,
     asked: Arc<Mutex<Vec<String>>>,
     cache: Cache,
-    _folder: tempfile::TempDir,
+    folder: tempfile::TempDir,
 }
 
 fn served(answers: Vec<Vec<u8>>) -> Served {
@@ -115,7 +115,7 @@ fn served(answers: Vec<Vec<u8>>) -> Served {
         url,
         asked,
         cache,
-        _folder: folder,
+        folder,
     }
 }
 
@@ -398,26 +398,37 @@ fn blocks(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(4096) * 4096
 }
 
-/// the file and the zip it comes out of are both on the disk until the zip goes, so the room the
-/// disk had free must hold both, and a zip that would take more is refused with nothing kept.
+/// the file and the zip it comes out of are both on the disk until the zip goes. a room measured
+/// as the file starts coming out already leaves the zip out, so the file alone must fit in it; a
+/// room another unpack measured before the zip came must hold both. a zip that would take more is
+/// refused with nothing kept.
 #[test]
 fn a_zip_with_no_room_left_is_refused() {
     let csv = csv();
     let zip = zipped("wine.csv", &csv);
-    for (free, fits) in [
-        (blocks(csv.len()), false),
-        (blocks(csv.len()) + blocks(zip.len()), true),
+    for (free, measured_before, fits) in [
+        (blocks(csv.len()) - 4096, false, false),
+        (blocks(csv.len()), false, true),
+        (blocks(csv.len()), true, false),
+        (blocks(csv.len()) + blocks(zip.len()), true, true),
     ] {
         let mut served = served(vec![tagged(&zip, "\"z1\"")]);
         served.cache = served.cache.clone().with_free_room(free);
+        let before = measured_before.then(|| served.cache.share_room());
         let fetched = served.download(&net(&served.url), &served.fetch("wine.csv", pin(&csv)));
+        drop(before);
+        let case = format!("{free} free, measured before: {measured_before}");
         if fits {
-            assert_eq!(fetched.unwrap().digest, crate::digest::sha256(&csv));
+            assert_eq!(
+                fetched.unwrap().digest,
+                crate::digest::sha256(&csv),
+                "{case}"
+            );
         } else {
             let error = fetched.unwrap_err();
-            assert_eq!(error.kind, Kind::LocalIo, "{error:?}");
-            assert!(error.message.contains("had free"), "{error:?}");
-            served.left_nothing("no room");
+            assert_eq!(error.kind, Kind::LocalIo, "{case}: {error:?}");
+            assert!(error.message.contains("had free"), "{case}: {error:?}");
+            served.left_nothing(&case);
         }
     }
 }
@@ -682,4 +693,63 @@ fn a_small_zipped_file_takes_the_one_hop_path_and_is_still_taken_out() {
         "the file alone, not the zip"
     );
     assert_eq!(parts(folder.path()), 0);
+}
+
+/// every file under `folder` that is not below the cache's root.
+fn outside_the_cache(folder: &std::path::Path, cache: &std::path::Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if !path.starts_with(cache) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// a zip that is damaged in a way a reader of its records finds is refused as the data site's
+/// fault, not the cache's disk, and nothing it held is kept or written outside the cache. a
+/// name that climbs out of its folder is no more than a name.
+#[test]
+fn a_crafted_zip_is_refused_as_the_sites_fault_with_nothing_kept() {
+    use crate::archive::crafted::{Sizes, Zip};
+    let csv = csv();
+    let mut far = Zip::of("wine.csv", &csv).wide();
+    far.end64_at = Some((1 << 63) + 1);
+    let mut streamed = Zip::of("wine.csv", &csv).wide().streamed();
+    streamed.central_sizes = Sizes::Wide {
+        size: csv.len() as u64,
+        compressed: (1 << 63) + 1,
+    };
+    let climbing = Zip::of("../../wine.csv", &csv);
+    for (case, zip, path) in [
+        ("a locator past any file", far, "wine.csv"),
+        ("packed bytes past any file", streamed, "wine.csv"),
+        ("a climbing name", climbing.clone(), "wine.csv"),
+        ("a climbing name asked for", climbing, "../../wine.csv"),
+    ] {
+        let zip = zip.bytes();
+        let served = served(vec![tagged(&zip, "\"z1\""), tagged(&zip, "\"z1\"")]);
+        let fetched = served.download(&net(&served.url), &served.fetch(path, pin(&csv)));
+        let outside = outside_the_cache(served.folder.path(), served.cache.root());
+        assert_eq!(outside, Vec::<PathBuf>::new(), "{case}");
+        if path.starts_with("..") {
+            assert_eq!(
+                fetched.unwrap().digest,
+                crate::digest::sha256(&csv),
+                "{case}"
+            );
+            served.holds_only(&csv, case);
+            continue;
+        }
+        let error = fetched.unwrap_err();
+        assert_ne!(error.kind, Kind::LocalIo, "{case}: {error:?}");
+        assert!(!error.message.contains("in the cache"), "{case}: {error:?}");
+        served.left_nothing(case);
+    }
 }

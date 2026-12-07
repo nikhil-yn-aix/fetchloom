@@ -69,9 +69,14 @@ thread_local! {
 /// they are the file itself. fails when the zip names that file but its headers disagree.
 pub(crate) fn sole_entry(zip: &File, len: u64, path: &str) -> Result<Option<Entry>, Failed> {
     let mut reader = zip.try_clone().map_err(|err| unread(&err))?;
+    let total = len;
     let mut read = |at: u64, len: u64| -> Result<Option<Vec<u8>>, Failed> {
         #[cfg(test)]
         LARGEST_READ.with(|largest| largest.set(largest.get().max(len)));
+        // a place the zip states past its end is no part of it, even one no seek can reach
+        if at.checked_add(len).is_none_or(|end| end > total) {
+            return Ok(None);
+        }
         let len = usize::try_from(len).map_err(|_| unread(&io::ErrorKind::OutOfMemory.into()))?;
         let mut bytes = vec![0; len];
         reader
@@ -107,6 +112,9 @@ pub(crate) fn sole_entry(zip: &File, len: u64, path: &str) -> Result<Option<Entr
     let (size, compressed, offset) = stated
         .sizes()
         .ok_or_else(|| damaged("its zip64 sizes are missing"))?;
+    if stated.disk != 0 {
+        return Err(damaged("its file starts on another disk of a zip in parts"));
+    }
     if offset != 0 {
         return Err(damaged("its file does not start the zip"));
     }
@@ -293,12 +301,11 @@ impl Stated {
             IN_ZIP64 => wide.next().map(|bytes| u64::from_le_bytes(*bytes)),
             narrow => Some(u64::from(narrow)),
         };
-        let sizes = (
+        Some((
             widen(self.size)?,
             widen(self.compressed)?,
             widen(self.offset)?,
-        );
-        (self.disk == 0).then_some(sizes)
+        ))
     }
 }
 
@@ -382,11 +389,13 @@ pub(crate) fn take_out(
     meter.cap_at(entry.compressed);
     let filesystem = crate::space::Filesystem::of(&cache.root().join("tmp"));
     let room = cache.share_room();
+    // a room measured now already leaves out the zip, which is on the disk
+    let beside = if room.measured_now() { 0 } else { len };
     let mut guard = Guard::new(limits, watch, &meter)
         .zipped()
         .writing_to(cache.root(), filesystem)
         .with_room(cache.root(), &room)
-        .beside(len);
+        .beside(beside);
     guard.entry().map_err(Failed::Ended)?;
     guard.fits(&entry.name, entry.size).map_err(Failed::Ended)?;
     let mut packed = zip.try_clone().map_err(|err| unread(&err))?;
@@ -514,6 +523,10 @@ impl<R: Read> Read for Filled<'_, R> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod crafted;
+#[cfg(test)]
+mod crafted_tests;
 #[cfg(test)]
 mod tests;
 
