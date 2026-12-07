@@ -2207,6 +2207,7 @@ impl Net {
         let lap = tokio::time::sleep(window);
         tokio::pin!(lap);
         let (mut since, mut moved) = (Instant::now(), 0u64);
+        let mut previous = None;
         // the idle deadline moves with every chunk without touching the timer, which is reset only
         // when it fires early. while bytes wait to be recorded the timer is for the nearer `settle`
         let mut idle = tokio::time::Instant::now() + self.idle;
@@ -2253,10 +2254,12 @@ impl Net {
                     #[expect(clippy::cast_precision_loss, reason = "a rate needs no exact count")]
                     let rate = moved as f64 / seconds;
                     if let Some(total) = watch
-                        && let Some(piece) = self.split.hand_over(rate, total.saturating_sub(reached))
+                        && let Some(piece) =
+                            self.split.hand_over(rate, previous, total.saturating_sub(reached))
                     {
                         break Ok(Some((total, rate, piece)));
                     }
+                    previous = Some(rate);
                     (since, moved) = (now, 0);
                     lap.as_mut().reset(tokio::time::Instant::now() + window);
                     continue;

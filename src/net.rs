@@ -225,18 +225,27 @@ pub(crate) struct Split {
     pub(crate) least: u64,
 }
 
+/// how much faster a stream must get from one window to the next to count as still opening up.
+const OPENING: f64 = 1.15;
+
 impl Split {
     /// the smallest piece a stream takes from another once one stream, measured at `rate` with
     /// `remaining` bytes to go, hands its download over to be split, or none while it keeps it.
+    /// a stream is judged against its `previous` window, so none on its first: a new connection
+    /// far from its server starts slow and speeds up for seconds, and a split then costs each
+    /// added stream that same start.
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a rate is an estimate"
     )]
-    fn hand_over(self, rate: f64, remaining: u64) -> Option<u64> {
+    fn hand_over(self, rate: f64, previous: Option<f64>, remaining: u64) -> Option<u64> {
         // a rate that is no number is never slow
         if rate.is_nan() || rate >= self.slow as f64 {
+            return None;
+        }
+        if previous.is_none_or(|previous| rate > previous * OPENING) {
             return None;
         }
         if remaining >= 2 * self.piece {

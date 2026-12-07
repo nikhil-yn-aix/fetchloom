@@ -592,8 +592,41 @@ fn a_fast_stream_is_never_split_by_the_slow_rate_rule() {
         (f64::NAN, SPLIT_ABOVE, None),
         (f64::NAN, 3 * MIB, None),
     ] {
-        assert_eq!(split.hand_over(rate, left), expected, "{rate} {left}");
+        assert_eq!(
+            split.hand_over(rate, Some(rate), left),
+            expected,
+            "{rate} {left}"
+        );
     }
+}
+
+/// kaggle's 17 MB zip, 300 ms away: a new connection's first window reads 0.7 MB/s and the next
+/// ones faster, so it is still opening up and keeps its file. one that holds its slow rate, as a
+/// lossy link's does, or stops, hands over a window later.
+#[test]
+fn a_stream_still_opening_up_is_not_slow() {
+    let split = starting(Splitting::WhenSlow);
+    let left = 15 * MIB;
+    assert_eq!(split.hand_over(700_000.0, None, left), None);
+    assert_eq!(split.hand_over(900_000.0, Some(700_000.0), left), None);
+    assert_eq!(split.hand_over(0.0, None, left), None);
+    assert_eq!(
+        split.hand_over(750_000.0, Some(700_000.0), left),
+        Some(1_875_000)
+    );
+    assert_eq!(
+        split.hand_over(400_000.0, Some(900_000.0), left),
+        Some(1_000_000)
+    );
+    assert_eq!(split.hand_over(0.0, Some(0.0), left), Some(LEAST_PIECE));
+    assert_eq!(
+        split.hand_over(0.0, Some(3_000_000.0), left),
+        Some(LEAST_PIECE)
+    );
+    assert_eq!(
+        split.hand_over(0.0, Some(0.0), 2 * SMALLEST_PIECE),
+        Some(SMALLEST_PIECE)
+    );
 }
 
 /// s1 on the poor link: one stream of a 3 MiB file at 50 KB/s has a minute left, so it hands
@@ -606,20 +639,38 @@ fn a_slow_small_file_hands_over_by_time_left() {
         (split.horizon, split.least),
         (Duration::from_secs(10), 512 * KIB)
     );
-    assert_eq!(split.hand_over(50_000.0, 3 * MIB), Some(512 * KIB));
+    assert_eq!(
+        split.hand_over(50_000.0, Some(50_000.0), 3 * MIB),
+        Some(512 * KIB)
+    );
     // 256 KiB at 50 KB/s is 5 s, under the horizon
-    assert_eq!(split.hand_over(50_000.0, 256 * KIB), None);
+    assert_eq!(split.hand_over(50_000.0, Some(50_000.0), 256 * KIB), None);
     // two of the smallest pieces, and not a byte fewer
-    assert_eq!(split.hand_over(50_000.0, MIB), Some(512 * KIB));
-    assert_eq!(split.hand_over(50_000.0, MIB - 1), None);
+    assert_eq!(
+        split.hand_over(50_000.0, Some(50_000.0), MIB),
+        Some(512 * KIB)
+    );
+    assert_eq!(split.hand_over(50_000.0, Some(50_000.0), MIB - 1), None);
     // 9 MB at 900 KB/s is 10 s exactly, and a piece is 2.5 s of it
-    assert_eq!(split.hand_over(900_000.0, 9_000_000), Some(2_250_000));
-    assert_eq!(split.hand_over(900_000.0, 8_999_999), None);
+    assert_eq!(
+        split.hand_over(900_000.0, Some(900_000.0), 9_000_000),
+        Some(2_250_000)
+    );
+    assert_eq!(split.hand_over(900_000.0, Some(900_000.0), 8_999_999), None);
     // just under `SLOW` a piece is still far under the 8 MiB of a large file's
-    assert_eq!(split.hand_over(990_000.0, 15 * MIB), Some(2_475_000));
+    assert_eq!(
+        split.hand_over(990_000.0, Some(990_000.0), 15 * MIB),
+        Some(2_475_000)
+    );
     // a stream at `SLOW` or faster keeps its file whatever is left
-    assert_eq!(split.hand_over(1_000_000.0, 3 * MIB), None);
-    assert_eq!(split.hand_over(4_000_000.0, 60 * MIB), None);
+    assert_eq!(
+        split.hand_over(1_000_000.0, Some(1_000_000.0), 3 * MIB),
+        None
+    );
+    assert_eq!(
+        split.hand_over(4_000_000.0, Some(4_000_000.0), 60 * MIB),
+        None
+    );
     // a file under the size that splits is measured, but never split from its first answer
     let net = {
         let mut net = net(&Url::parse("http://127.0.0.1/").unwrap(), 8);
@@ -923,14 +974,15 @@ fn a_body_read_whole_is_never_measured() {
 }
 
 /// a slow body small enough to be read whole, but one that may split, streams instead: it is
-/// recorded once a save is due, as any slow download is, then hands over, and arrives whole.
+/// recorded once a save is due, as any slow download is, then hands over at its second measure,
+/// and arrives whole.
 #[test]
 fn a_slow_small_body_is_recorded_then_hands_over() {
     let body = body(200 * KIB);
     let server = serve(
         body.clone(),
         Serving {
-            rate: 64 * KIB,
+            rate: 32 * KIB,
             ..SERVING
         },
     );
