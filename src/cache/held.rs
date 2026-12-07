@@ -60,7 +60,7 @@ impl Cache {
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::ReadOnlyFilesystem,
-                    "cannot collect the cache without an exclusive cache lock on its read-only root",
+                    "cache gc cannot run on a read-only cache: it must keep other runs out while it removes files",
                 ))
             };
         };
@@ -85,7 +85,7 @@ impl Cache {
                     return Err(io::Error::new(
                         kind,
                         format!(
-                            "cannot collect the cache without an exclusive cache lock: {}",
+                            "cache gc cannot keep other runs out of the cache while it removes files: {}",
                             crate::error::said(&err)
                         ),
                     ));
@@ -238,7 +238,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.kind(), kind);
-            assert!(error.to_string().contains("exclusive cache lock"));
+            assert!(error.to_string().contains("keep other runs out"));
         }
     }
 
@@ -356,7 +356,7 @@ mod tests {
                 Access::Exclusive => {
                     let error = held.unwrap_err();
                     assert_eq!(error.kind(), io::ErrorKind::ReadOnlyFilesystem);
-                    assert!(error.to_string().contains("exclusive cache lock"));
+                    assert!(error.to_string().contains("keep other runs out"));
                 }
             }
         }

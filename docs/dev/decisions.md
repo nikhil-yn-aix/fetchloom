@@ -115,7 +115,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Choice.** Sync keeps a file whose bytes no longer match, and says so. `--force` moves it aside under a hidden name (`move_aside_to`), puts the pinned file in place, then deletes the aside only after every replacement is in. If placing fails, it moves it back. State is written before any removal (`write_ahead`).
 
-**Cost.** Hidden `.old` names can linger if a run is killed twice. The next sync moves them back.
+**Cost.** A hidden `.old` name can linger after a killed run. If the run placed nothing yet, the next sync moves it back; if it already placed the new pin, the next sync keeps the `.old` and warns, so nothing is lost.
 
 **Revisit if.** People report losing an edit that `--force` moved aside, or ask for a backup folder.
 
