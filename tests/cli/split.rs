@@ -10,9 +10,10 @@ use crate::support::{Ranged, Result, Sandbox, json, partial_files, text, wait_un
 const LARGE: u64 = 4 << 20;
 /// what each connection gets from a slow server: below the 1 MB/s under which one stream splits.
 const SLOW: u64 = 768 * 1024;
-/// what each connection gets from a fast server: far above that, yet slow enough that the first
-/// window of measuring ends before the file does, so the stream is judged and not just done.
-const FAST: u64 = 8 << 20;
+/// what each connection gets from a fast server: far above that, yet slow enough that a few
+/// windows of measuring end before the file does, so the stream is judged against the window
+/// before it, and not just done.
+const FAST: u64 = 4 << 20;
 
 /// `fetchloom` with `args`, splitting as a debug build does with `FETCHLOOM_TEST_SPLIT`: from
 /// [`LARGE`], after measuring for a fifth of a second.

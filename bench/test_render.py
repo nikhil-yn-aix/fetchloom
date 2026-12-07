@@ -776,7 +776,7 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual((judged["headline"], judged["rival"], judged["reason"]), (True, "curl", None))
         noisy = self.judged(headline_rows(control=(.8, 1.25), curl=2), comparator="curl")
         self.assertIsNone(noisy["rival"])
-        self.assertRegex(noisy["reason"], r"^the control arm's 95% interval, 0\.\d\d to 1\.\d\d, is not inside 0\.97 to 1\.03, so the machine was too noisy$")
+        self.assertRegex(noisy["reason"], r"^the control arm's 95% interval, 0\.\d\d to 1\.\d\d, is not inside 0\.97 to 1\.03, so fetchloom's own runs varied too much to read a difference$")
         alone = self.judged(headline_rows(control=(), curl=2), comparator="curl")
         self.assertEqual((alone["rival"], alone["reason"]), (None, "no control arm measured this machine's noise"))
         # the control runs in the headline cases alone, so a case that only describes needs none

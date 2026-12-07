@@ -197,7 +197,7 @@ def ordered(summaries):
 # round, and its interval decides. even means the whole interval sits inside EVEN
 EVEN = (.95, 1.05)
 # the control arm, the same fetchloom run again in each headline case, never a rival; on the links
-# without loss its interval must sit inside CONTROL_GATE, or the machine was too noisy for a verdict.
+# without loss its interval must sit inside CONTROL_GATE, or fetchloom varied too much against itself for a verdict.
 # on the lossy link its width is the network's own
 CONTROL = "fetchloom+control"
 CONTROL_GATE = (.97, 1.03)
@@ -313,7 +313,7 @@ def judge(case, runs, comparators=None, level=FAMILY):
     elif headline and case["profile"] in GATED and not (CONTROL_GATE[0] <= control["interval"][0]
                                                          and control["interval"][1] <= CONTROL_GATE[1]):
         withheld = (f"the control arm's 95% interval, {interval_text(control)}, is not inside {CONTROL_GATE[0]} to {CONTROL_GATE[1]}, "
-                    "so the machine was too noisy")
+                    "so fetchloom's own runs varied too much to read a difference")
     elif headline and not comparators:
         withheld = "no comparator was frozen for it before its runs"
     else:
@@ -762,7 +762,7 @@ def method(comparators, rounds=10):
             "faster when the interval's lower end is above 1.05, the other tool faster when its upper end is below 0.95, even "
             "when the whole interval sits inside 0.95 to 1.05, and inconclusive otherwise. every other row describes and claims "
             "nothing. the control arm, fetchloom run again, is never a rival: on every link without loss its 95% interval must "
-            "sit inside 0.97 to 1.03, or the machine was too noisy and the case has no verdict; on the poor link its width is the "
+            "sit inside 0.97 to 1.03, or fetchloom's runs varied too much against each other, from the machine or from its own waits on the disk, and the case has no verdict; on the poor link its width is the "
             "network's own. a case where fetchloom failed a run has no verdict. `hero-*` cards repeat the headline verdicts that "
             "are not inconclusive, for the README.\n")
 
