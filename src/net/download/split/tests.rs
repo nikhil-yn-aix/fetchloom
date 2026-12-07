@@ -1398,3 +1398,39 @@ fn terminal_stream_failures_win_in_either_arrival_order() {
         assert!(matches!(outcome, Some(Failure::Final(error)) if error.kind == Kind::AuthRequired));
     }
 }
+
+/// the board hands out and takes back exact ranges: a half of exactly one piece is taken, every
+/// byte taken is counted, a stream that fetched all of its share gives back no empty range,
+/// ranges given back wait in order, and an answer that ends early gives back only what it skips.
+#[test]
+fn the_board_hands_out_and_takes_back_exact_ranges() {
+    let mut board = Board::new(vec![(0, 100)]);
+    assert_eq!(board.assign(1, 50), Some((50, 100)));
+    assert_eq!(board.deliver(0, 20), (0, 20));
+    assert_eq!(board.deliver(1, 30), (50, 30));
+    assert_eq!(board.delivered, 50);
+    assert_eq!(board.deliver(1, 20), (80, 20));
+    board.give_back(1);
+    assert_eq!(board.free, []);
+
+    let mut waiting = Board::default();
+    for range in [(60, 70), (20, 30), (40, 50)] {
+        waiting.release(range);
+    }
+    assert_eq!(waiting.free, [(20, 30), (40, 50), (60, 70)]);
+
+    for (end, share, free) in [
+        (0, (0, 100), vec![]),
+        (100, (0, 100), vec![]),
+        (60, (0, 60), vec![(60, 100)]),
+    ] {
+        let mut board = Board::new(vec![(0, 100)]);
+        board.ends(0, end);
+        let left = board.share(0).map(|share| (share.next, share.end));
+        assert_eq!(
+            (left, board.free),
+            (Some(share), free),
+            "an answer to {end}"
+        );
+    }
+}
