@@ -199,12 +199,12 @@ mod tests {
         assert_eq!(cache.blob_record(SURVEY, &rows_id), found);
     }
 
-    /// an upgrade of a git folder once read back every unchanged file to prove its blob record. in
-    /// a cache only this user writes records in, a record stands for its intact object unread, as
-    /// placing trusts one. an object no one may read, which a read would find no blob in, shows
-    /// that no read was made. an object of another size or gone is no blob. an object that a mark
-    /// or its own look puts in doubt, such as one made writable, is left to be read, and in a
-    /// cache others may write no record stands unread.
+    /// in a cache only this user writes, a record stands for its intact object unread, as placing
+    /// trusts one, so an upgrade of a git folder reads back no unchanged file. an object no one
+    /// may read, which a read would find no blob in, shows that no read was made. an object of
+    /// another size or gone is no blob. an object that a mark or its own look puts in doubt, such
+    /// as one made writable, is left to be read, and in a cache others may write no record stands
+    /// unread.
     #[cfg(unix)]
     #[test]
     fn a_record_of_this_users_own_stands_for_an_intact_object_unread() {

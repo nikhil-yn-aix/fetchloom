@@ -159,7 +159,8 @@ fn entries_of(entries: &str) -> Option<Vec<&str>> {
     (depth == 0).then_some(found)
 }
 
-/// whether the entry `entry`, the text of one parenthesis, lets someone but the owner write.
+/// what the entry `entry`, the text of one parenthesis, says: `Others` when it lets someone but
+/// the owner write, `Unknown` when this reading cannot place it.
 fn writes(entry: &str, owner: Option<&str>) -> Writers {
     let mut fields = entry.splitn(7, ';');
     let (Some(kind), Some(_flags), Some(rights), Some(_object), Some(_inherited), Some(who)) = (

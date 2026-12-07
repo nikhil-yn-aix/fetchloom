@@ -2728,7 +2728,7 @@ fn a_name_with_a_drive_or_a_stream_is_refused() {
 }
 
 /// placing into btrfs takes at most [`BTRFS_THREADS`] threads, fewer when the run asks for fewer,
-/// and any other filesystem as many as before, with the same files placed either way.
+/// and any other filesystem as many as asked, with the same files placed either way.
 #[test]
 fn placing_into_btrfs_takes_a_few_threads() {
     let any = Threads::default();

@@ -12,8 +12,8 @@ use crate::machine::Var;
 /// system could not say.
 static PROCESSORS: OnceLock<Option<NonZeroUsize>> = OnceLock::new();
 
-/// reads the processor count once for the rest of the run: on linux each ask reads
-/// /proc/self/cgroup and a cpu.max file for each cgroup level, and an archive asked three times.
+/// reads the processor count once for the rest of the run, as on linux each ask reads
+/// /proc/self/cgroup and a cpu.max file for each cgroup level.
 pub(crate) fn remember_processors() {
     let _ = PROCESSORS.set(thread::available_parallelism().ok());
 }

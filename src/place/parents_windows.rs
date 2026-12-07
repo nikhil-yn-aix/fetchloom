@@ -197,7 +197,7 @@ impl Parents {
                 } else {
                     absolute
                 };
-            // aliases above the selected root are allowed; its own link policy is unchanged
+            // links above the chosen root are resolved; the root may be one unless `real_root`
             let mut handles = lock_chain(&selected, make, !real_root)?;
             let path = fs::canonicalize(&selected)?;
             handles.extend(lock_chain(&path, false, false)?);

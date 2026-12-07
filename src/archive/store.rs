@@ -679,7 +679,7 @@ mod tests {
     }
 
     /// an archive stored in a cache on btrfs starts at most three writers and three publishers,
-    /// fewer under a smaller cap; on another filesystem as many as before. every member is stored
+    /// fewer under a smaller cap; on another filesystem as many as asked. every member is stored
     /// whole either way, and a member that fails stores none.
     #[cfg(target_os = "linux")]
     #[test]

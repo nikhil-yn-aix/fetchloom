@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use super::Cache;
 use crate::digest::Sha256;
 
-/// the most of one list of imported objects a read takes, some 16 million of them, more than one
-/// import lists: one a co-user of a shared cache made larger lists none.
+/// the largest list of imported objects read, some 16 million digests, more than one import
+/// writes. a larger list, which only a co-user of a shared cache could make, names none.
 const LIST_MOST: u64 = 1 << 30;
 
 impl Cache {

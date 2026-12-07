@@ -764,8 +764,8 @@ pub(crate) fn git_placeholder(name: &str) -> bool {
 }
 
 /// whether `name`, a file's own, is one of the files of [`made_by_system`] that a system writes
-/// beside a person's and that hold nothing of theirs. it is unlike what its folders hold, as a
-/// disk's trash holds what they may still restore.
+/// beside a person's and that hold nothing of theirs. its folders are left out, as a disk's trash
+/// holds what a person may still restore.
 pub(crate) fn system_file(name: &str) -> bool {
     (name.len() > 2 && name.starts_with("._"))
         || [".DS_Store", "Thumbs.db", "ehthumbs.db", "desktop.ini"]

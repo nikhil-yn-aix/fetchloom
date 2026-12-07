@@ -106,9 +106,8 @@ impl Cache {
     }
 }
 
-/// the lock file at `path`, made the first time, when it gets what `sharing` gives the group the
-/// cache is shared with. a read-only root can serve shared readers without creating it, but
-/// cannot authorize collection of writable child mounts.
+/// the lock file at `path`, made on first use with the access `sharing` gives the cache's group.
+/// none on a read-only root, where shared runs go on without it and gc refuses.
 fn open_lock(path: &Path, sharing: Sharing) -> io::Result<Option<File>> {
     let found = path.symlink_metadata();
     if found.as_ref().is_ok_and(std::fs::Metadata::is_dir) {

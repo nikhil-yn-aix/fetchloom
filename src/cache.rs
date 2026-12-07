@@ -361,7 +361,7 @@ fn exposed_on(root: &Path) -> Option<String> {
 /// whether users other than this one may write the cache's records at `root`: its url, MD5 and
 /// unpacked records, so a record there may be theirs. the cache folder counts when it belongs to
 /// another user, or its group or every user may write it. a lab's shared cache is like that,
-/// setgid and writable by the group, as the clusters guide makes it. a folder of records counts
+/// setgid and writable by the group, as the teams guide makes it. a folder of records counts
 /// when others may enter the cache folder and that folder belongs to another user or they may
 /// write it.
 #[cfg(unix)]
@@ -412,7 +412,7 @@ fn own_records(_others_write: bool) -> Option<Arc<urls::Shards>> {
 /// let only their owners write to them. an account outside the group or another program may have
 /// made them, since a run gives the group its write on each folder it makes. it names a few and
 /// counts the rest, and gives none unless a group shares the cache: its folder is setgid and
-/// writable by its group, as the clusters guide makes a lab's.
+/// writable by its group, as the teams guide makes a lab's.
 #[cfg(unix)]
 pub(crate) fn unshared(root: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
@@ -1354,7 +1354,7 @@ impl Cache {
     }
 
     /// the help for `folder`, which refused a write, in a cache a group shares when the folder
-    /// gives the group no write. its owner should give the group its write, as the clusters guide
+    /// gives the group no write. its owner should give the group its write, as the teams guide
     /// says, rather than a member leaving the group's cache.
     fn closed_to_group(&self, folder: &Path) -> Option<String> {
         self.sharing.opening(folder, "the cache")
@@ -2886,7 +2886,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// a lab's cache is a setgid folder its group may write and no one else, as the clusters guide
+    /// a lab's cache is a setgid folder its group may write and no one else, as the teams guide
     /// makes it. it is shared on purpose, so its members hear nothing of whose it is, while
     /// someone outside the group, or a cache every user may write, still gets a warning.
     #[cfg(unix)]
@@ -3391,8 +3391,8 @@ pub(crate) mod tests {
     }
 
     /// a disk that says a name is taken and then that nothing is there, as a network drive's client
-    /// does that has not heard of the name yet, ends a publish with an error. it once started over
-    /// without end and overflowed the stack.
+    /// does that has not heard of the name yet, ends a publish with an error rather than starting
+    /// over without end.
     #[test]
     fn a_disk_that_contradicts_itself_ends_a_publish_with_an_error() {
         let (dir, mut cache) = cache();

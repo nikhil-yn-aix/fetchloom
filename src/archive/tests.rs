@@ -1151,8 +1151,7 @@ fn every_file_this_machine_cannot_store_is_named_in_one_refusal() {
     }
 }
 
-/// windows' own rules name every file together too, as the harness's archive of reserved names
-/// showed when only the first was named.
+/// names windows refuses, as a reserved device name or a `|`, are named together too.
 #[cfg(windows)]
 #[test]
 fn names_windows_refuses_are_named_together() {

@@ -419,7 +419,8 @@ pub(crate) struct Placed {
     /// sync reads it or tries again while its record stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) unlinkable: bool,
-    /// this survey's intact racy hash, kept inline rather than in another set of paths.
+    /// set once this run hashed the file, placed too recently for its time to vouch for it, and
+    /// found the pinned bytes. never written to the state.
     #[serde(skip)]
     pub(crate) racy_intact: OnceLock<()>,
 }

@@ -1081,9 +1081,8 @@ impl Placer {
     /// `holds` says the file holds its object's bytes, the link is renamed over it while
     /// `unchanged` says it still looks as it did, so the file keeps its bytes until the link takes
     /// its name. a linux clone in a batch of many waits for one flush first, as a copy does,
-    /// except on xfs. the
-    /// first file goes alone to learn what the disk allows, and `holds` runs outside the folder
-    /// permits, so reading a file holds up no change in its folder.
+    /// except on xfs. the first file goes alone to learn what the disk allows, and `holds` runs
+    /// outside the folder permits, so reading a file holds up no change in its folder.
     pub(crate) fn relink_all(
         &self,
         count: usize,
@@ -1685,7 +1684,9 @@ fn run_until_failure<T: Sync, R: Send, E: Send>(
     })
 }
 
-/// small ceilings keep their existing hash-buffer count; larger groups can spend spare CPUs.
+/// how many workers hash `items` items of `bytes` in all: one per [`PER_THREAD`] items, within the
+/// processors, [`THREADS`] and `cap`. a cap above two also allows one per [`HASH_BYTES`] bytes, so
+/// a small cap never adds hash buffers for large files.
 fn hash_workers(items: usize, bytes: u64, processors: usize, cap: Threads) -> usize {
     let by_count = items / PER_THREAD;
     let wanted = if cap.limit(THREADS) > 2 {

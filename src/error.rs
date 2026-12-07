@@ -115,7 +115,7 @@ impl Kind {
             | Kind::ProjectNotFound
             | Kind::ProjectInvalid
             | Kind::ProjectChanged => 50,
-            // a pipeline's output is not what was pinned, which no disk or network fault causes
+            // what a shell reports for a run ctrl-c ended: 128 and SIGINT's 2
             Kind::Interrupted => 130,
         }
     }

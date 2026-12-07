@@ -63,7 +63,7 @@ pub(crate) fn naming<T>(file: &Path, call: impl FnOnce() -> T) -> T {
 }
 
 /// what ends the run once a name change has stalled: `end` is given the error to tell, and does
-/// not return. until it is set, a stall is waited out as before.
+/// not return. until it is set, a stall is waited out.
 pub(crate) fn when_stalled(end: impl Fn(Error) + Send + Sync + 'static) {
     let _ = END.set(Box::new(end));
 }
@@ -72,7 +72,7 @@ pub(crate) fn when_stalled(end: impl Fn(Error) + Send + Sync + 'static) {
 fn watch() -> Option<&'static Watch> {
     let watch = WATCH.get_or_init(Watch::chosen).as_ref()?;
     WATCHING.call_once(|| {
-        // without its thread the watch only records calls, and a stall is waited out as before
+        // without its thread the watch only records calls, and a stall is waited out
         let _ = std::thread::Builder::new()
             .name("stall watch".to_owned())
             .spawn(move || watch.keep());

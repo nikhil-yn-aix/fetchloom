@@ -30,7 +30,8 @@ pub(crate) enum Detected {
 const BLOCK: usize = 512;
 
 /// tells an archive from any other file by its first bytes, `local.io` when they cannot be read.
-/// the cache names files by hash, so documents that are zips, as `.xlsx`, are kept whole earlier.
+/// it sees no name, as the cache names files by hash, so `by_name` keeps a zip document such as
+/// `.xlsx` whole before this runs.
 /// `memory` bounds the decoder that looks for a tar inside a compressed stream.
 pub(crate) fn detect(input: &Input, memory: u64) -> Result<Detected, Error> {
     let mut file = Joined::open(input).map_err(|(path, err)| unreadable(path, &err))?;

@@ -13,9 +13,8 @@ static CLIENTS: OnceLock<Clients> = OnceLock::new();
 
 type Clients = Mutex<HashMap<PathBuf, Option<&'static str>>>;
 
-/// finds each folder's sync client once for the rest of the run. an archive's staging alone
-/// asked about the cache's folder four or five times, each reading the mount table and resolving
-/// the folder and the clients' folders again.
+/// finds each folder's sync client once for the rest of the run. each find reads the mount table
+/// and resolves the folder and the clients' folders, and one archive's staging asks several times.
 pub(crate) fn remember() {
     let _ = CLIENTS.set(Mutex::default());
 }

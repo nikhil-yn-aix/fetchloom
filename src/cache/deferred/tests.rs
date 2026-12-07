@@ -397,9 +397,9 @@ fn a_group_takes_its_names_once_its_first_download_waited_long_enough() {
     assert!(cache.object_path(&third.digest).is_file());
 }
 
-/// a process allowed few open files waits in smaller groups, as each waiting download keeps one
-/// open: a group of 256 ran out under a limit of 256, as `add -i` of 1,000 links did, and 300
-/// downloads fill such a group.
+/// a process allowed few open files waits in smaller groups, as each waiting download keeps two
+/// open: a group of 256 ran out under a limit of 256, as `add -i` of 1,000 links did. 300
+/// downloads more than fill such a group.
 #[cfg(target_os = "linux")]
 #[test]
 fn downloads_wait_in_groups_a_low_open_file_limit_can_hold() {

@@ -27,7 +27,8 @@ pub(super) struct Meter {
 }
 
 impl Meter {
-    /// seeks may reread compressed bytes, but cannot make the physical archive larger.
+    /// caps the count at `bytes`, the archive's size: seeks may reread bytes but never make the
+    /// archive larger.
     pub(super) fn cap_at(&self, bytes: u64) {
         self.ceiling.set(Some(bytes));
         self.compressed.set(self.compressed.get().min(bytes));

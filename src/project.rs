@@ -94,7 +94,7 @@ pub(crate) enum Hold {
     /// another fetchloom is changing this project right now: the command its owner record names,
     /// when it can be read.
     Busy(Option<String>),
-    /// the owner record blocks this command; tell the user who holds it and how to recover.
+    /// an owner record holds the project, with words that say who holds it and how to recover.
     Owner(String),
     /// an owner record from another system, naming `who`, holds the project at `path`. this system
     /// cannot match its folder with its own. no process on this machine holds the project, and

@@ -2561,8 +2561,7 @@ pub(crate) mod tests {
     }
 
     /// a tree's hash-prefix folder that a co-user swapped for a link is read as no tree of the
-    /// mirror's, as a
-    /// copy below one is.
+    /// mirror's, as a copy below one is.
     #[cfg(unix)]
     #[test]
     fn a_tree_below_a_linked_folder_is_damaged() {

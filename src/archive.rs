@@ -294,7 +294,7 @@ pub(crate) struct Skipped {
     pub(crate) first: Option<String>,
 }
 
-/// stores a guarded member, using its declared size only as a storage-scheduling hint.
+/// stores a member through the guard. its declared size only chooses how it reaches a writer.
 type Keep<'k> = dyn FnMut(&mut Guard<'_>, String, u64, &mut dyn Read) -> Result<(), Error> + 'k;
 
 /// unpacks `input` into the cache, leaving no object behind when refused part way. `writers`

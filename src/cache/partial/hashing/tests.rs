@@ -9,9 +9,8 @@ pub(super) fn wait_for_release(ready: &SyncSender<()>, release: &Receiver<()>) {
     release.recv().unwrap();
 }
 
-/// holds the writer's hash worker until the returned sender is used, and puts the writer's next
-/// record past the test: a record waits for that worker, so on a slow disk, where writes took a
-/// second, the record and the held worker waited on each other.
+/// holds the writer's hash worker until the returned sender is used. it also puts the writer's
+/// next record past the test, as a record waits for that worker and the two would deadlock.
 fn pause_hashing(writer: &mut PartialWriter) -> SyncSender<()> {
     writer.saved = Instant::now() + Duration::from_secs(3600);
     let (release, paused) = mpsc::sync_channel(1);

@@ -771,8 +771,8 @@ mod tests {
 
     /// a list whose parts hash to its record but decompress far past their size is not taken as
     /// whole, though it is one. so a part planted to decompress for ever stops a settled sync
-    /// soon, and the long way, which reads a row at a time, then reads it. a list of every day's
-    /// rows, as compressed, is taken as whole.
+    /// soon, and the long way, which reads a row at a time, then reads it. a real list is taken
+    /// as whole.
     #[test]
     fn a_list_that_decompresses_far_past_its_size_is_not_taken_as_whole() {
         let root = tempfile::tempdir().unwrap();

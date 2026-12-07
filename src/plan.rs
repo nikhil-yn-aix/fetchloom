@@ -770,7 +770,7 @@ fn common_top(members: &[Member]) -> Option<&str> {
         .then_some(top)
 }
 
-/// how a case-insensitive disk sees a name.
+/// how a disk that ignores case or unicode composition sees a name, as [`name::fold`] keys it.
 fn key(path: &str) -> String {
     name::fold(path)
 }

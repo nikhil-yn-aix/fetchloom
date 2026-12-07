@@ -143,9 +143,9 @@ impl Sharing {
         Ok(())
     }
 
-    /// how the group this sharing shares `what` with, as "the cache", may write `folder` there
-    /// again, which refused a write and lets the group no write: its owner gives the group its
-    /// write. none when no group shares it, or the group may write the folder.
+    /// the help for `folder` in a shared `what`, as "the cache", that refused a write because its
+    /// group may not write it: the `chmod` its owner runs. none when no group shares `what`, or
+    /// the group may write the folder.
     pub(crate) fn opening(self, folder: &Path, what: &str) -> Option<String> {
         #[cfg(unix)]
         {

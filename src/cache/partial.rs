@@ -97,7 +97,8 @@ const RECORD_MOST: u64 = 1 << 20;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
-    // deferred publication still needs the original URL in memory
+    // written as its hash, so no credential in the link reaches the disk; deferred publication
+    // still needs the link itself in memory
     #[serde(serialize_with = "super::serialize_url")]
     url: String,
     received: u64,
@@ -814,7 +815,8 @@ impl PartialWriter {
         self.unzip = Some(unzip);
     }
 
-    /// counts the prefix accepted by both queues, so callers never need to wait for hashing.
+    /// the bytes from the first on that the writer has taken in order, hashed yet or not, so a
+    /// caller never waits for the hash.
     pub(crate) fn written(&self) -> u64 {
         self.prefix
     }
@@ -866,7 +868,8 @@ impl PartialWriter {
         self.read_back
     }
 
-    /// copies borrowed bytes so hashing can continue after the caller reuses its buffer.
+    /// [`PartialWriter::write_chunk`] of borrowed `bytes`, copied so the caller may reuse its
+    /// buffer while they wait to be hashed.
     pub(crate) fn write_at(&mut self, at: u64, bytes: &[u8]) -> io::Result<()> {
         self.write_chunk(at, &Bytes::copy_from_slice(bytes))
     }

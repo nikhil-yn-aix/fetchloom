@@ -58,8 +58,9 @@ pub(crate) fn hidden(_: &Path) -> bool {
 /// makes the client ask the server afresh what the folder `below` the cache's `root` holds, so a
 /// name another machine made meanwhile is found. the root is opened as it is named, since the
 /// cache's folder is often a link. each folder below it is opened without following a link,
-/// so a link someone sharing the cache planted is never opened. nothing is asked of a disk on
-/// this machine, and nothing off unix, where a network drive's client keeps no such memory.
+/// so a link someone sharing the cache planted is never opened. on a disk of this machine the
+/// opens change nothing, and off unix nothing is opened, as a network client there keeps no such
+/// memory.
 pub(crate) fn folder(root: &Path, below: &Path) {
     #[cfg(unix)]
     {

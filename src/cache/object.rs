@@ -696,8 +696,7 @@ const PAST_BIRTH: Duration = Duration::from_nanos(1);
 /// was made, or past `begun`, its [`begun`] time, since an nfs 4.2 server keeps only times newer
 /// than those at a write delegation's start. a filesystem that keeps no birth time leaves it
 /// undated. windows keeps no ctime for gc to age an object by, so there the birth moves up to the
-/// seal instead. that is because a download a later run finished was born with its first run,
-/// maybe days ago.
+/// seal, since a download a later run finished was born with its first run, maybe days ago.
 pub(super) fn date_by_birth(file: &File, begun: Option<SystemTime>) -> io::Result<()> {
     #[cfg(windows)]
     {

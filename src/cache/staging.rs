@@ -282,7 +282,8 @@ impl Cache {
     }
 }
 
-/// a large member can keep growing without changing its folder's timestamp.
+/// whether the folder and all it holds, two levels down, changed more than `GRACE` ago. a large
+/// member can keep growing without changing its folder's timestamp.
 fn old_staging(folder: &Path, now: SystemTime, stop: &Stop) -> bool {
     fs::metadata(folder)
         .and_then(|metadata| metadata.modified())

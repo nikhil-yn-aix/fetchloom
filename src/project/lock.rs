@@ -121,9 +121,9 @@ pub(crate) fn fits_manifest(bytes: u64, read: u64) -> Result<(), Error> {
 }
 
 /// what data.toml's read of about `read` bytes needs of `room`: [`BASE`], which a run holds before
-/// it reads a project, plus the read. a room too small for the base alone is left to the count
-/// of data.lock's files, as before data.toml was weighed. a run that reads none of them still
-/// answers there, and only the read itself is weighed against it.
+/// it reads a project, plus the read. in a room too small for the base alone only the read
+/// counts: the count of data.lock's files refuses such a room, and a run that reads none of them
+/// still answers there.
 fn manifest_need(read: u64, room: u64) -> u64 {
     if room < BASE {
         read

@@ -465,7 +465,7 @@ pub(super) struct Staged {
     root: Arc<File>,
     relative: PathBuf,
     identity: Identity,
-    // only synchronous reflinks retain a parent; queued copies share only the root descriptor
+    // a file named right away keeps its folder's handle; a queued copy reopens it from the root
     retained: Option<Parent>,
     hidden: String,
     published: bool,

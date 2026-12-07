@@ -372,8 +372,8 @@ fn linked(path: &Path) -> io::Error {
 
 /// opens a file with `open`, or where it is missing makes it with `make`, which must refuse a
 /// taken name. a writer whose make is refused, as another writer made the file in between, opens
-/// that file. two saves into one url shard at once failed as not found on macos while each opened
-/// the shard's lock file with one call that creates it. each step is tried a few times at most.
+/// that file. on macos one open that also creates failed as not found when two writers raced on
+/// a url shard's lock file. each step is tried a few times at most.
 fn open_or_make(
     open: impl Fn() -> io::Result<File>,
     make: impl Fn() -> io::Result<File>,

@@ -209,8 +209,9 @@ impl Cache {
     /// every object found changed, with its mark.
     ///
     /// # Errors
-    /// returns an error when the marks folder, an entry or a mark cannot be read. only a missing
-    /// folder or mark means there is no recorded doubt.
+    ///
+    /// when the marks folder, an entry or a mark cannot be read. only a missing folder or mark
+    /// means no doubt is recorded.
     pub(crate) fn marks(&self) -> Result<HashMap<Sha256, Mark>, Error> {
         let path = self.changed_folder();
         let folder = match self.held_changed() {

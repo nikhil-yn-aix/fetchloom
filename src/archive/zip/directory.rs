@@ -42,7 +42,7 @@ fn check_with(
         memory,
     };
     let ends = 0..length.saturating_sub(21);
-    // every whole zip ends with its end record within the tail, as its comment is short
+    // the tail fits the end record and the longest comment, so a whole zip's end record is in it
     if !ends.clone().any(|at| tail[at..at + 4] == *b"PK\x05\x06") {
         return Err(cut_short());
     }

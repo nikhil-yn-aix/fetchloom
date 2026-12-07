@@ -68,7 +68,8 @@ impl Volume {
         self
     }
 
-    /// uses the already pinned folder for capability probes, not a path alias that may move.
+    /// probes the volume in `scratch`, the root a placement holds, not a path that may later lead
+    /// elsewhere.
     #[cfg(windows)]
     pub(crate) fn set_scratch(&mut self, scratch: &Path) {
         self.scratch = scratch.to_path_buf();
@@ -652,7 +653,8 @@ pub(crate) fn lock(lock: &File) -> io::Result<()> {
     lock.lock()
 }
 
-/// shares the no-follow checks so reading an object never needs write access to its bytes.
+/// opens the plain file at `path` to read, checked as [`open_unfollowed`] checks it, so reading an
+/// object needs no write access to it.
 pub(crate) fn read_unfollowed(path: &Path) -> io::Result<File> {
     #[cfg(target_os = "linux")]
     {

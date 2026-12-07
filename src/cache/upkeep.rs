@@ -152,8 +152,8 @@ struct Registration {
     root: PathBuf,
     /// the disk the project registered from, by the number it keeps while connected. the number
     /// tells a project on a drive not connected now from one deleted. it is none where the number
-    /// may change with each mount, as a network or memory disk's does, or for a registration made
-    /// before.
+    /// may change with each mount, as a network or memory disk's does, or for a registration an
+    /// older fetchloom wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk: Option<u64>,
 }
