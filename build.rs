@@ -72,11 +72,17 @@ fn checked_out(root: &Path) -> Option<String> {
     if let Some(branch) = &branch {
         args.extend(["--git-path", branch.as_str()]);
     }
-    // a file that is not there would make cargo run this on every build
+    // a file that is not there would make cargo run this on every build. a packed branch has no
+    // file of its own until its next commit writes one, so its folder stands in for it
     for path in git(&args).unwrap_or_default() {
         let path = root.join(path);
-        if path.exists() {
-            println!("cargo:rerun-if-changed={}", path.display());
+        let watched = if path.exists() {
+            Some(path.as_path())
+        } else {
+            path.parent().filter(|folder| folder.is_dir())
+        };
+        if let Some(watched) = watched {
+            println!("cargo:rerun-if-changed={}", watched.display());
         }
     }
     is_commit(&commit).then_some(commit)
