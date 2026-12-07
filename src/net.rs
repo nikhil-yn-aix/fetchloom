@@ -226,7 +226,9 @@ pub(crate) struct Split {
 }
 
 /// how much faster a stream must get from one window to the next to count as still opening up.
-const OPENING: f64 = 1.15;
+/// a new connection at least doubles each round trip, so over a window it more than doubles,
+/// while a slow stream's noise seldom does.
+const OPENING: f64 = 2.0;
 
 impl Split {
     /// the smallest piece a stream takes from another once one stream, measured at `rate` with

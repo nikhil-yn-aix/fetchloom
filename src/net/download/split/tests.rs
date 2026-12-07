@@ -484,8 +484,10 @@ fn a_pinned_file_keeps_its_parts_when_another_server_labels_them_differently() {
         hasher.update(&body);
         hasher.finish()
     };
+    // a second for the file, so a measure or two before the hand over leaves parts to take
     let drifting = Serving {
         drift: Some("\"v2\""),
+        rate: MIB,
         ..SERVING
     };
     for (expect, why) in [
@@ -600,19 +602,25 @@ fn a_fast_stream_is_never_split_by_the_slow_rate_rule() {
     }
 }
 
-/// kaggle's 17 MB zip, 300 ms away: a new connection's first window reads 0.7 MB/s and the next
-/// ones faster, so it is still opening up and keeps its file. one that holds its slow rate, as a
-/// lossy link's does, or stops, hands over a window later.
+/// kaggle's 17 MB zip, 300 ms away: a new connection's first window reads 0.7 MB/s, so it is never
+/// judged on it. 600 ms away its second window still reads far under 1 MB/s, but nine times its
+/// first, so it is still opening up. a stream that holds its slow rate, as a lossy link's does,
+/// with noise under double, or stops, hands over.
 #[test]
 fn a_stream_still_opening_up_is_not_slow() {
     let split = starting(Splitting::WhenSlow);
     let left = 15 * MIB;
     assert_eq!(split.hand_over(700_000.0, None, left), None);
-    assert_eq!(split.hand_over(900_000.0, Some(700_000.0), left), None);
     assert_eq!(split.hand_over(0.0, None, left), None);
+    assert_eq!(split.hand_over(680_000.0, Some(75_000.0), left), None);
+    assert_eq!(split.hand_over(601_000.0, Some(300_000.0), left), None);
     assert_eq!(
-        split.hand_over(750_000.0, Some(700_000.0), left),
-        Some(1_875_000)
+        split.hand_over(600_000.0, Some(300_000.0), left),
+        Some(1_500_000)
+    );
+    assert_eq!(
+        split.hand_over(520_000.0, Some(400_000.0), left),
+        Some(1_300_000)
     );
     assert_eq!(
         split.hand_over(400_000.0, Some(900_000.0), left),
@@ -826,8 +834,10 @@ fn a_whole_answer_to_a_range_of_a_small_file_stops_splitting() {
 #[test]
 fn a_small_file_whose_parts_change_version_starts_over_once_unless_pinned() {
     let body = body(MIB);
+    // a second for the file, so a measure or two before the hand over leaves parts to take
     let drifting = Serving {
         drift: Some("\"v2\""),
+        rate: MIB,
         ..SERVING
     };
     let server = serve(body.clone(), drifting);
