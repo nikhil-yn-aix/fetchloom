@@ -2295,10 +2295,14 @@ fn reflink(
     location.clone_file(object, writable).map(Ok)
 }
 
-/// whether a file has the reserved name of a copy or clone placement left unfinished.
+/// whether a file has the reserved name of a copy or clone placement left unfinished, or of the
+/// second name [`Location::can_hardlink`] gives its probe.
 pub(crate) fn is_copy_temporary(name: &str) -> bool {
     name.strip_prefix(".fetchloom-")
-        .and_then(|name| name.strip_suffix(".copy"))
+        .and_then(|name| {
+            name.strip_suffix(".copy")
+                .or_else(|| name.strip_suffix(".probe"))
+        })
         .is_some_and(|random| {
             random.len() == 16 && random.bytes().all(|byte| byte.is_ascii_hexdigit())
         })

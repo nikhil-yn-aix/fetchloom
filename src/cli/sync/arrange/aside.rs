@@ -250,18 +250,26 @@ pub(super) fn make_way(
 }
 
 /// the names a changed copy of `path` may be kept under, in the order tried: `<path>.changed`,
-/// then `<path>.changed.2` and on, skipping any name another locked file takes.
+/// then `<path>.changed.2` and on, skipping any name another locked file takes. a name that would
+/// pass the 255 bytes a disk allows loses the end of what comes before the ending.
 pub(super) fn aside_names<'n>(
     path: &'n str,
     taken: &'n HashSet<&str>,
 ) -> impl Iterator<Item = String> + 'n {
+    const LONGEST_NAME: usize = 255;
+    let file_at = path.rfind('/').map_or(0, |slash| slash + 1);
     (1..=MOST_KEPT)
         .map(move |number| {
-            if number == 1 {
-                format!("{path}.changed")
+            let ending = if number == 1 {
+                ".changed".to_owned()
             } else {
-                format!("{path}.changed.{number}")
+                format!(".changed.{number}")
+            };
+            let mut end = path.len().min(file_at + LONGEST_NAME - ending.len());
+            while !path.is_char_boundary(end) {
+                end -= 1;
             }
+            format!("{}{ending}", &path[..end])
         })
         .filter(move |name| !taken.contains(name.as_str()))
 }

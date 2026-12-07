@@ -2910,6 +2910,15 @@ fn adopt(
     // the plan takes a file of a dataset that asks for copies only while it is writable; a mode
     // changed since is the person's, as after the run
     let mut found = adoption(target, seen, &destination, cache, survey.started, true);
+    // a clone of these bytes whose look alone changed shares its blocks with the cache's copy
+    // still, and no look tells it from a copy
+    if found.method == Method::Copy
+        && survey.state.files.get(&target.path).is_some_and(|placed| {
+            placed.method == Method::Reflink && placed.sha256 == target.sha256
+        })
+    {
+        found.method = Method::Reflink;
+    }
     if found.method != Method::Hardlink && !survey.state.files.contains_key(&target.path) {
         found.adopted = true;
         placement
@@ -3999,6 +4008,22 @@ mod tests {
         );
     }
 
+    /// a file whose name takes all the 255 bytes a disk allows still has names to be kept under,
+    /// each of which the disk takes.
+    #[test]
+    fn a_changed_copy_of_a_longest_name_is_kept_under_names_a_disk_takes() {
+        let path = format!("data/{}.csv", "é".repeat(125));
+        assert_eq!(path.rsplit('/').next().unwrap().len(), 254);
+        let names: Vec<String> = aside_names(&path, &HashSet::new()).take(12).collect();
+        assert_eq!(names.len(), 12);
+        for name in &names {
+            let (folder, file) = name.rsplit_once('/').unwrap();
+            assert_eq!(folder, "data");
+            assert!(file.len() <= 255, "{} bytes", file.len());
+        }
+        assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+    }
+
     /// windows reads no `/` as a separator in a path that starts `\\?\`, as a project's root can, so
     /// the file a person's work is kept under is looked for by native separators.
     #[cfg(windows)]
@@ -4191,6 +4216,64 @@ mod tests {
             let record = adoption(&target, now(&path).unwrap(), &path, &cache, 0, true);
             assert_eq!((record.method, record.writable), (Method::Copy, copy));
         }
+    }
+
+    /// a clone sync placed whose time alone changed, as `touch` changes it, still shares its
+    /// blocks with the cache's copy. taken as placed again it stays a clone, so sync never links
+    /// it as a copy and tells of bytes freed that stay taken.
+    #[test]
+    fn a_touched_clone_taken_as_placed_again_stays_a_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache")).unwrap();
+        let bytes = b"station,temperature\nlerwick,9.1\n";
+        let stored = crate::test_support::store(&cache, bytes);
+        let locked = LockedFile {
+            path: "weather.csv".to_owned(),
+            size: bytes.len() as u64,
+            sha256: stored.digest,
+            md5: None,
+            url: "https://example.org/weather.csv".to_owned(),
+            unpacks_to: None,
+        };
+        let target = Target {
+            dataset: "weather",
+            path: "data/weather/weather.csv".to_owned(),
+            sha256: stored.digest,
+            size: locked.size,
+            copy: false,
+            file: &locked,
+        };
+        let project = Project::at(dir.path().join("project"));
+        let path = project.root.join(&target.path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let seen = now(&path).unwrap();
+        let mut state = State::default();
+        state.files.insert(
+            target.path.clone(),
+            Placed {
+                dataset: target.dataset.to_owned(),
+                sha256: target.sha256,
+                method: Method::Reflink,
+                look: Look {
+                    modified: seen.modified - 1_000_000_000,
+                    ..seen
+                },
+                writable: false,
+                checked: 0,
+                adopted: false,
+                output: false,
+                unlinkable: false,
+                racy_intact: std::sync::OnceLock::new(),
+            },
+        );
+        project.write_state(&state).unwrap();
+        let mut survey = surveyed(&project);
+        let mut placement = Placement::default();
+        adopt(&project, &cache, &mut survey, &target, seen, &mut placement);
+        let record = &survey.state.files[&target.path];
+        assert_eq!(record.method, Method::Reflink);
+        assert!(!is_copy(record, false));
     }
 
     /// two datasets in one folder can trade a file, and its removal then follows its new dataset.
@@ -5273,6 +5356,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path().join("cache")).unwrap();
         let (project, manifest, leftover, own) = interrupted(dir.path());
+        // the second name a link probe gives its file, left by a run killed before removing it
+        let probe = project.root.join("data/.fetchloom-0123456789abcdef.probe");
+        fs::write(&probe, b"").unwrap();
         let survey = surveyed(&project);
         let placing = Placing {
             project: &project,
@@ -5308,6 +5394,7 @@ mod tests {
             .unwrap();
 
         assert!(!leftover.exists());
+        assert!(!probe.exists());
         assert_eq!(fs::read(&own).unwrap(), b"mine");
     }
 

@@ -1033,8 +1033,8 @@ impl Project {
             }
             .claim(&owner, command, now)
             .map_err(|err| self.not_locked(&owner, &err))?;
-            if matches!(hold, Hold::Held(_)) {
-                self.sweep_staged();
+            if let Hold::Held(held) = &hold {
+                self.sweep_staged(held.lock.is_some());
             }
             return Ok(hold);
         }
@@ -1051,15 +1051,19 @@ impl Project {
     /// removes the staged files that a write killed between staging a file in `.fetchloom` and
     /// naming it left behind. they can be read-only, as when the write stopped while naming a
     /// read-only file. only a command that holds the project stages one, so none is being written
-    /// now.
-    fn sweep_staged(&self) {
+    /// now. with `locked`, the OS lock keeps every other command from staging an owner record, so
+    /// one found staged was a killed run's too.
+    fn sweep_staged(&self, locked: bool) {
         let own = self.own_folder();
         let Ok(entries) = fs::read_dir(&own) else {
             return;
         };
         let volume = Volume::new(own);
         for entry in entries.flatten() {
-            let staged = entry.file_name().to_str().is_some_and(is_staged)
+            let staged = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_staged(name) || (locked && is_owner_stage(name)))
                 && entry.file_type().is_ok_and(|found| found.is_file());
             if staged && let Err(err) = volume.remove(&entry.path()) {
                 tracing::debug!(%err, path = %entry.path().display(), "could not remove what a stopped write left");
@@ -1788,6 +1792,20 @@ fn is_staged(file: &str) -> bool {
                 && random.bytes().all(|byte| byte.is_ascii_hexdigit())
                 && (matches!(name, manifest::FILE | lock::FILE | "state" | ".gitignore")
                     || lock::lists::is_part(name))
+        })
+}
+
+/// whether `file`, a name in `.fetchloom`, is a name [`Held::publish_owner`] stages the owner
+/// record under: `owner`, a process id, 16 hex digits, then `.tmp`.
+fn is_owner_stage(file: &str) -> bool {
+    file.strip_prefix("owner.")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(pid, random)| {
+            !pid.is_empty()
+                && pid.bytes().all(|byte| byte.is_ascii_digit())
+                && random.len() == 16
+                && random.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
 }
 
@@ -2929,6 +2947,23 @@ mod tests {
         for name in kept {
             assert!(own.join(name).exists(), "{name}");
         }
+    }
+
+    /// a run killed while it published its owner record leaves the record's stage, which the
+    /// next command to hold the project removes. a name of another shape stays.
+    #[test]
+    fn holding_the_project_sweeps_an_owner_record_a_killed_run_staged() {
+        let left = "owner.4242.0123456789abcdef.tmp";
+        let kept = "owner.notes.tmp";
+        let (_dir, project) = project(&[
+            (&format!(".fetchloom/{left}"), "{}"),
+            (&format!(".fetchloom/{kept}"), "x"),
+        ]);
+        let Hold::Held(_held) = project.hold("sync").unwrap() else {
+            panic!("free")
+        };
+        assert!(!project.own_folder().join(left).exists());
+        assert!(project.own_folder().join(kept).exists());
     }
 
     /// a command that found .fetchloom before its .gitignore makes the file. once it holds the
