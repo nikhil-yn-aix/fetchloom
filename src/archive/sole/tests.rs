@@ -127,3 +127,33 @@ fn a_directory_no_sole_entry_could_fill_is_never_read() {
     assert!(sole_entry(&file, len, "big.csv").unwrap().is_none());
     assert!(LARGEST_READ.with(std::cell::Cell::get) <= END_MOST.max(MOST_DIRECTORY));
 }
+
+/// any bytes read as kaggle's zip of `data/file.csv`: nothing panics, no read is larger than a
+/// directory of one file, a file found lies inside the zip, and a file taken out has exactly the
+/// size and CRC-32 its zip states.
+#[test]
+fn fuzz_sole_zips() {
+    let (_cache_folder, cache) = crate::cache::tests::cache();
+    bolero::check!().for_each(|bytes: &[u8]| {
+        let (_folder, file) = file_of(bytes);
+        let len = bytes.len() as u64;
+        LARGEST_READ.with(|largest| largest.set(0));
+        let found = sole_entry(&file, len, "data/file.csv");
+        assert!(LARGEST_READ.with(std::cell::Cell::get) <= END_MOST.max(MOST_DIRECTORY));
+        let Ok(Some(entry)) = found else {
+            return;
+        };
+        assert!(
+            entry.data >= 30 && entry.data + entry.compressed <= len,
+            "{entry:?}"
+        );
+        let mut out = Vec::new();
+        let never = |_: u64| false;
+        let limits = Limits::default();
+        if take_out(&cache, (&file, len), &entry, &limits, &never, &mut out).is_ok() {
+            let mut crc = flate2::Crc::new();
+            crc.update(&out);
+            assert_eq!((out.len() as u64, crc.sum()), (entry.size, entry.crc));
+        }
+    });
+}

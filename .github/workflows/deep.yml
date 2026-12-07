@@ -100,11 +100,11 @@ jobs:
           retention-days: 14
 
   # cargo-bolero builds every test target and picks the property only when it runs it, so one
-  # build serves all nine, fuzzed one after another
+  # build serves all ten, fuzzed one after another
   fuzz:
     if: github.event_name == 'schedule' || inputs.check == 'all' || inputs.check == 'fuzz'
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -135,6 +135,7 @@ jobs:
             response-headers=net::headers::tests::fuzz_response_headers
             object-listings=xml::tests::fuzz_object_listings
             cookie-databases=auth::cookies::sqlite::tests::fuzz_cookie_databases
+            sole-zips=archive::sole::tests::fuzz_sole_zips
         shell: bash
         run: |
           failed=""
@@ -160,7 +161,7 @@ jobs:
               --corpus-dir "target/fuzz-corpus/$name" --crashes-dir "$results/crashes" "${engine[@]}" \
               "${entry#*=}" 2>&1 | tee "$results/run.log" || failed="$failed $name"
             echo "::endgroup::"
-            # a later target took 5 min 2 s, so 25 + 8 x 6 = 73 minutes stay under the job cap
+            # a later target took 5 min 2 s, so 25 + 9 x 6 = 79 minutes and the setup stay under the job cap
             limit=6m
           done
           git diff --exit-code -- Cargo.lock
