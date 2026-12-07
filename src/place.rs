@@ -525,7 +525,7 @@ impl Placer {
             let order = order(index);
             #[cfg(windows)]
             if let Ok(below) = self.below_root(&order.destination) {
-                relatives.push(below.parent().map(Path::to_path_buf).unwrap_or_default());
+                relatives.push(below.parent().map_or_default(Path::to_path_buf));
             }
             let (group, first) = folders.record(index, &order.destination);
             if first {
