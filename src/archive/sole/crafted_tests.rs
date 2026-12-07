@@ -220,6 +220,7 @@ fn a_zip_whose_file_is_not_as_stated_is_refused_as_it_comes_out() {
     (cut.local_sizes, cut.central_sizes) = (halved, halved);
     let mut garbled = Zip::of("wine.csv", &csv);
     garbled.packed[0] = 0xff;
+    let fat = crate::space::Filesystem::of(&std::env::temp_dir()) == crate::space::Filesystem::Fat;
     for (case, zip, words) in [
         (
             "one byte more stated",
@@ -246,13 +247,13 @@ fn a_zip_whose_file_is_not_as_stated_is_refused_as_it_comes_out() {
         ("a stream cut short", cut, "damaged"),
         ("a stream that does not decode", garbled, "damaged"),
     ] {
-        check(
-            case,
-            &zip.bytes(),
-            "wine.csv",
-            &limits,
-            Expected::Damaged(words),
-        );
+        // a FAT disk holds no file of 4 GiB, so there the cache refuses the huge size first
+        let expected = if fat && case == "a huge size stated" {
+            Expected::Ended("FAT32")
+        } else {
+            Expected::Damaged(words)
+        };
+        check(case, &zip.bytes(), "wine.csv", &limits, expected);
     }
 }
 
