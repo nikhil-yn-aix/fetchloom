@@ -1231,6 +1231,12 @@ fn a_line_that_is_not_toml_is_shown_without_its_secrets() {
             "data.toml:2",
         ),
         ("[datasets.x]\nselect = \"\u{1b}[2J\n", "data.toml:2"),
+        // the rest of a link, cut from its key, is a bare word no mask would know as a link
+        (
+            "[datasets.x]\nref = \"\"\"https://example.org/a?token=\nsecret-part-of-a-key\n",
+            "data.toml:4",
+        ),
+        ("[datasets.x]\nsecret-part-of-a-key\n", "data.toml:2"),
     ] {
         let error = fails(text);
         assert!(

@@ -409,9 +409,23 @@ const BETWEEN_WORDS: [char; 4] = [' ', '\t', '"', '\''];
 
 /// `line`, of a data.toml that is not valid TOML, as a message may show it: each word that could
 /// be a link masked as a typed link is, and cut to [`CITED_LINE`] columns. none for a line with
-/// an escape or a control character, which could spell a secret or rewrite the terminal.
+/// an escape or a control character, which could spell a secret or rewrite the terminal, and for
+/// one that is no table, comment or key, empty ones included.
 pub(super) fn masked_line(line: &str) -> Option<String> {
     if line.contains('\\') || line.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    // a line that is no table, comment or key may be the rest of a link cut from its key, which
+    // no mask would know as one
+    let key = line.split_once('=').map(|(key, _)| key.trim());
+    let shaped = line.starts_with(['[', '#'])
+        || key.is_some_and(|key| {
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_-. \"'".contains(c))
+        });
+    if !shaped {
         return None;
     }
     let mut shown = String::with_capacity(line.len());
