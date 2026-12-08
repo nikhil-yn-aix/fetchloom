@@ -148,12 +148,16 @@ fn a_fresh_clone_unpacks_what_the_lock_pins() -> Result {
     Ok(())
 }
 
-/// `extract = false` in data.toml keeps the zip as it is on the next sync.
 /// a disk without room for an archive and its files asks first, and says the room it names counts
 /// the files as no larger than the archive, since nothing tells more before it unpacks.
 #[test]
 fn an_archive_the_cache_disk_cannot_hold_says_its_files_may_need_more() -> Result {
     let sandbox = Sandbox::new()?;
+    // a disk that copies asks first about room for the copy in the data folder
+    let links = sandbox.links()?;
+    if !links.hardlink && !links.reflink {
+        return crate::support::skipped("links", "this disk places copies already");
+    }
     let body = zip_of(&[("a.csv", b"a,b\n1,2\n")])?;
     let server = Server::start(PATH, vec![file(&body, "\"v1\"")])?;
     let output = sandbox
@@ -179,6 +183,7 @@ fn an_archive_the_cache_disk_cannot_hold_says_its_files_may_need_more() -> Resul
     Ok(())
 }
 
+/// `extract = false` in data.toml keeps the zip as it is on the next sync.
 #[test]
 fn extract_false_keeps_the_zip_as_it_is() -> Result {
     let sandbox = Sandbox::new()?;
