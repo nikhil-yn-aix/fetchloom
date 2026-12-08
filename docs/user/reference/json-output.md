@@ -13,14 +13,14 @@ This page lists what `--json` prints: the envelope, each command's result fields
 - `schema`: the integer `1`. [Stability](../stability.md) says when it changes
 - `command`: the command that ran, such as `sync` or `cache gc`; `null` when none ran, as for `--version`
 - `status`: `ok` or `error`
-- `result`: the command's fields, listed below; `null` for most failures. Words that match several datasets (`reference.ambiguous`) keep `candidates`, as `search` lists them. A failure that comes after the work keeps it: a failed `status --check`, `audit --check` or `--strict` run (`data.not_ready`), and a partly done `drop`, `cache gc`, `cache verify`, `push`, `export` or `get`
+- `result`: the command's fields, listed below; `null` for most failures. When words match several datasets (`reference.ambiguous`), it holds `candidates`, as `search` lists them. A failure that comes after the work keeps the result: a failed `status --check`, `audit --check` or `--strict` run (`data.not_ready`), and a partly done `drop`, `cache gc`, `cache verify`, `push`, `export` or `get`
 - `warnings`: objects with `kind`, `message`, `details` and `help`, present even with `-q`
 - `errors`: empty on success, else one object
 - `work`: counters of what the run did, on success and failure
 
 An error object has `kind`, `message`, `details` (an array of lines), `help` (advice for a person, or `null`) and `fix`. A batch of failed downloads, or a `get` of several links, adds `failures`: every failed file or link, in order, each with `file`, `kind`, `message`, `details` and `help`. The first gives the overall kind and exit code, which [exit codes](exit-codes.md) lists.
 
-`fix` is the first `fetchloom` command named in `help` that a script may run unasked, or `null`. A command that downloads, writes outside the project, deletes, overwrites, repins, signs in or answers a question for you is never a fix, except in its `--dry-run` form; `lock --check` is one. Under `--locked`, nothing that may write `data.lock` is. An example, a guess, a choice among several, the failed command, or anything with a secret gives `null`. Parse `kind` and the fields, never the message.
+`fix` is the first `fetchloom` command named in `help` that a script may run unasked, or `null`. A command that downloads, writes outside the project, deletes, overwrites, repins, signs in or answers a question for you is never a fix. Its `--dry-run` form can be, and so can `lock --check`, which only compares. Under `--locked`, nothing that may write `data.lock` is. An example, a guess, a choice among several, the failed command, or anything with a secret gives `null`. Parse `kind` and the fields, never the message.
 
 A stop is an error too. Ctrl-C, SIGTERM, and on Windows Ctrl-Break or closing the console window each give `status` `error`, kind `interrupted` and exit 130.
 
@@ -133,7 +133,7 @@ Each dataset has `name`, `ref`, `resolved`, `files`, `bytes`, `folder`, `title`,
 
 ### Status arrays
 
-Each is a list of paths or dataset names. All empty means no differences, apart from `adoptable` and `dropped`.
+Each is a list of paths or dataset names. No differences means every array is empty, except perhaps `adoptable` and `dropped`, which aren't differences.
 
 - `unlocked`: datasets `data.lock` doesn't pin as `data.toml` asks, or that wait for their list
 - `removed`: in `data.lock`, gone from `data.toml`
@@ -156,7 +156,7 @@ Each is a list of paths or dataset names. All empty means no differences, apart 
 A warning's `kind` is stable; its words may change.
 
 - `archive.packed`: an archive stays packed
-- `archive.unproven`: files where an archive's would be don't prove its list, so it downloads
+- `archive.unproven`: files sit where an archive's files go but don't match the list `data.lock` pins, so the archive downloads
 - `archive.unreadable`: a file named as an archive isn't one fetchloom reads
 - `auth.key_remains`: after sign-out, another place still holds a key
 - `auth.key_unsendable`: a key holds a character no header can carry, so it isn't sent
@@ -169,8 +169,8 @@ A warning's `kind` is stable; its words may change.
 - `cache.over_budget`: a run with `--yes` passes `cache_budget`
 - `cache.unreadable`: a cache path or a project's `data.lock` couldn't be read or removed
 - `cache.unregistered`: the project couldn't join the cache's list, so `gc` may delete what it needs
-- `cache.unshared`: in a group-shared cache, other members can't add
-- `cache.untagged`: the cache lost its tag
+- `cache.unshared`: in a group-shared cache, other members can no longer add files
+- `cache.untagged`: the cache lost its `CACHEDIR.TAG` file
 - `download.encoded`: a server sent a file compressed, kept as it came
 - `download.open_files`: the open-file limit allows fewer downloads than `jobs`
 - `download.unnamed`: a server gave a file no name
@@ -213,18 +213,18 @@ A warning's `kind` is stable; its words may change.
 - `project.not_restored`: a stopped `add` couldn't put the project files back
 - `project.owner_removed`: `.fetchloom/owner` held no record fetchloom writes
 - `project.r_package`: the project starts in an R package, whose `data/` R keeps
-- `push.left_out`: a push leaves out a dataset only its site's digests pin
+- `push.left_out`: a push leaves out a dataset pinned only by its site's checksums, until a sync downloads it
 - `search.partial`: a site didn't answer a search
 - `settings.broken`: the settings file holds a problem every run stops at
 - `settings.colors_unread`: `FETCHLOOM_COLORS` holds entries fetchloom can't read
 - `settings.missing_folder`: `settings set` saved a folder that doesn't exist
 - `settings.overridden`: a variable keeps its value over the file's
 - `settings.switch_unread`: a display variable is neither true nor false
-- `settings.unknown_variable`: a variable set is one typo from one fetchloom reads
+- `settings.unknown_variable`: a variable's name is one typo away from one fetchloom reads
 - `source.archived`: a file gone from its link came from a web archive
 - `source.exclude_unmatched`: an `exclude` pattern matches no listed file
 - `source.modified`: a server says a pinned file changed at the same size
-- `source.moved`: a file came from the place its site lists for it
+- `source.moved`: a file gone from its pinned link came from where its site lists it now
 - `source.partial`: a listing may not hold all of the dataset
 - `space.short`: a run with `--yes` goes on though a disk may lack room
 - `trace.unwritable`: `FETCHLOOM_TRACE` names a file fetchloom can't write

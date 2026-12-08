@@ -11,13 +11,13 @@ For each setting, fetchloom takes the first of these that holds a value:
 1. A command-line option, where one exists. `--mirror` folders come before the `mirrors` setting's.
 2. The `FETCHLOOM_` variable. An empty variable counts as unset, except for the settings marked "empty clears" below.
 3. The settings file.
-4. The `resources` level, for the knobs it sets.
+4. The `resources` level, for the values it sets.
 5. A size worked out from this machine, such as memory.
 6. fetchloom's default.
 
 `--offline` and `FETCHLOOM_OFFLINE` each turn offline mode on. `--no-config` and `FETCHLOOM_NO_CONFIG` each skip the settings file.
 
-A true or false value reads `true` or `1`, and `false` or `0`, in any case. Anything else is a `usage` error for the switches that change what a run does, such as `FETCHLOOM_OFFLINE`, `FETCHLOOM_SPLIT` and `FETCHLOOM_KEYRING`, since a run meant to be offline must never go online by accident. The display switches, `FETCHLOOM_ACCESSIBLE` and `FETCHLOOM_NO_HINTS`, read anything else as off.
+A true-or-false value takes `true` or `1`, and `false` or `0`, in any letter case. Anything else is a `usage` error for the switches that change what a run does, such as `FETCHLOOM_OFFLINE`, `FETCHLOOM_SPLIT` and `FETCHLOOM_KEYRING`, since a run meant to be offline must never go online by accident. The display switches, `FETCHLOOM_ACCESSIBLE` and `FETCHLOOM_NO_HINTS`, read anything else as off.
 
 ## Settings
 
@@ -51,7 +51,7 @@ Each setting can live in the settings file, as `jobs = 16`, or in its variable. 
 | `cache_budget` | `FETCHLOOM_CACHE_BUDGET` | A size, such as `200G`. A sync that would pass it asks first | No limit |
 | `rate` | `FETCHLOOM_RATE` | Download speed cap in bytes a second, such as `2.5M` | No limit |
 
-The `resources` level sets four knobs unless you set them by name. `lean` uses 2 jobs, 2 jobs to one site, at most 2 local workers and at most 128 MiB of buffers. `max` uses 32 jobs and 16 to one site.
+The `resources` level sets four values unless you set them by name. `lean` uses 2 jobs, 2 jobs to one site, at most 2 local workers and at most 128 MiB of buffers. `max` uses 32 jobs and 16 to one site.
 
 ## Variables with no setting
 

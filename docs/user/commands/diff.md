@@ -15,13 +15,13 @@ A  iris2/Iris.csv  5.0 KiB
 
 With no arguments it compares `data.lock` against HEAD's, so you see your uncommitted work. With one commit, such as `main`, it compares that commit with the project folder as it is. `-q` leaves out the file lines and keeps one line per dataset.
 
-A file line starts with `A` for added, `D` for removed or `M` for other bytes. Same bytes at another link is its own kind of change.
+A file line starts with `A` for added, `D` for removed or `M` for changed. A file that keeps its bytes but moves to another link also shows as `M`, with "the same bytes" on its line.
 
 ## Gotchas
 
 - Outside a git repository, or before the first commit, it stops and says so.
-- If `data.toml` renamed a dataset without changing its pin, diff shows one `changed` record under its renamed name.
-- A dataset whose file list a commit lacks (a commit made with `git commit -a` leaves out `data.lock.d` files git hasn't seen) isn't compared; the output says which side lacks it.
+- If `data.toml` renamed a dataset without changing its pin, diff shows one `changed` record under its new name.
+- A dataset isn't compared when a commit lacks its file list in `data.lock.d`, and the output says which side lacks it. This happens when `git commit -a` left out `data.lock.d` files git hadn't seen.
 - It compares pins, not bytes on disk. A merge conflict in `data.lock` is mended by [lock](lock.md) with `--ours` or `--theirs`.
 
 ## Where next

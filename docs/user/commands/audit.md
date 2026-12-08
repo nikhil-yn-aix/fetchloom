@@ -2,7 +2,7 @@
 
 `audit` asks each data site and mirror whether the files `data.lock` lists are still served, and whether the dataset has changed since you pinned it.
 
-Use it when a project has sat for a while, or in CI on a fresh clone. It sends one small request per file and one or two per dataset, and it changes nothing. To check your own files on disk, use [status](status.md) instead. It asks no server.
+Use it when a project has sat for a while, or in CI on a fresh clone. It sends one small request per file and one or two per dataset, and it changes nothing. To check your own files on disk, use [status](status.md), which asks no server.
 
 ```text
 $ fetchloom audit
@@ -10,7 +10,13 @@ $ fetchloom audit
          Ok all 3 files in data.lock are still served at their pinned sizes, and their sources list each dataset as data.lock pins it
 ```
 
-With `--check`, it fails when a data site no longer serves a file, lists a newer version, or changed the title, license or access of a dataset. Each problem is named. A lost or unlisted file exits 1 with kind `data.not_ready`. A newer version or changed title, license or access exits 1 with kind `source.changed`. When audit can't tell, because a site couldn't be reached, a key was refused or a file-list part is missing, `--check` fails with that error instead. Scripts should branch on the kind, not assume 1.
+With `--check`, audit fails and names each problem. The error kind says what sort it is:
+
+- A file no site serves, or a dataset its site no longer lists, exits 1 with `data.not_ready`.
+- A newer version, or a changed title, license or access, exits 1 with `source.changed`.
+- When audit can't tell, because a site couldn't be reached, a key was refused or part of a file list is missing, it fails with that error instead.
+
+Scripts should branch on the kind, not assume 1.
 
 ## Gotchas
 

@@ -36,7 +36,7 @@ Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is 
 | `network.status` | The server answered with an error status. Check the link in a browser. |
 | `network.rate_limited` | The site asked for a wait longer than fetchloom keeps. Run the same command again later. |
 | `offline.missing` | The run needs something this machine lacks while `--offline` is on. Prepare it online. |
-| `integrity.mismatch` | Bytes differ from the pin, or `cache verify` found a changed file. Don't repin by reflex. |
+| `integrity.mismatch` | Bytes differ from the pin, or `cache verify` found a changed file. Don't repin just to clear the error. |
 | `auth.required` | Sign in with `fetchloom auth login <account>`, or accept the data's terms on the site. |
 | `local.io` | The disk or permissions said no. Check free space, permissions and files held open. |
 | `local.not_empty` | A folder or file is in the way. Choose another `get --dir` or `-o`, or add `--force` to replace a file. For `push`, name an empty folder. |

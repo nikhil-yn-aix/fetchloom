@@ -38,7 +38,7 @@ A DOI leads to one of the sites above when fetchloom knows how to read that site
 
 ## Cloud buckets
 
-A folder of an object store is one dataset. A prefix that ends in `/`, or none, names the whole folder. A key without `/` at the end names one object if one exists, and otherwise is tried as a folder. End it with `/` to mean the folder. A pasted https link to a bucket's folder works too.
+A folder in a cloud bucket is one dataset. Buckets call a file an object and its path a key. A path that ends in `/`, or no path at all, names a whole folder. A path without `/` at the end names one object if one exists, and is otherwise tried as a folder, so end it with `/` when you mean the folder. A pasted https link to a bucket's folder works too.
 
 | Store | Write it as |
 |---|---|

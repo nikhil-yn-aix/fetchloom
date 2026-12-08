@@ -11,13 +11,13 @@ $ fetchloom sync
 
 When something is missing, it fetches, then links the cached files into place. If `data.lock` is behind `data.toml`, it updates it first, unless you add `--locked`, which fails instead. That's the flag for CI. Name datasets, as `fetchloom sync iris`, to touch only those.
 
-Say you edited a placed file. Sync keeps your edit and says so, and `--force` is how you discard it; [how it works](../concepts/how-it-works.md#sync-keeps-your-edits) shows the message.
+If you edited a placed file, sync keeps your edit and says so. `--force` discards it; [how it works](../concepts/how-it-works.md#sync-keeps-your-edits) shows the message.
 
 ## Gotchas
 
 - Keeping an edit isn't a failure, and the exit code is 0. In scripts, add `--strict` to fail with `data.not_ready` when something is kept.
 - `--force` replaces edited files and files fetchloom didn't place, naming each. In an output, it also deletes the files `data.lock` doesn't list there, but never one git tracks.
-- By default sync trusts size and time. `--verify` hashes every placed file and each cached file it places, and puts back whatever changed in secret.
+- By default sync trusts size and time. `--verify` hashes every placed file and each cached file it places, and puts back whatever changed, even when its size and time didn't.
 - A dropped dataset stays dropped until you name it: `fetchloom sync iris`.
 - Placed files are usually links to the cache. Editing one in place would edit the cache's copy, so they're read-only. Set `copy = true` on the dataset to get writable copies.
 - With `--offline`, sync uses only what's on this machine.

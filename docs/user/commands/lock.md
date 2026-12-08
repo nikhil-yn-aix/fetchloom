@@ -25,7 +25,7 @@ When two branches pinned the same dataset differently, git leaves `data.lock` in
 
 ## Gotchas
 
-- Without `--upgrade`, a dataset whose `ref`, `select` or `exclude` didn't change isn't asked about again. Changing any of those resolves it again.
+- Without `--upgrade`, a dataset whose `ref`, `select` or `exclude` didn't change isn't asked about again. Changing any of those makes lock ask its data site again.
 - It may add files to the cache.
 - `--dry-run` may still ask a data site what a link holds.
 

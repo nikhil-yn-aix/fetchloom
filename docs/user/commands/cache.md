@@ -2,7 +2,7 @@
 
 `cache` shows the shared folder where fetchloom keeps every file it has fetched, frees what no project needs, and checks that the files are intact.
 
-Run it bare to see where the cache is and how much is needed:
+Run `fetchloom cache` on its own to see where the cache is and how much of it your projects need:
 
 ```text
 $ fetchloom cache
@@ -16,7 +16,7 @@ Your data folder usually shares bytes with the cache by link, so two copies cost
 
 ## Drop, remove or gc?
 
-Each frees something different and keeps something different. gc keeps what the `data.lock` of any registered project lists, where a registered project is one the cache knows about.
+Each frees something different and keeps something different. gc keeps every file that a registered project's `data.lock` lists. A registered project is one on the cache's list of projects.
 
 | | Files in `data/` | Cache copy | `data.toml` and `data.lock` |
 |---|---|---|---|
@@ -40,7 +40,7 @@ A project whose `data.toml` is gone stops being registered, so its files become 
 
 ## verify
 
-`fetchloom cache verify` hashes every cached file again. A file whose bytes changed is reported and exits 30 with `integrity.mismatch`. One that came from a data site or mirror is downloaded again the next time it is needed. An imported file has no source to ask, so it comes back only from a folder mirror, or by adding the folder again. If fetchloom can't mark a changed file, it names it and the file isn't repaired until you fix its permissions and verify again. Where a project's file was linked to the changed copy, `fetchloom sync` puts the pinned bytes back and keeps the changed ones as `<file>.changed`.
+`fetchloom cache verify` hashes every cached file again. A file whose bytes changed is reported and exits 30 with `integrity.mismatch`. One that came from a data site or mirror is downloaded again the next time it is needed. An imported file has no source to ask, so it comes back only from a folder mirror, or by adding the folder again. If fetchloom can't record that a changed file needs repair, it names the file, which stays unrepaired until you fix its permissions and verify again. Where a project's file was linked to the changed copy, `fetchloom sync` puts the pinned bytes back and keeps the changed ones as `<file>.changed`.
 
 ## Where next
 

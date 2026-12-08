@@ -43,7 +43,7 @@ copy = true
 
 **Names.** A dataset's name is 1 to 64 characters: `a-z`, `0-9`, `-` and `_`, starting with a letter or digit. Names Windows keeps for devices, such as `con` or `nul`, are refused, since the name is a folder on every machine.
 
-**Folders.** `data_dir` and `path` can't be absolute, hold `..`, start with `~` or `$`, or name `.git` or `.fetchloom`. `data_dir = "."` is refused. Two datasets may share a folder if no two files land on one path. Names are compared as a disk that ignores case compares them.
+**Folders.** `data_dir` and `path` can't be absolute, hold `..`, start with `~` or `$`, or name `.git` or `.fetchloom`. `data_dir = "."` is refused. Two datasets may share a folder if no two files land on one path. Names are compared ignoring letter case, as some disks do, so `Data` and `data` count as the same name.
 
 **Patterns.** Matching is case-sensitive, against the whole path inside the dataset. `*` and `?` stay in one folder, `**` spans folders, and `[ab]` or `[!0-9]` matches one character. `*.csv` is the top-level CSVs; `**/*.csv` is all of them. Each `select` pattern must match something, and braces mean nothing special. Patterns don't reach inside an archive; `members` does.
 
@@ -84,7 +84,7 @@ Datasets are sorted by name and files by path. Hashes are lowercase hex. You sho
 
 **`spec`.** `sha256:` plus a hash of `ref`, `select`, `exclude` and `web_page`. While it matches, the entry is kept without asking a data site. `copy`, `path`, `extract` and `decompress` don't change what is downloaded, so they're left out.
 
-A file is `{ path, size, sha256, md5, url, unpacks_to }`. `path` is inside the dataset. `sha256` is always there once a file is downloaded. A dataset pinned by its site's stated checksums, before any download (`downloaded = false`), carries whichever the site gives: `sha256`, `md5` or both, so a file can have `md5` alone. `url` is where it was downloaded, before redirects, and is empty for an import. `unpacks_to` is on an archive and fingerprints the files it unpacks to.
+A file is `{ path, size, sha256, md5, url, unpacks_to }`. `path` is inside the dataset. `sha256` is always there once a file is downloaded. A dataset pinned by its site's stated checksums, before any download (`downloaded = false`), carries whichever the site gives: `sha256`, `md5` or both, so a file can have `md5` alone. `url` is where it was downloaded, before redirects, and is empty for an import. `unpacks_to` is on an archive and holds a hash of the files it unpacks to.
 
 A link in `data.lock` never holds a login or a secret. If one does, the file was edited, and every command stops with `project.invalid`.
 

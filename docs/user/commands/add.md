@@ -4,7 +4,7 @@
 
 Use it the first time a project needs a dataset. You can give it a link, a DOI, an id such as `zenodo:3608990`, a folder on your machine, or words to search for. For data you only want once, with no project, use [get](get.md). To bring back data a clone already lists, use [sync](sync.md).
 
-`--dry-run` shows the plan first. The project stays as it is, though the data site is still asked what the link holds. If the site refuses and you're at a terminal, `add` can offer to sign you in, and saves the key only if you agree:
+`--dry-run` shows the plan first. It leaves the project as it is, but still asks the data site what the link holds:
 
 ```text
 $ fetchloom add hf:datasets/scikit-learn/iris --as flat --select "*.csv" --dry-run
@@ -17,6 +17,8 @@ $ fetchloom add hf:datasets/scikit-learn/iris --as flat --select "*.csv" --dry-r
       Would add flat to data.toml, its files in data/flat
          Ok dry run, nothing was changed
 ```
+
+If the data site refuses access and you're at a terminal, `add` offers to sign you in. It saves the key only if you agree.
 
 `--select` and `--exclude` choose files by pattern. They are written into `data.toml`, so the choice travels with the project.
 

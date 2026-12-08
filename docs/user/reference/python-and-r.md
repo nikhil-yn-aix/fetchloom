@@ -34,7 +34,7 @@ frame = pandas.read_csv(fetchloom.get("https://example.org/iris.csv", "data.csv"
 | `name` | A dataset, or a path inside one, as `iris/Iris.csv` |
 | `link` | A link, a DOI or an id, as in [sources](sources.md) |
 | `path`, `folder` | `get` writes one file at `path` or fills `folder`. Giving both raises `usage`. A leading `~` is your home folder |
-| `sha256` | The hash the one file must have, as it downloaded |
+| `sha256` | The SHA-256 the downloaded file must have |
 | `decompress` | Decompress a single `.gz`, `.bz2`, `.xz` or `.zst` file |
 | `force` | Replace a file at `path` that holds other bytes. Needs `path` |
 | `yes` | Approve a download above `ask_above` |
@@ -43,7 +43,7 @@ frame = pandas.read_csv(fetchloom.get("https://example.org/iris.csv", "data.csv"
 | `locked` | Raise `lock.outdated` instead of updating `data.lock` |
 | `verify` | Hash every placed file, as `sync --verify` does |
 
-A script run from elsewhere than its project needs `project`, as `project=Path(__file__).parent`. No `data.toml` there or above raises `project.not_found`.
+A script run from outside its project needs `project`, as `project=Path(__file__).parent`. No `data.toml` there or above raises `project.not_found`.
 
 `path()` syncs the dataset first when it isn't in place. A file already at `get`'s `path` with the same bytes is returned as it is, so running a cell again is safe. Without `path`, a supported archive is unpacked into the folder; a RAR stays packed. The files there may be read-only links to the cache; the file at `path` is your own writable copy.
 

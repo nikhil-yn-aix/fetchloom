@@ -20,7 +20,7 @@ it works like a kitchen:
 
 ## What it knows
 
-- `fetchloom help concepts` tells the story in a page.
+- `fetchloom help concepts` explains the ideas in one page.
 - `fetchloom help environment` lists the variables and settings. [Environment](../reference/environment.md) is the same facts with their ranges.
 - `fetchloom help exit-codes` says what each exit code means and what to do. [Exit codes](../reference/exit-codes.md) has the table.
 - `fetchloom help agents` is for scripts and coding agents: the `--json` envelope and the kinds.

@@ -2,7 +2,7 @@
 
 `settings` shows every setting with its value and where the value came from, and saves or removes one in your settings file.
 
-Run it when a run behaves oddly, to see which value holds. It reads the `FETCHLOOM_*` variables and the settings file, and changes nothing. The full list, with ranges and precedence, is in [Environment](../reference/environment.md). Here is the top of it:
+Run it when fetchloom behaves oddly, to see which value is in effect. It reads the `FETCHLOOM_*` variables and the settings file, and changes nothing. The full list, with ranges and precedence, is in [Environment](../reference/environment.md). Here is the top of it:
 
 ```text
 $ fetchloom settings

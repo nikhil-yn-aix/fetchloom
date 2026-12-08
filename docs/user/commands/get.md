@@ -23,7 +23,7 @@ $ fetchloom get https://huggingface.co/datasets/scikit-learn/iris/resolve/main/I
 
 ## Gotchas
 
-- Downloads go through the cache, and bytes a project needs stay there until [cache gc](cache.md#gc). Bytes no project needs may not: `get -o` can move them into your file, and unpacking can drop the packed archive. A second `get` may download again.
+- Downloads go through the cache, and bytes a project needs stay there until [cache gc](cache.md#gc). Bytes no project needs may not stay: `get -o` can move them into your file, and unpacking can drop the packed archive. A second `get` may download again.
 - `-o` needs one link that gives one file. A file already at that name with other bytes is kept unless you add `--force`. The same bytes are left as they are.
 - `--sha256 <hex>` checks the one file before it takes its name.
 - Search words work, but go alone and in quotes: `fetchloom get "fashion mnist"`.

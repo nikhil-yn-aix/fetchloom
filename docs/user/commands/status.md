@@ -1,6 +1,6 @@
 # status
 
-`status` lists the files that are missing, edited or extra, by comparing the data folder with `data.lock`. It reads three things on this machine and asks no server.
+`status` lists the files that are missing, edited or extra, by comparing the data folder with `data.lock`. It reads only files on this machine and asks no server.
 
 Use it before you trust the data, or after something went wrong. To find out whether the data sites still serve the files, use [audit](audit.md). To fix what it reports, use [sync](sync.md).
 
@@ -12,7 +12,13 @@ $ fetchloom status
   hint: save any changes you need, then use `fetchloom sync --force` to replace edited or conflicting files at paths in data.lock
 ```
 
-When all is well it says `Ok everything matches data.lock by size and time`. The word at the start of a line tells you the kind of difference: `Missing` is a pinned file that isn't there, `Edited` is one fetchloom placed whose bytes changed, `Extra` is a file no dataset places, `Unlocked` is a dataset `data.lock` doesn't pin as `data.toml` asks, and `Damaged` is a file linked to a cache copy that changed.
+When all is well it says `Ok everything matches data.lock by size and time`. The word at the start of a line names the kind of difference:
+
+- `Missing`: a pinned file that isn't there.
+- `Edited`: a file fetchloom placed whose bytes changed.
+- `Extra`: a file no dataset places.
+- `Unlocked`: a dataset `data.lock` doesn't pin as `data.toml` asks.
+- `Damaged`: a file linked to a cache copy that changed.
 
 By default it compares size and time, which is fast. `--verify` hashes every placed file, so a change that kept its size and time shows too.
 
