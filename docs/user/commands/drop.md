@@ -23,7 +23,9 @@ $ fetchloom status
     error: iris stays on this machine, since 3 of its files were checked elsewhere by size alone, which does not show the bytes are the same
     ```
 
-    The error's help names two ways out. [push](push.md) a checked copy to a folder mirror and drop with `--mirror <folder>`, or pass `--yes` to accept the sizes.
+    This happens right after `add` too. How recently you added the data doesn't matter: drop deletes this machine's only checked copy, so it wants proof that a mirror or the data site will hand back the same bytes, and a size alone isn't that proof.
+
+    The error's help names two ways out. [push](push.md) a checked copy to a folder mirror and drop with `--mirror <folder>`, or pass `--yes` to drop it anyway on the sizes.
 - With several datasets, the ones that pass are dropped even when another is refused, so a nonzero exit can still mean some were freed. `status` shows which.
 - A web or S3 mirror counts only with `--yes`.
 - Imported files have no data site to come back from, so a mirror has to hold them.
