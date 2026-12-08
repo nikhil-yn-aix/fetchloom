@@ -1071,6 +1071,31 @@ impl Project {
         }
     }
 
+    /// whether a first command may take `.fetchloom` as its own to remove again: it is not there,
+    /// or it is a real folder holding only what a first command that was killed before it started
+    /// the project leaves, its lock, owner and .gitignore.
+    pub(crate) fn own_folder_unstarted(&self) -> bool {
+        let folder = self.own_folder();
+        match fs::symlink_metadata(&folder) {
+            Err(err) => return err.kind() == io::ErrorKind::NotFound,
+            Ok(found) if !found.is_dir() => return false,
+            Ok(_) => {}
+        }
+        if fs::symlink_metadata(self.manifest_path()).is_ok() {
+            return false;
+        }
+        fs::read_dir(&folder).is_ok_and(|entries| {
+            entries.into_iter().all(|entry| {
+                entry.is_ok_and(|entry| {
+                    matches!(
+                        entry.file_name().to_str(),
+                        Some(".gitignore" | "lock" | "owner")
+                    )
+                })
+            })
+        })
+    }
+
     /// ends `held`, the hold of a command that set out to start this project and did not, and
     /// leaves its folder as it was. `data` goes when it holds only empty folders. `.fetchloom`
     /// goes when `own` says the command made it and it holds only fetchloom's records. anything

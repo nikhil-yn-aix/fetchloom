@@ -820,6 +820,38 @@ fn a_first_add_that_fails_leaves_the_folder_as_it_was() -> Result {
     Ok(())
 }
 
+/// a first add killed while it downloads cannot take back its .fetchloom, so the next first add
+/// takes it as its own: one that fails too leaves the folder empty.
+#[test]
+fn a_first_add_that_fails_takes_back_what_a_killed_one_left() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body = vec![b'x'; 1 << 20];
+    let (slow, release) = held("/files/cows.csv", &body, 1 << 16)?;
+    let mut running = Running::start(&mut sandbox.command(&["add", &slow.url]))?;
+    slow.wait_for_requests(1)?;
+    running.kill()?;
+    running.finish()?;
+    drop(release);
+    let left = sandbox.work().join(".fetchloom");
+    assert_eq!(listed(&sandbox.work())?, [".fetchloom"]);
+    let denied = Server::start(PATH, vec![reply("403 Forbidden", &[], b"denied")])?;
+    let output = sandbox.run(&["add", &denied.url])?;
+    assert!(!output.status.success());
+    assert_eq!(
+        listed(&sandbox.work())?,
+        Vec::<String>::new(),
+        "{}",
+        text(&output.stderr)?
+    );
+    // a .fetchloom holding anything else is not fetchloom's to remove
+    fs::create_dir(&left)?;
+    fs::write(left.join("notes"), "mine")?;
+    let denied = Server::start(PATH, vec![reply("403 Forbidden", &[], b"denied")])?;
+    assert!(!sandbox.run(&["add", &denied.url])?.status.success());
+    assert_eq!(listed(&left)?, [".gitignore", "lock", "notes"]);
+    Ok(())
+}
+
 /// a disk that fills while an add downloads keeps what reached it, so the add run again once
 /// there is room goes on from there: in the download's first second, before its first record,
 /// all but the last MiB, which makes room for the record; later, what its last record names.

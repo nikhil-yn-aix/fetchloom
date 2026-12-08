@@ -62,7 +62,7 @@ Downloading survey.bin · 24.0 MiB · under 10 s left
  Downloaded survey.bin · 24.0 MiB in 3.0 s · 4.0 MiB/s · 12.0 MiB from an earlier run
 ```
 
-A killed process works the same way, since progress is noted about once a second. A dead battery is a little rougher: those notes aren't forced to disk, so after a power cut fetchloom rechecks the saved bytes against their hashes and keeps what still matches. A resumed download continues when the server's size and validators (a version stamp, such as an ETag) show it's the same file, or when the pinned SHA-256 already vouches for the bytes. Otherwise it starts over. Either way the whole file is hashed as it arrives and checked against the pin, so a stitched file can't pass for the real one.
+A killed process works the same way, since progress is noted about once a second. A killed first `add` can't tidy up, so it leaves an empty-looking `.fetchloom/` folder behind; the next `add` there either starts the project in it or, if it adds nothing either, removes it. A dead battery is a little rougher: those notes aren't forced to disk, so after a power cut fetchloom rechecks the saved bytes against their hashes and keeps what still matches. A resumed download continues when the server's size and validators (a version stamp, such as an ETag) show it's the same file, or when the pinned SHA-256 already vouches for the bytes. Otherwise it starts over. Either way the whole file is hashed as it arrives and checked against the pin, so a stitched file can't pass for the real one.
 
 ## Work with no connection
 

@@ -117,7 +117,7 @@ impl AddProject {
 /// what a first add found in its folder, so that one which adds nothing leaves it as it was.
 #[derive(Clone, Copy)]
 struct Fresh {
-    /// `.fetchloom` was not there.
+    /// `.fetchloom` was not there, or held only what a killed first add left.
     own: bool,
     /// the data folder was not there.
     data: bool,
@@ -127,7 +127,7 @@ impl Fresh {
     fn look(project: &Project) -> Fresh {
         let absent = |path: PathBuf| std::fs::symlink_metadata(path).is_err();
         Fresh {
-            own: absent(project.own_folder()),
+            own: project.own_folder_unstarted(),
             data: absent(project.root.join(manifest::DATA_DIR)),
         }
     }
