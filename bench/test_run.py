@@ -807,8 +807,8 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(run.repo_head(), "unavailable")
         self.assertEqual([argv[0] for argv in commands], ["git"])
         with mock.patch.object(run.shutil, "which", return_value=None), \
-             mock.patch.object(run.subprocess, "check_output", return_value="04966698\n"):
-            self.assertEqual(run.repo_head(), "04966698")
+             mock.patch.object(run.subprocess, "check_output", return_value="0123abcd\n"):
+            self.assertEqual(run.repo_head(), "0123abcd")
 
     def test_the_package_inventory_says_what_is_installed_missing_or_unreadable(self):
         listed = "curl\tinstalled\t8.5.0\nwget\tconfig-files\t1.21\n"
