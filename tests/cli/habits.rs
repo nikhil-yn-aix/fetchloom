@@ -127,8 +127,7 @@ fn a_moved_data_folder_names_data_dir_once() -> Result {
     let server = iris_server()?;
     with_iris(&sandbox, &server)?;
     let data = sandbox.work().join("data");
-    let hint =
-        "  hint: to keep the data folder somewhere else than data/, set data_dir in data.toml\n";
+    let hint = "  hint: if you moved data/ to keep the data elsewhere, set data_dir in data.toml to its new place\n";
     fs::rename(&data, sandbox.work().join("inputs"))?;
     let first = synced(&sandbox)?;
     assert!(first.contains(hint), "{first}");

@@ -4542,7 +4542,7 @@ fn a_placing_sync_says_what_it_places_as_it_starts() -> Result {
     let synced = placed(&["sync"])?;
     assert_eq!(
         ways_left_out(&text(&synced.stderr)?),
-        "    Placing 3 files\n     Placed data/flowers · 3 files\n  hint: to keep the data folder somewhere else than data/, set data_dir in data.toml\n     Synced 1 dataset into data\n"
+        "    Placing 3 files\n     Placed data/flowers · 3 files\n  hint: if you moved data/ to keep the data elsewhere, set data_dir in data.toml to its new place\n     Synced 1 dataset into data\n"
     );
     assert_eq!(text(&synced.stdout)?, "");
     let quiet = placed(&["-q", "sync"])?;

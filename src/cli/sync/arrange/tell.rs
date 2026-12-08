@@ -678,7 +678,7 @@ fn tell_placed(output: &Output, placement: &Placement, folders: &[(String, Tally
 fn tell_refilled(output: &Output, manifest: &Manifest, placement: &Placement) {
     if placement.moved {
         output.hint(&format!(
-            "to keep the data folder somewhere else than {}/, set data_dir in data.toml",
+            "if you moved {}/ to keep the data elsewhere, set data_dir in data.toml to its new place",
             manifest.data_dir
         ));
         return;
