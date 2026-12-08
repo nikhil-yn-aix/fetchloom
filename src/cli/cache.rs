@@ -1264,29 +1264,63 @@ fn out_of_reach(cache: &Cache, root: &Path) -> Error {
 /// is when it is another user's, who alone can fix it, as in a lab's shared cache.
 fn theirs(root: &Path, error: Error) -> Error {
     #[cfg(unix)]
-    if let Some(owner) = owner_besides(root, crate::cache::run_as()) {
-        let owner = crate::cache::said_user(owner);
-        return error.help(format!(
-            "{} belongs to {owner}: ask them to let your group read its data.toml, data.lock and \
-             data.lock.d, or to fix them; until then gc keeps every file in the cache",
-            root.display()
-        ));
+    if let Some(help) = reach_help(root, crate::cache::run_as(), &crate::cache::in_group) {
+        return error.help(help);
     }
     #[cfg(not(unix))]
     let _ = root;
     error
 }
 
-/// who owns the project at `root`, when it is not `me`: the owner of its data.toml, or of the
-/// nearest folder on the way to it whose details this user may read, as a private folder lets
-/// others read nothing inside it.
+/// the help [`theirs`] gives `me`, in the groups `member` says, for the project at `root`: it
+/// names the folder that keeps the group out, when that is a folder above data.toml.
 #[cfg(unix)]
-fn owner_besides(root: &Path, me: u32) -> Option<u32> {
+fn reach_help(root: &Path, me: u32, member: &dyn Fn(u32) -> bool) -> Option<String> {
+    let blocker = blocker_besides(root, me)?;
+    let owner = crate::cache::said_user(blocker.owner);
+    let until = "until then gc keeps every file in the cache";
+    if blocker.path.ends_with(crate::project::manifest::FILE) {
+        return Some(format!(
+            "{} belongs to {owner}: ask them to let your group read its data.toml, data.lock and \
+             data.lock.d; {until}",
+            root.display()
+        ));
+    }
+    let who = if member(blocker.group) { "g" } else { "o" };
+    Some(format!(
+        "{} is inside {}, which belongs to {owner} and which you may not enter: ask them to keep \
+         the project in a folder the group can reach, or to let you through with `chmod {who}+x {}`; \
+         {until}",
+        root.display(),
+        blocker.path.display(),
+        crate::suggested::shell_folder_path(&blocker.path)
+    ))
+}
+
+/// the nearest entry on the way to a project's data.toml whose details this user may read: the
+/// file itself, or the folder this user may not enter, as a private home folder.
+#[cfg(unix)]
+struct Blocker {
+    path: PathBuf,
+    owner: u32,
+    group: u32,
+}
+
+/// the [`Blocker`] of the project at `root`, when another user than `me` owns it.
+#[cfg(unix)]
+fn blocker_besides(root: &Path, me: u32) -> Option<Blocker> {
+    use std::os::unix::fs::MetadataExt;
     let manifest = root.join(crate::project::manifest::FILE);
-    let owner = std::iter::once(manifest.as_path())
+    let blocker = std::iter::once(manifest.as_path())
         .chain(root.ancestors())
-        .find_map(crate::cache::owner_of)?;
-    (owner != me).then_some(owner)
+        .find_map(|path| {
+            fs::metadata(path).ok().map(|found| Blocker {
+                path: path.to_path_buf(),
+                owner: found.uid(),
+                group: found.gid(),
+            })
+        })?;
+    (blocker.owner != me).then_some(blocker)
 }
 
 /// adds what one lock needs. an archive keeps its own bytes while this machine never unpacked it
@@ -2010,11 +2044,11 @@ mod tests {
         );
     }
 
-    /// the owner of a project in a folder only its owner may enter is read from that folder, and
-    /// named only when it is someone else.
+    /// a project in a folder only its owner may enter, as ubuntu makes a home folder, names that
+    /// folder and how to let others through it, not data.toml, and only when it is someone else's.
     #[cfg(unix)]
     #[test]
-    fn a_project_another_user_keeps_is_named_with_its_owner() {
+    fn a_project_in_a_folder_others_cannot_enter_names_that_folder() {
         use std::os::unix::fs::PermissionsExt;
         if rustix::process::geteuid().is_root() {
             return crate::test_skips::skip("unprivileged", "root ignores file permissions");
@@ -2025,14 +2059,41 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
         let me = rustix::process::geteuid().as_raw();
-        let mine = owner_besides(&project, me);
-        let others = owner_besides(&project, me + 1);
+        let mine = reach_help(&project, me, &|_| false);
+        let outside = reach_help(&project, me + 1, &|_| false);
+        let in_group = reach_help(&project, me + 1, &|_| true);
         fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(mine, None, "this user's own project");
+        let told = |who: &str| {
+            format!(
+                "{} is inside {}, which belongs to {} and which you may not enter: ask them to \
+                 keep the project in a folder the group can reach, or to let you through with \
+                 `chmod {who}+x {}`; until then gc keeps every file in the cache",
+                project.display(),
+                private.display(),
+                crate::cache::said_user(me),
+                crate::suggested::shell_folder_path(&private)
+            )
+        };
+        assert_eq!(outside, Some(told("o")));
+        assert_eq!(in_group, Some(told("g")));
+    }
+
+    /// a data.toml this user may reach but not read is the file to fix.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_data_toml_of_another_user_names_the_files() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("data.toml"), "").unwrap();
+        let me = rustix::process::geteuid().as_raw();
         assert_eq!(
-            others,
-            Some(me),
-            "read from the folder only its owner may enter"
+            reach_help(folder.path(), me + 1, &|_| false),
+            Some(format!(
+                "{} belongs to {}: ask them to let your group read its data.toml, data.lock and \
+                 data.lock.d; until then gc keeps every file in the cache",
+                folder.path().display(),
+                crate::cache::said_user(me)
+            ))
         );
     }
 

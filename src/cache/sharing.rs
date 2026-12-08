@@ -196,7 +196,7 @@ fn given(mode: u32, bits: u32) -> u32 {
 
 /// whether this process is in the group `id`, as its own group or one of its others.
 #[cfg(unix)]
-pub(super) fn in_group(id: u32) -> bool {
+pub(crate) fn in_group(id: u32) -> bool {
     rustix::process::getegid().as_raw() == id
         || rustix::process::getgroups()
             .unwrap_or_default()

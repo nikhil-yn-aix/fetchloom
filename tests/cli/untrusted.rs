@@ -563,7 +563,11 @@ fn the_owner_of_an_unreadable_project_is_named_by_the_systems_id() -> Result {
         .output()?;
     let name = String::from_utf8(named.stdout)?.trim().to_owned();
     assert!(
-        stderr.contains(&format!("{} belongs to {name}:", root.display())),
+        stderr.contains(&format!(
+            "{} is inside {}, which belongs to {name} and which you may not enter",
+            root.display(),
+            theirs.display()
+        )),
         "{stderr}"
     );
     Ok(())

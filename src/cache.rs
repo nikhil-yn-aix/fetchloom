@@ -50,6 +50,8 @@ pub(crate) use partial::{
     Claim, Hashing, Partial, PartialWriter, Refused, SAVE_EVERY, SoleFile, SoleFiles, Unzip, names,
 };
 pub(crate) use sharing::Sharing;
+#[cfg(unix)]
+pub(crate) use sharing::in_group;
 pub(crate) use staging::Staging;
 pub(crate) use unpacked::{
     Member, decompressed_key, members_of, parts_key, tree, tree_hash, tree_key,

@@ -25,7 +25,7 @@ $ fetchloom settings set push_to /scratch/lab/fetchloom
       Saved push_to · not set → /scratch/lab/fetchloom · ~/.config/fetchloom/settings.toml
 ```
 
-Share a cache only among people who trust each other, since anyone who can write it can change what every project reads. [Teams](../guides/teams.md#one-cache-for-a-team) says why, and what `cache.unshared` means if it warns. Keep each project on the same disk as the cache, or files are copied, not linked: [clusters](../guides/clusters.md) shows the table. Even on one disk, a member gets links only to files they downloaded, unless the disk clones files as XFS and btrfs do. On ext4, Lustre, GPFS or NFS, files a teammate downloaded come as copies, as [teams](../guides/teams.md#links-or-copies) explains.
+Share a cache only among people who trust each other, since anyone who can write it can change what every project reads. [Teams](../guides/teams.md#one-cache-for-a-team) says why, and what `cache.unshared` means if it warns. Keep each project on the same disk as the cache, or files are copied, not linked: [clusters](../guides/clusters.md) shows the table. Keep projects where the group can reach them, not in a home folder only you may enter, or `cache gc` stops for everyone. Even on one disk, a member gets links only to files they downloaded, unless the disk clones files as XFS and btrfs do. On ext4, Lustre, GPFS or NFS, files a teammate downloaded come as copies, as [teams](../guides/teams.md#links-or-copies) explains.
 
 ## Fill it from the login node
 
