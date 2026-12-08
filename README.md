@@ -81,7 +81,7 @@ curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/i
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.ps1 | iex"
 ```
 
-Or `pip install fetchloom`, which adds the Python helper; `uv tool install fetchloom` or `pipx install fetchloom`; `cargo install --locked fetchloom`; or apt on Debian and Ubuntu. The one-line installers check every download against the release's checksums and also add `fl` as a short name, when nothing else answers to it. [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each way, the release files and how to uninstall.
+Or `pip install fetchloom`, which adds the Python helper; `uv tool install fetchloom` or `pipx install fetchloom`; `cargo binstall fetchloom` or `cargo install --locked fetchloom`; or apt on Debian and Ubuntu. The one-line installers check every download against the release's checksums and also add `fl` as a short name, when nothing else answers to it. [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each way, the release files and how to uninstall.
 
 ## Learn more
 

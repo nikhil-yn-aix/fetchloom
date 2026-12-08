@@ -8,7 +8,7 @@ This page installs fetchloom, checks that it runs and shows how to remove it aga
 | Windows | the PowerShell line [below](#windows) |
 | Debian or Ubuntu | [apt](#debian-and-ubuntu), or the `.deb` from a [release](#a-release-file-by-hand) |
 | Python | `pip install fetchloom`, `uv tool install fetchloom` or `pipx install fetchloom` |
-| Rust | `cargo install --locked fetchloom` |
+| Rust | `cargo binstall fetchloom` (the release's program) or `cargo install --locked fetchloom` (built from source) |
 | GitHub Actions | the [fetchloom action](../guides/scripts-and-ci.md) |
 | None of these | a [release file by hand](#a-release-file-by-hand) |
 
@@ -68,7 +68,7 @@ pip install fetchloom
 cargo install --locked fetchloom
 ```
 
-`pip install fetchloom` brings the same program plus the [Python helper](../reference/python-and-r.md), and needs Python 3.10 or later. To have the command alone, in an environment of its own, use `uv tool install fetchloom` or `pipx install fetchloom`. `cargo install` builds from source, with Rust 1.100 or later.
+`pip install fetchloom` brings the same program plus the [Python helper](../reference/python-and-r.md), and needs Python 3.10 or later. To have the command alone, in an environment of its own, use `uv tool install fetchloom` or `pipx install fetchloom`. `cargo install` builds from source, with Rust 1.100 or later. [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) skips the build: `cargo binstall fetchloom` downloads the release's own archive for your machine.
 
 ## A release file by hand
 
