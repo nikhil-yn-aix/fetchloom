@@ -53,7 +53,7 @@ Without a published hash, `sha256sum iris.csv` still gives you one to write down
 ```text
 $ fetchloom get "fashion mnist"
       Found 12 datasets for "fashion mnist"; add one by its id:
-            hf:datasets/zalando-datasets/fashion_mnist       34.4 MiB   20k downloads
+            hf:datasets/zalando-datasets/fashion_mnist        zalando-datasets/fashion_mnist                          34.4 MiB   20k downloads
 …
 error: "fashion mnist" is not a link or an id, and fetchloom will not guess which dataset you mean
   help: run it again with one of these, such as `fetchloom get hf:datasets/zalando-datasets/fashion_mnist`

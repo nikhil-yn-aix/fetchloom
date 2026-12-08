@@ -618,11 +618,7 @@ fn parts(output: &Output, candidates: &[Candidate], width: Option<usize>, lead: 
     let told = cells(candidates, true);
     let given: Vec<String> = candidates
         .iter()
-        .zip(&references)
-        .map(|(candidate, reference)| {
-            if reference.ends_with(&candidate.title) {
-                return String::new();
-            }
+        .map(|candidate| {
             candidate
                 .title
                 .chars()
@@ -656,13 +652,16 @@ fn parts(output: &Output, candidates: &[Candidate], width: Option<usize>, lead: 
         .map(|(((reference, title), facts), given)| {
             let facts = facts.trim_end().to_owned();
             let under = width.map_or(TITLE_MOST, |width| width.saturating_sub(lead + 1 + more));
-            if plan.most.is_none() && !given.is_empty() {
+            // a title the reference ends with, as a hugging face id, shows only beside it, since
+            // under it the line would say the reference again
+            let under_too = !given.is_empty() && !reference.ends_with(given.as_str());
+            if plan.most.is_none() && under_too {
                 let beside = room(&reference);
                 return paper_row(output, (reference, given), facts, beside, under);
             }
             // a reference so far past the column that none of its title fits beside it, as a
             // paper's can be, keeps its title under it
-            if title.is_empty() && !given.is_empty() {
+            if title.is_empty() && under_too {
                 return paper_row(output, (reference, given), facts, None, under);
             }
             // a reference past the column takes its room from its own title, so the facts line up
@@ -1100,8 +1099,9 @@ mod tests {
                     " ".repeat(11),
                     " ".repeat(34)
                 ),
-                format!("hf:datasets/a/b{}950 downloads", " ".repeat(27)),
-                format!("hf:datasets/c/d{}1 download", " ".repeat(30)),
+                // a hugging face id is its title, as the site gives none of its own
+                format!("hf:datasets/a/b    a/b{}950 downloads", " ".repeat(20)),
+                format!("hf:datasets/c/d    c/d{}1 download", " ".repeat(23)),
             ]
         );
         assert_eq!(rows[0].len(), rows[2].len(), "downloads end in one column");
