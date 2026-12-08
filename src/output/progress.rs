@@ -361,6 +361,16 @@ impl Bar {
         }
     }
 
+    /// [`Bar::message`] for a line naming `name` and saying `said` of it, as `991.4 KiB kept from
+    /// an earlier run`, whose name a narrow line cuts first.
+    pub(crate) fn saying(&self, verb: &'static str, name: &str, said: &str) {
+        if let Some(bar) = &self.drawn {
+            let look = (self.color, self.unicode);
+            bar.set_style(saying(verb, look, (name, Some(said)), self.moved.clone()));
+            bar.set_message(format!("{name} \u{b7} {said}"));
+        }
+    }
+
     /// records that the download's last try failed. the bar then says try `next` of at most `of`,
     /// with no last try when `open` because the file kept coming, and that it starts after `wait`.
     /// `limit` names the host whose rate limit the wait is for, if it is for one.
@@ -666,7 +676,18 @@ fn style(
     message: &str,
     moved: Arc<Moved>,
 ) -> ProgressStyle {
+    saying(verb, (color, unicode), (message, None), moved)
+}
+
+/// [`style`] for a line naming `message` and saying `said` of it, if anything.
+fn saying(
+    verb: &'static str,
+    (color, unicode): (bool, bool),
+    (message, said): (&str, Option<&str>),
+    moved: Arc<Moved>,
+) -> ProgressStyle {
     let name = super::plain(message).into_owned();
+    let said = said.map(|said| super::plain(said).into_owned());
     let tone = super::toned(color, super::Tone::Work);
     let heading = format!("{tone}{verb:>11}{tone:#}");
     ProgressStyle::with_template("{line}")
@@ -708,7 +729,8 @@ fn style(
                     told_below(&mut counters, stopping);
                     render("", &" ".repeat(11), meter, &counters, width, color)
                 } else {
-                    render(&name, &heading, meter, &counters, width, color)
+                    let named = (name.as_str(), said.as_deref());
+                    render_saying(named, &heading, meter, &counters, width, color)
                 };
                 let _ = out.write_str(&super::shown(&line, unicode));
             },
@@ -916,6 +938,20 @@ fn render(
     width: usize,
     color: bool,
 ) -> String {
+    render_saying((name, None), verb, meter, counters, width, color)
+}
+
+/// [`render`] of a file's line that says `said` of it after its `name`, as `991.4 KiB kept from
+/// an earlier run`. what it says outlasts the counters, and the name is cut first: only a line too
+/// narrow for it beside the shortest name cuts the two together.
+fn render_saying(
+    (name, said): (&str, Option<&str>),
+    verb: &str,
+    meter: Option<(&str, Option<u8>)>,
+    counters: &Counters,
+    width: usize,
+    color: bool,
+) -> String {
     use Count::{Done, Uncounted, Whole};
     use Mark::{Meter, Percent, Unmarked};
     // what a line keeps: the verb, its mark, the rate, its count, what comes then, and the least
@@ -941,8 +977,12 @@ fn render(
     ];
     let dim = super::paint(color, anstyle::Style::new().dimmed());
     let tone = super::paint(color, super::tinted(super::Tone::Work));
-    let named = console::measure_text_width(name);
-    for (with_verb, mark, rate, count, then, least) in LINES {
+    let whole = said.map_or_else(|| name.to_owned(), |said| format!("{name} \u{b7} {said}"));
+    let named = console::measure_text_width(&whole);
+    let passes = said.map(|said| (name, said)).into_iter().map(Some).chain([None]);
+    for (said, (with_verb, mark, rate, count, then, least)) in
+        passes.flat_map(|said| LINES.into_iter().map(move |line| (said, line)))
+    {
         let mark = match (mark, meter) {
             (Meter, Some((bar, _))) => Some(bar.to_owned()),
             (Percent, Some((_, Some(percent)))) => Some(format!("{tone}{percent:>3}%{tone:#}")),
@@ -959,10 +999,17 @@ fn render(
                 .map_or(0, |mark| console::measure_text_width(mark) + 1)
             + if kept > 0 { kept + 1 } else { 0 };
         let room = width.saturating_sub(taken);
-        if room < least.min(named) {
-            continue;
-        }
-        let shown = fitted(name, room);
+        let shown = match said {
+            Some((file, said)) => {
+                let rest = room.saturating_sub(console::measure_text_width(said) + 3);
+                if rest < least.min(console::measure_text_width(file)) {
+                    continue;
+                }
+                format!("{} \u{b7} {said}", middle(file, rest))
+            }
+            None if room < least.min(named) => continue,
+            None => fitted(&whole, room),
+        };
         return [
             verb.map(str::to_owned),
             Some(shown).filter(|shown| !shown.is_empty()),
@@ -974,7 +1021,7 @@ fn render(
         .collect::<Vec<_>>()
         .join(" ");
     }
-    middle(name, width)
+    middle(&whole, width)
 }
 
 /// `name` in `width` columns: a batch's label, as `2 files · 1 done`, gives up its last parts
@@ -2155,6 +2202,38 @@ mod tests {
         let amount = ("0.36/57.2 MiB · under 10 s left", 60_000_000);
         let started = drawn(shard, ("-".repeat(20).as_str(), 0), amount, 80, false);
         assert!(started.starts_with("Downloading train-0"), "{started}");
+    }
+
+    /// at 80 columns a check of bytes an earlier run kept once read `Checking make-4.4.1.tar.g~om
+    /// an earlier run`, cutting how much was kept: the file's name is cut first, and what the line
+    /// says of it stays whole while it can.
+    #[test]
+    fn a_files_name_is_cut_before_what_its_line_says_of_it() {
+        let (name, said) = ("make-4.4.1.tar.gz", "991.4 KiB kept from an earlier run");
+        let check = |width| {
+            let mut counters = counters("120.0/991.4 KiB");
+            counters.steady(Some(1_015_193));
+            render_saying(
+                (name, Some(said)),
+                "Checking",
+                Some(("#---", Some(12))),
+                &counters,
+                width,
+                false,
+            )
+        };
+        let line = check(80);
+        assert!(
+            line.contains(" \u{b7} 991.4 KiB kept from an earlier run "),
+            "{line}"
+        );
+        assert!(line.starts_with("Checking make-"), "{line}");
+        assert!(console::measure_text_width(&line) <= 80, "{line}");
+        assert!(check(160).starts_with(&format!("Checking {name} \u{b7} {said} #---")));
+        // too narrow for both, the line cuts the whole label as before
+        let narrow = check(30);
+        assert!(narrow.contains('~'), "{narrow}");
+        assert!(console::measure_text_width(&narrow) <= 30, "{narrow}");
     }
 
     /// a batch's label at 40 columns was cut like a file name, as `2 fi~ done`: it gives up its

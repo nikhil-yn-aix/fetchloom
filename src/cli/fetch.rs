@@ -1632,11 +1632,12 @@ impl<'a> Watch<'a> {
         let label = &self.job.label;
         match *event {
             Event::Waiting => {
-                let what = match self.overall.twin(self.job) {
-                    Some(twin) => format!("{label} · the same bytes as {twin}, downloaded once"),
-                    None => format!("{label} · another fetchloom is downloading it"),
+                let said = match self.overall.twin(self.job) {
+                    Some(twin) => format!("the same bytes as {twin}, downloaded once"),
+                    None => "another fetchloom is downloading it".to_owned(),
                 };
-                self.bar().message("Waiting", what.clone());
+                self.bar().saying("Waiting", label, &said);
+                let what = format!("{label} · {said}");
                 *self.waited() = Some(self.output.ticker("Waiting", what, [None]));
             }
             Event::Begun => self.overall.tell_plan(self.output),
@@ -1654,10 +1655,8 @@ impl<'a> Watch<'a> {
                 if let Some(bar) = self.bar.get()
                     && bytes > 0
                 {
-                    bar.message(
-                        "Checking",
-                        format!("{label} · {} kept from an earlier run", units::size(bytes)),
-                    );
+                    let kept = format!("{} kept from an earlier run", units::size(bytes));
+                    bar.saying("Checking", label, &kept);
                 }
             }
             Event::Started {
