@@ -1,6 +1,6 @@
 # Style
 
-This page is a short guide to how we write docs, terminal output, code, comments and commits. It's a guide: when a good reason disagrees, say why in the pull request.
+This page is a short guide to how we write docs, terminal output, code, comments and commits. If you have a good reason to depart from it, say why in the pull request.
 
 ## Docs
 

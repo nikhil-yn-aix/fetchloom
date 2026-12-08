@@ -1,6 +1,6 @@
 # Contributing to fetchloom
 
-Thanks for helping. This page is the short version; the [developer guide](docs/dev/README.md) builds fetchloom, runs one test, maps the repository and holds the full gate.
+Thanks for helping. This page is the short version. The [developer guide](docs/dev/README.md) shows how to build fetchloom and run one test, maps the repository and holds the full gate.
 
 ## Before you start
 
@@ -11,7 +11,7 @@ Thanks for helping. This page is the short version; the [developer guide](docs/d
 
 ## The change loop
 
-1. **Write the test first.** Put it at the lowest layer that shows the behavior, and watch it fail. A CLI test earns its place when the exit code, the output or the files on disk are the point. For a bug, break the fix once to check the test notices.
+1. **Write the test first.** Put it at the lowest layer that shows the behavior, and watch it fail. Write a CLI test when the exit code, the output or the files on disk are the point. For a bug, break the fix once to check the test notices.
 2. **Make the change, then widen the checks.** Run the one test, then its module, then the [full gate](docs/dev/README.md#the-full-gate). CI runs the same checks in its own lanes, on Linux, macOS and Windows; [testing and releasing](docs/dev/testing-and-releasing.md) says what runs where.
 3. **Update the docs page that owns the behavior.** A changed command, setting or message changes its page in the same pull request.
 4. **Measure a speed or memory claim.** Compare before and after on the same machine, as [performance](docs/dev/performance/README.md) describes, and keep the change only if it wins.

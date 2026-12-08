@@ -123,7 +123,7 @@ These are the choices a newcomer asks about first, each with a concrete case, th
 
 **Context.** A 2 GB file on a lossy link crawls on one connection. On a fast link, extra connections only add overhead.
 
-**Choice.** Start with one stream. Split only when it stays slow, and only with proof the pieces are one version. A large file splits once it is slow; a small one once it is slow and the rest would still take 10 s, which on a lossy link a few more streams cut short. A stream still speeding up isn't slow yet: a connection far from its server starts slow for seconds, and splitting it then makes every new stream start slow too. [Network](network.md#splitting) has the thresholds.
+**Choice.** Start with one stream. Split only when it stays slow, and only with proof the pieces are one version. A large file splits once it is slow. A small one splits once it is slow and the rest would still take 10 s, which a few more streams cut short on a lossy link. A stream still speeding up isn't slow yet: a connection far from its server starts slow for seconds, and splitting it then makes every new stream start slow too. [Network](network.md#splitting) has the thresholds.
 
 **Cost.** The first seconds of a slow file run on one stream, at least two windows of them, and a slow small file can use all of its host's slots, so a server sees up to four range requests for a file of a few MiB.
 

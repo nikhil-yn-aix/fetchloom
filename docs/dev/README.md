@@ -91,7 +91,7 @@ Each module's `//!` comment is the detail; this is the one-line version. [Archit
 | `mirror` | Folder, web and S3 mirrors that hold pinned files by SHA-256. Never trusted: the cache keeps only what matches. |
 | `reuse` | Read-only look at files other tools keep, such as Hugging Face's cache and kagglehub's. |
 | `auth` | Accounts at the data sites: which key each takes, where it lives and how to check it. |
-| `account` | The plain data a refusal names and a key belongs to: an account or a login for one host. |
+| `account` | An account at one source, or a login for one host: what a refusal names and a key belongs to. |
 | `settings` | Every setting, read once at the start, with where each value came from. |
 | `machine` | What the machine gives a run: processors, memory, open files, programs on `PATH`, the environment. |
 | `threads` | The optional ceiling on local worker groups. |

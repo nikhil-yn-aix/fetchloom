@@ -14,7 +14,7 @@ File bodies are not the adapter's job. It says what to fetch and how to check it
 
 An adapter may also say how a file travels, as long as what it pins stays the same. Kaggle's `raw=true` link, which `data.lock` keeps, sends a dataset file whole. The same link without `raw` sends the zip Kaggle stores of it, about a third the size for a large text file, and a small file whole. So `source::fetch_plan` asks for the zip (`kaggle::zipped` in `src/source/kaggle/listing.rs`) and names the file in `Fetch.member`. `net` takes the file out and checks it against the same pin ([Network](network.md#a-file-sent-zipped)). Competition files keep their own path (`may_wrap`), where `data.lock` pins the zip itself.
 
-Adapters must not be clever about time. A site can change what it lists behind the same name, and only the pins in `data.lock` hold the bytes still. Where a site offers an immutable version (a Hugging Face commit, a Kaggle dataset version, an OpenNeuro snapshot), the adapter pins to it.
+Adapters must not guess about time. A site can change what it lists behind the same name, and only the pins in `data.lock` keep the bytes fixed. Where a site offers an immutable version (a Hugging Face commit, a Kaggle dataset version, an OpenNeuro snapshot), the adapter pins to it.
 
 ## What every adapter keeps true
 
@@ -28,7 +28,7 @@ Other rules, each there because of a way a listing can lie:
 - **Digests are read as the site means them.** DANDI's `dandi-etag` is S3's multipart tag, not an MD5, so only its SHA-256 is checked. A size that is negative, fractional or past `u64` is refused.
 - **An accession can name reads, not bytes.** ENA's FASTQ, a run's submitted files and its SRA file differ. A reference lists one kind, so a lock never presents one as a mirror of another.
 
-`src/source/conformance.rs` runs every adapter through all of these, on recorded answers as they were and made hostile one at a time. It's the page's contract in executable form; read its property names as a list.
+`src/source/conformance.rs` runs every adapter through all of these, on recorded answers as they were and made hostile one at a time. It's these rules as code, and its property names read as a checklist.
 
 ## Adding an adapter
 

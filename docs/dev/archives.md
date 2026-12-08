@@ -4,9 +4,9 @@ This page follows a zip, tar or 7z from the cache to its unpacked files, and exp
 
 ## Why archives are special
 
-A dataset's archive is two things to fetchloom. The archive file is pinned by SHA-256 like any file. Its *members* are pinned too, by one tree hash in `data.lock` (`unpacks_to`), so the lock stays small however many files are inside. The archive is a download; its members are what your code reads.
+fetchloom pins an archive at two levels. The archive file is pinned by SHA-256 like any file. Its *members* are pinned too, by one tree hash in `data.lock` (`unpacks_to`), so the lock stays small however many files are inside. The archive is a download; its members are what your code reads.
 
-Unpacking is also where untrusted bytes meet your disk. An archive can claim `../../.ssh/config`, hold a link out of its folder, or expand kilobytes into terabytes. So one rule rules: **no member is published until the whole archive passes.**
+Unpacking is also where untrusted bytes meet your disk. An archive can claim `../../.ssh/config`, hold a link out of its folder, or expand kilobytes into terabytes. So one rule holds: **no member is published until the whole archive passes.**
 
 ## The flow
 
@@ -27,7 +27,7 @@ The tree is every member's path, size and digest, sorted and hashed. The cache k
 
 ## Limits
 
-The guard counts what is *written*, never what a header claims, because the header is the attacker's. The expansion ratio also counts bytes decoded and discarded. The defaults stop bombs and allow real datasets, and only a person's environment or settings file can change them, never a `data.toml`, since a cloned project is someone else's input.
+The guard counts what is *written*, never what a header claims, because the header is the attacker's. The expansion ratio also counts bytes decoded and discarded. The defaults stop archive bombs but allow real datasets. Only a person's environment or settings file can change them, never a `data.toml`, since a cloned project is someone else's input.
 
 | Limit | Setting |
 |---|---|
@@ -47,7 +47,7 @@ The ratio is checked after 4 MiB, so a small file of zeros doesn't trip it. Defl
 - **Entries that reach out.** Symlinks, devices, FIFOs, sparse tar entries, and hardlinks to anything but an earlier file in the same archive. That last case is legal in tar, so such a link unpacks to its target's bytes again at no extra cost.
 - **Things that can't be checked.** Encrypted zip entries, encrypted 7z, unknown compression methods.
 
-Names a system writes by itself, like `.DS_Store` and `__MACOSX/`, are dropped after passing the checks and told in one `Skipped` line. They're never in the tree.
+Names a system writes by itself, like `.DS_Store` and `__MACOSX/`, are dropped after passing the checks and reported in one `Skipped` line. They're never in the tree.
 
 ## Formats that stay packed
 
@@ -59,7 +59,7 @@ Some sites store one archive as `big.tar.gz.000`, `.001`, and so on. `parts::spl
 
 ## Shards
 
-A dataset of `shard-0000.tar` ... `shard-2999.tar` unpacks to a file per sample, and each takes an inode that a cluster's quota counts. `shards` spots such a set and hints `--no-extract` *before* anything downloads, while the choice is still free. `members` tables in `data.toml` can name a glob such as `"shard-*.tar"` to keep some files from every shard; a filter never changes a pin, since every archive unpacks whole.
+A dataset of `shard-0000.tar` ... `shard-2999.tar` unpacks to a file per sample, and each takes an inode that a cluster's quota counts. `shards` spots such a set and hints `--no-extract` *before* anything downloads, while the choice still costs nothing. `members` tables in `data.toml` can name a glob such as `"shard-*.tar"` to keep some files from every shard; a filter never changes a pin, since every archive unpacks whole.
 
 ## A file sent zipped
 
@@ -69,7 +69,13 @@ Kaggle sends a large dataset file as a zip of only that file ([Network](network.
 - The local header agrees with it on the name, flags, method, CRC-32 and sizes, the zip64 ones included, and the file's bytes start the zip and end where the directory starts. A zip with a data descriptor is checked against the descriptor.
 - Only stored and deflated entries come out, and never an encrypted one.
 
-The file then goes through the same `Guard` as any archive (`Unpacking::Zipped`): the archive limits from the settings, the room the cache's disk had free, counting the zip once: a room measured as the file starts coming out already lacks it, and one another unpack measured earlier still holds it, and a stop. A size Kaggle lists only plans the download; a pinned size must be the one the zip states, which caps the file exactly. The CRC-32 and the exact size are checked as the bytes come out, and the pin once they're in.
+The file then goes through the same `Guard` as any archive (`Unpacking::Zipped`), so these all hold:
+
+- the archive limits from the settings;
+- the room the cache's disk had free, with the zip counted once: room measured as the file starts coming out already leaves the zip out, while room another unpack measured earlier still includes it;
+- a stop.
+
+A size Kaggle lists only plans the download; a pinned size must be the one the zip states, which caps the file exactly. The CRC-32 and the exact size are checked as the bytes come out, and the pin once they're in.
 
 ## Where the speed comes from
 

@@ -34,7 +34,7 @@ Run the owning test first and read the diff, then `cargo insta review` ([cargo-i
 
 ## CI lanes
 
-`.github/workflows/ci.yml` runs on pushes to main, pull requests, merge groups and manual dispatch. The one required check is `ci`: it needs every job below to succeed, and a skip counts as failure, except for jobs skipped after `verified` finds a pull-request run of `ci` that already passed on the same commit (so main doesn't repeat it), and `artifacts`, `action` and `r` when the run's scope is `tests`.
+`.github/workflows/ci.yml` runs on pushes to main, pull requests, merge groups and manual dispatch. The one required check is `ci`. It needs every job below to succeed, and a skipped job counts as a failure, with two exceptions: jobs skipped after `verified` finds a pull-request run of `ci` that already passed on the same commit (so main doesn't repeat it), and `artifacts`, `action` and `r` when the run's scope is `tests`.
 
 | Lane | What it runs |
 |---|---|
@@ -52,7 +52,7 @@ Run the owning test first and read the diff, then `cargo insta review` ([cargo-i
 
 ## Filesystems
 
-Every native runner runs the full suite on its default disk. Extra filesystems rerun the disk-touching tests: btrfs, XFS, FAT and an ext4 folder that ignores case on Linux; HFS+ and exFAT on macOS; ReFS, exFAT and FAT32 on Windows. A test that needs what a machine lacks prints `skipped: <reason>`, unless `FETCHLOOM_TEST_REQUIRE` names that capability (`hardlinks`, `reflinks`, `aliases`), when it fails instead. Each CI runner lists what it has, so a skip can't hide a regression.
+Every native runner runs the full suite on its default disk. Extra filesystems rerun the disk-touching tests: btrfs, XFS, FAT and an ext4 folder that ignores case on Linux; HFS+ and exFAT on macOS; ReFS, exFAT and FAT32 on Windows. A test that needs what a machine lacks prints `skipped: <reason>`. If `FETCHLOOM_TEST_REQUIRE` names that capability (`hardlinks`, `reflinks`, `aliases`), the test fails instead. Each CI runner lists what it has, so a skip can't hide a regression.
 
 ## Reproducing CI at home
 

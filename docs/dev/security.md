@@ -14,7 +14,7 @@ This page sets out fetchloom's trust model: who and what it believes, what it re
 - **A mirror, or another tool's cache.** Either may be wrong or hostile.
 - **Other users of a shared cache.** They can write the folder you read from.
 
-The rule that follows is short: **a project may name things, but only a person may trust them.** A `ref` can name a host. It can't add that host to the trusted ones, give it a key, or make it a mirror.
+So the rule is: **a project may name things, but only a person may trust them.** A `ref` can name a host. It can't add that host to the trusted ones, give it a key, or make it a mirror.
 
 ## What `data.toml` can't do
 
@@ -37,7 +37,7 @@ A request is checked **hop by hop**, so a redirect can't smuggle one past the fi
 
 Keys come from `auth login` (kept in the system's credential store), the source's own tools' files, or variables. Never from a project.
 
-- **Own host, own port, own scheme.** A key goes over https to its host and port and nowhere else. Plain http only to loopback or an `allowed_origins` origin, and never through a proxy, which reads a plain request whole.
+- **Own host, own port, own scheme.** A key goes over https to its host and port and nowhere else. Plain http goes only to loopback or an `allowed_origins` origin, and never through a proxy, which reads a plain request whole.
 - **Not past a redirect.** A source key stops at the first redirect off its origin. The exceptions are deliberate: a `.netrc` login answers its own host (Earthdata needs it), and an OSF key reaches both OSF hosts.
 - **Cookies stay in their jar.** A site you saved a credential for gets a cookie jar of its own, so a renewed session never reaches plain http, a proxy or a sibling host.
 - **Masked everywhere.** Links in messages and logs go through `Shown`, which masks userinfo and every query or fragment value not on a short harmless list (`mask_query`), since a value under an unknown name may grant access. Keys appear in no project file, the cache or `--json`.
@@ -56,7 +56,7 @@ Keys come from `auth login` (kept in the system's credential store), the source'
 
 ## Limits
 
-Each exists because someone controls the input: a metadata body of 64 MiB, 10 redirects, one listing capped by the `most_files` setting (and 100 pages with nothing new), and XML (S3, Azure, arXiv) with no DTDs, so no entity can expand, nested at most 32 deep. [Archives](archives.md#limits) has the archive limits.
+Each limit exists because someone else controls the input: a metadata body of 64 MiB, 10 redirects, one listing capped by the `most_files` setting (and 100 pages with nothing new), and XML (S3, Azure, arXiv) with no DTDs, so no entity can expand, nested at most 32 deep. [Archives](archives.md#limits) has the archive limits.
 
 ## Where next
 

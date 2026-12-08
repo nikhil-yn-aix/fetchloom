@@ -25,7 +25,7 @@
 > [!NOTE]
 > The first release, 0.1.0, is coming soon. Until it's out, build fetchloom from source with `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom`.
 
-fetchloom keeps a project's research data exact. A paper says "data from Zenodo", a script downloads a link that later moves, and a teammate quietly ends up with different files. fetchloom ends that: it records exactly which files your project uses, and puts those same bytes in place on every laptop, cluster and CI runner that clones it. Think of it as a lockfile for data, as `requirements.txt` or `package-lock.json` is for code.
+fetchloom keeps a project's research data exact. A paper says "data from Zenodo", a script downloads a link that later moves, and a teammate quietly ends up with different files. fetchloom records exactly which files your project uses and puts those same bytes in place on every laptop, cluster and CI runner that clones it. Think of it as a lockfile for data, as `requirements.txt` or `package-lock.json` is for code.
 
 It's for researchers, labs and machine learning teams who need their results to rest on the same data everywhere.
 
@@ -35,7 +35,7 @@ It's for researchers, labs and machine learning teams who need their results to 
 - **Find data by name.** `fetchloom add iris` searches Hugging Face, Kaggle, Zenodo, GEO and OpenNeuro, and lets you pick the right one. `fetchloom search` lists matches with their size and downloads. Scripts name the exact id, so nothing is ever picked for them.
 - **Every data site, one tool.** Hugging Face, Kaggle, Zenodo, figshare, Dataverse, Dryad, OSF, GEO, ENA, DANDI, OpenNeuro, GitHub, S3, Google Cloud Storage, Azure, Google Drive, plain links and DOIs. [All sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/)
 - **Each file stored once.** One shared cache holds every file, and projects get them by reflink or hardlink, so ten projects using a dataset cost one copy.
-- **Built for real internet.** A download that dies at 90% picks up where it stopped. Mirrors and offline mode keep work going when a site is slow or gone.
+- **Built for flaky networks.** A download that dies at 90% picks up where it stopped. Mirrors and offline mode keep work going when a site is slow or gone.
 - **Ready for scripts and agents.** `--json` output, stable exit codes, Python and R helpers, a GitHub Action and an agent skill.
 - **One small program.** A single binary for Linux, macOS and Windows, with nothing else to install.
 
@@ -54,7 +54,7 @@ $ fetchloom add https://huggingface.co/datasets/scikit-learn/iris
 
 Commit `data.toml` and `data.lock` (and `data.lock.d` when it exists). Leave `data/` out; fetchloom writes its `.gitignore`. A teammate who clones the project runs `fetchloom sync` and gets the same bytes. Code asks for the folder instead of hardcoding it: `fetchloom path iris`, or `fetchloom.path("iris")` in Python.
 
-Don't know the exact link? Words open a picker at a terminal, here choosing the first match:
+Don't know the exact link? Give words instead. At a terminal they open a picker; here the first match is chosen:
 
 ```text
 $ fetchloom add iris
@@ -70,7 +70,7 @@ $ fetchloom add iris
       Added iris-species, its files are in data/iris-species
 ```
 
-Scripts get no picker: they name the exact id, such as `kaggle:uciml/iris`, and `fetchloom search iris` lists them.
+Scripts get no picker. They name the exact id, such as `kaggle:uciml/iris`, which `fetchloom search iris` lists.
 
 ## Install
 

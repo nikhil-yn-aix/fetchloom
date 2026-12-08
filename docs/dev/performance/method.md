@@ -6,7 +6,7 @@ This page explains what the benchmark in `bench/` measures, the rules that keep 
 
 For the jobs researchers do with data, how does fetchloom compare with the tools they use today, with the same checked result and the same politeness to servers, on home broadband, a poor connection and a local network?
 
-There is one fetchloom: the release build. The lab (`bench/run.py`) answers the question against a local nginx on shaped links. `bench/live.py` sets fetchloom beside each service's own tool on the real services. Only nine *headline* cases (below) are allowed to make a claim. Everything else describes what happened.
+There is one fetchloom: the release build. The lab (`bench/run.py`) answers the question against a local nginx on shaped links. `bench/live.py` compares fetchloom with each service's own tool on the real services. Only nine *headline* cases (below) are allowed to make a claim. Everything else describes what happened.
 
 ## The cases
 
@@ -35,11 +35,9 @@ Each tool runs its normal, documented workflow: curl (`--parallel-max 4`) and ar
 
 ## Fairness rules
 
-These make the numbers believable, so each comes with its reason.
-
 1. **Same result.** Every tool must leave every expected file in place with the right SHA-256, checked by a checker outside the clock. *A wrong file is a failed run, never a fast one.*
 2. **Same checking.** A tool that downloads checks the bytes inside its own timed command: curl runs `sha256sum -c`, aria2c gets a `checksum`, pooch a `known_hash`. `cp` checks nothing and says so; rule 1's checker still reads its output, after the clock. *Skipping the check is speed bought with the guarantee.*
-3. **Same politeness: 4 requests in flight per host** (`BUDGET` in `bench/tools.py`). Each tool is held to it by its own flags, and the server's request log says whether it held. *More connections win by being ruder to a server. fetchloom's own default is 4, so the comparison is at equal manners.* A run over the budget keeps its numbers but gets no verdict.
+3. **Same politeness: 4 requests in flight per host** (`BUDGET` in `bench/tools.py`). Each tool is held to it by its own flags, and the server's request log says whether it held. *More connections win by being ruder to a server. fetchloom's own default is 4, so every tool is held to the same limit.* A run over the budget keeps its numbers but gets no verdict.
 4. **Same conditions.** One tool at a time on the same machine and link, in a seeded, reshuffled order every round, so warm-up effects don't favor whoever runs first or last. Cold runs empty every cache, flush the lab's filesystems and drop the page cache, then read the server's files back so the *server* is warm, like a real one. Work folders have paths of one length, because a longer path costs every lookup more kernel time.
 5. **Same redirect hop.** In s2r every link answers with a 302 to a second host name, as Hugging Face and GitHub releases do, and every tool follows it.
 6. **Durability disclosed, not hidden.** fetchloom flushes each file before it takes its name in the cache; curl, pooch and rsync flush nothing, and flushing costs time, most with many small files. So two control arms, `curl+sync` and `rsync+fsync`, add a flush to a tool already measured. They show the cost and are never a rival (`CONTROLS` in `fixtures.py`).
@@ -88,7 +86,14 @@ python3 bench/ab.py "$FL_BENCH_ROOT/results/ab"
 
 ## The island check
 
-Pinning CPUs doesn't isolate the shared cache, memory bandwidth or disk. `island.py check` runs A/A rounds (the build against itself) quietly, then again with a release build compiling on disjoint cores. It judges each case against a noise file, an earlier quiet A/A run, and accepts the island only if the A/A interval stays within 0.97 to 1.03 in both runs; the paired spread is at most twice the noise file's (and never under 1%); the loaded interval is no wider than twice the wider of the quiet and noise-file intervals (and never under 1%); and the median shifts by at most 3%. A separate gate fails the case if the A/A median's bias moves by more than 1% between the runs. If it fails, keep builds off the machine during runs.
+Pinning CPUs doesn't isolate the shared cache, memory bandwidth or disk. `island.py check` runs A/A rounds (the build against itself) quietly, then again with a release build compiling on disjoint cores. It judges each case against a noise file, an earlier quiet A/A run, and accepts the island only if all of these hold:
+
+- the A/A interval stays within 0.97 to 1.03 in both runs;
+- the paired spread is at most twice the noise file's (and never under 1%);
+- the loaded interval is no wider than twice the wider of the quiet and noise-file intervals (and never under 1%);
+- the median shifts by at most 3%.
+
+A separate gate fails the case if the A/A median's bias moves by more than 1% between the runs. If it fails, keep builds off the machine during runs.
 
 ## Adding a client
 
@@ -96,7 +101,7 @@ Add one class in `bench/tools.py`, register it in `CLASSES`, and implement `vers
 
 ## What the lab changes on the machine
 
-The lab shares a machine, so it keeps host-wide changes small. It mounts two loop images under `FL_BENCH_ROOT/fs`, makes the namespace `flb-srv` with a veth pair, shapes the link and starts nginx inside, and runs write `/proc/sys/vm/drop_caches`. `run.py` and `offline.py` run in a mount namespace whose `/etc/hosts` also names `lab.flb` and `store.flb`, with any name cache such as nscd out of reach so every client reads that file; the machine's own file is never written. On btrfs, setup turns off copy-on-write for `FL_BENCH_ROOT`, so the images skip the copies and compression. The lab's CA never enters the system store: setup writes a bundle and every command reads it through its own setting (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `--ca-certificate` for aria2c and so on). SIGTERM counts as Ctrl-C, and however a run ends, the link goes back to `lan` and the work folders go.
+The lab shares a machine, so it keeps host-wide changes small. It mounts two loop images under `FL_BENCH_ROOT/fs`, makes the namespace `flb-srv` with a veth pair, shapes the link and starts nginx inside. Runs also write `/proc/sys/vm/drop_caches`. `run.py` and `offline.py` run in a mount namespace whose `/etc/hosts` also names `lab.flb` and `store.flb`, with any name cache such as nscd out of reach so every client reads that file; the machine's own file is never written. On btrfs, setup turns off copy-on-write for `FL_BENCH_ROOT`, so the images skip the copies and compression. The lab's CA never enters the system store: setup writes a bundle and every command reads it through its own setting (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `--ca-certificate` for aria2c and so on). SIGTERM counts as Ctrl-C, and however a run ends, the link goes back to `lan` and the work folders go.
 
 `python3 bench/lab.py teardown` undoes setup step by step, then deletes `FL_BENCH_ROOT`, **results included**, so copy wanted results first. If a step fails, the folder and its logs stay and teardown exits 1, so you can run it again.
 
