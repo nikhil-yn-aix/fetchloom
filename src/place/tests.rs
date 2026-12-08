@@ -1588,7 +1588,8 @@ fn a_link_refused_to_another_users_file_says_why_it_copied() {
     }
     for (theirs, why) in [(false, None), (true, Some(Unlinked::OthersFiles))] {
         let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
-        placer.link_refusal = Some(|| io::Error::from_raw_os_error(1));
+        // by kind, as windows reads code 1, linux's EPERM, as a volume that links nothing
+        placer.link_refusal = Some(|| io::Error::from(io::ErrorKind::PermissionDenied));
         let pretend: fn(&Path) -> bool = if theirs { |_| true } else { |_| false };
         placer.others = pretend;
 
