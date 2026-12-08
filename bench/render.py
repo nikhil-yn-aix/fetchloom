@@ -215,6 +215,22 @@ CONTROL = "fetchloom+control"
 CHART_NAMES = {CONTROL: "fetchloom again", "curl+sync": "curl + flush", "rsync+fsync": "rsync + flush"}
 CONTROL_GATE = (.97, 1.03)
 GATED = ("lan", "home", "local")
+# names that keep their lowercase at the start of a sentence
+TOOL_WORDS = ("fetchloom", "curl", "pooch", "aria2c", "dvc", "datalad", "rsync", "cp", "sha256sum", "zenodo_get", "hf",
+              "aws", "kagglehub")
+
+
+def sentence(text):
+    """text with its first letter capitalized, unless it starts with a tool's lowercase name."""
+    first = re.match(r"\w+", text)
+    if not first or first[0] in TOOL_WORDS:
+        return text
+    return text[:first.start()] + text[first.start()].upper() + text[first.start() + 1:]
+
+
+def shown_name(tool):
+    """a tool as the tables and cards name it: an arm by its plain name, any other tool as it is."""
+    return CHART_NAMES.get(tool, tool)
 # the only cases a claim comes from, each fetchloom against one tool frozen from the pilot before
 # the runs: comparisons sharing a 5% error, bonferroni-adjusted
 HEADLINE = fixtures.HEADLINE
@@ -700,12 +716,10 @@ def draw(charts, cases, services):
 
 # what each tool checks when nothing changed, which differs, so a no-op's times are never a win at
 # equal checking
-NOOP_CHECKS = ("each tool checks something else when nothing changed: fetchloom trusts each file's size and modification "
+NOOP_CHECKS = ("Each tool checks something else when nothing changed: fetchloom trusts each file's size and modification "
                "time, hashing a file whose time is too recent to trust, DVC trusts its own record of each file, datalad "
                "that each file is in its store, curl asks the server with `-z` and then hashes every file with `sha256sum -c`, and "
                "aria2c and pooch hash every file again.")
-# what the resume, link drop and update cases count of a download asked for again
-REFETCH = "server body bytes / dataset size"
 # what each tool flushes to disk before it says done, as strace shows; the rest flush nothing
 FLUSHES = {"fetchloom": "flushes each file before it takes its name in the cache",
            "aria2c": "flushes each file as it finishes, though it writes the file under its final name from the start",
@@ -735,50 +749,82 @@ def rank_name(rank):
     return "smallest" if rank == 1 else f"{ {2: '2nd', 3: '3rd'}.get(rank, f'{rank}th') } smallest"
 
 
-def method(comparators, rounds=10):
-    """how the page measures and judges, with the headline family the frozen comparators make and the
-    rounds its headline cases ran."""
+def how_to_read(comparators, rounds=10, cases=()):
+    """the section that says, once for every case, how the page measures and judges, with the headline
+    family the frozen comparators make, the rounds its headline cases ran, and the notes that hold for
+    every case: what each tool flushes, the in-flight estimate and the bytes a server sent."""
     count = headline_comparisons(comparators)
     rank = ab.sign_rank(rounds, family(comparators))
     reach = ("from the smallest of the ratios to the largest, so a verdict needs every round to agree" if rank == 1
              else f"from the {rank_name(rank)} ratio to the {rank_name(rank).replace('smallest', 'largest')}, so a verdict "
                   f"tolerates {rank - 1} round{'s' * (rank > 2)} on the wrong side")
-    return ("a command-line tool's clock runs from its start to its exit, including interpreter startup, resolution and "
-            "verification. pooch, a library, is timed around its calls inside an interpreter that has already imported it, with "
-            "the import beside it. warmups are excluded. the server's log gives each run's connections and the most requests it "
-            "had in flight to one host, HTTP/2 streams included: a request counts from its arrival until it was logged, and for "
-            "at least a round trip, since a client sends its next request on a slot only after the last answer reaches it; a run "
-            "past the budget is counted beside the tool, not failed. tables use successful runs only; failures are counted, a run "
-            "past its configured deadline counts as timed out, and a tool with any failed or timed-out run has no chart bar. CPU "
-            "is user plus system time of every process a command started, from the cgroup each run has to itself, so helpers "
-            "and workers count; for pooch it is its calls' own. peak memory is the most anonymous memory those processes held "
-            "at once, read from the cgroup every 20 ms, and largest process is the biggest single process's peak, as GNU time "
-            "reports it. written is what a run wrote to the measured disk, from the cgroup's io.stat after a flush, and disk is "
-            "the free-space change, so a link or reflink counts once. each is the median of a tool's passed runs. bars show "
-            "the median; the thin line on each spans the fastest and slowest run. every tool runs 5 rounds, and each other tool's "
-            "time is set over fetchloom's round by round: the table gives the median of those ratios. an interval is the exact "
-            "distribution-free interval for that median, from the ordered ratios, the sign test's: the k-th smallest to the k-th "
-            "largest, with k the largest rank whose sign-test tail is at most half of 1 minus the level. it covers the true "
-            "median at least at its level when the rounds are independent draws, and with too few pairs for its level there is no "
-            "interval and no verdict, never a narrower one. a row that only describes rests on 5 rounds, which no 95% interval "
-            "fits, so it shows a paired percentile bootstrap spread of its ratios, 20,000 resamples from seed 1729, marked "
-            "spread: it shows the rounds' scatter and claims no coverage. "
-            f"in the {len(HEADLINE)} headline cases, s1 and s2r at home, s1, s2r and s14 on the poor link, s5 on the local network, "
-            f"and s7, s10 and s12 at home, fetchloom, its control and each comparator frozen from the pilot run {rounds - 5} rounds more, "
-            f"so each verdict rests on {rounds} pairs, a number the pilot's projection decided once, before any main-run result, "
-            "and no round is added after one. a case freezes the pilot's fastest other tool that passed every run within the budget, "
-            "and the next fastest too when its time was within 5% of it; a flush control is never frozen. "
-            f"a frozen comparator's interval in a headline case is {percent_text(family(comparators))}, marked in its row: the "
-            f"{count} comparisons split a 5% error by bonferroni, so when the rounds are independent the chance that any of these "
-            f"intervals misses its true median is at most 5%. with {rounds} pairs it runs {reach}. "
-            f"the control arm's interval is 95%, from its {rounds} pairs, and the "
-            "other tools in a headline case run 5 rounds and describe. only a frozen comparator's row in a headline case gets a verdict: fetchloom "
-            "faster when the interval's lower end is above 1.05, the other tool faster when its upper end is below 0.95, even "
-            "when the whole interval sits inside 0.95 to 1.05, and inconclusive otherwise. every other row describes and claims "
-            "nothing. the control arm, fetchloom run again, is never a rival: on every link without loss its 95% interval must "
-            "sit inside 0.97 to 1.03, or fetchloom's runs varied too much against each other, from the machine or from its own waits on the disk, and the case has no verdict; on the poor link its width is the "
-            "network's own. a case where fetchloom failed a run has no verdict. `hero-*` cards repeat the headline verdicts that "
-            "are not inconclusive, for the README.\n")
+    floored = any(entry.get("in_flight_floor_ms") and entry.get("requests") for case in cases for entry in case["summaries"].values())
+    written = [tool for case in cases if case["scenario"] not in UNWRITTEN for tool in case["summaries"]]
+    bullets = [
+        "Each row is one tool in one case. Every figure is the median of the tool's passed runs, and warmups are left out. "
+        "Failed is the failed runs out of all runs. A run past its deadline counts as timed out.",
+        "Median and range are wall time. A command-line tool's clock runs from its start to its exit, including interpreter "
+        "startup, resolution and verification.",
+        "pooch is a library, so it's timed around its calls inside an interpreter that has already imported it, as a notebook "
+        "makes them, and its CPU is its calls' own. Each case gives its import time and its whole process's time.",
+        "CPU is user plus system time of every process a command started, from the cgroup each run has to itself, so helpers "
+        "and workers count.",
+        "Peak memory is the most anonymous memory those processes held at once, read from the cgroup every 20 ms. Largest "
+        "process is the biggest single process's peak, as GNU time reports it.",
+        "Written is what a run wrote to the measured disk, from the cgroup's io.stat after a flush. Disk use is the change in "
+        "free space, so a link or reflink counts once.",
+        "Requests, connections and most at once come from the server's log. Most at once is the most requests a run had in "
+        "flight to one host, HTTP/2 streams included. A run over the politeness budget is counted beside the tool, not failed.",
+        "Most at once is an estimate on every link. The lab's nginx can't see a request still outstanding at the client, before "
+        "it arrives or once its answer has left. So each request counts from its arrival until nginx logged it, and for at "
+        "least the link's round trip, since a client sends its next request on a slot only after the last answer reaches it.",
+    ]
+    if floored:
+        bullets.append("On a link with no round trip to wait for, a request counts only while nginx served it, less a floor for its "
+                       "log's millisecond clock. A request answered within the floor isn't counted, so a tool over the budget "
+                       "by such short requests can go unflagged. Each case on such a link gives its floor.")
+    if any(case["scenario"] in fixtures.REFETCHED for case in cases):
+        bullets.append("Bytes served / dataset counts the body bytes of the server's whole and partial answers for the "
+                       "dataset's files, over the dataset's size, so it says what a tool asked for again. The server can't "
+                       "see packets the network sent twice.")
+    bullets += [
+        "On the cards, each bar is a tool's median and the thin line on it spans the fastest and slowest run. A tool with any "
+        "failed or timed-out run has no bar.",
+        "Every tool runs 5 rounds. Vs fetchloom is the tool's time over fetchloom's in the same round: the median of those "
+        "ratios, then its interval in parentheses. A tool with a failed run shows failed n of m instead.",
+        "The interval is the sign test's exact, distribution-free interval for that median, from the ordered ratios: the k-th "
+        "smallest to the k-th largest, with k the largest rank whose sign-test tail is at most half of 1 minus the level. It "
+        "covers the true median at least at its level when the rounds are independent draws. With too few pairs for its "
+        "level there's no interval and no verdict, never a narrower one.",
+        f"A frozen comparator's row carries a {percent_text(family(comparators))} interval. The {count} comparisons split a "
+        "5% error by Bonferroni, so when the rounds are independent the chance that any of these intervals misses its true "
+        f"median is at most 5%. With {rounds} pairs it runs {reach}.",
+        f"The fetchloom again row carries a 95% interval, from its {rounds} pairs.",
+        "Every other row is described only. It rests on 5 rounds, which no 95% interval fits, so it carries a paired "
+        "percentile bootstrap spread of its ratios, 20,000 resamples from seed 1729. The spread shows the rounds' scatter and "
+        "claims no coverage.",
+        f"Only the {len(HEADLINE)} headline cases can make a claim: s1 and s2r at home, s1, s2r and s14 on the poor link, s5 "
+        "on the local network, and s7, s10 and s12 at home. In them, fetchloom, fetchloom again and each frozen comparator "
+        f"run {rounds - 5} rounds more, so each verdict rests on {rounds} pairs. The pilot's projection decided that number "
+        "once, before any main-run result, and no round is added after one. The other tools there run 5 rounds and are "
+        "described only.",
+        "A case freezes the pilot's fastest other tool that passed every run within the budget, and the next fastest too "
+        "when its time was within 5% of it. A flush control is never frozen.",
+        "Only a frozen comparator's row in a headline case gets a verdict: fetchloom faster when the interval's lower end is "
+        "above 1.05, the other tool faster when its upper end is below 0.95, even when the whole interval sits inside 0.95 to "
+        "1.05, and inconclusive otherwise. Every other row is described only and claims nothing.",
+        "fetchloom again is the control arm: the same fetchloom, run again. It's never a rival, and nor is a fetchloom variant. "
+        "On every link without loss, its 95% interval must sit inside 0.97 to 1.03. Otherwise fetchloom's runs "
+        "varied too much against each other, from the machine or from its own waits on the disk, and the case has no "
+        "verdict. On the poor link its width is the network's own.",
+        "Withheld means the whole case has no verdict, and the line under its table says why. A case where fetchloom failed "
+        "a run has no verdict either.",
+    ]
+    if written:
+        bullets.append(flushing(written))
+    bullets.append("The `hero-*` cards repeat the headline verdicts that aren't inconclusive. The [speed page](../../user/speed.md) "
+                   "uses them.")
+    return ["## How to read the tables\n", *(f"- {bullet}" for bullet in bullets), ""]
 
 
 def page(rows, metas, cases, services):
@@ -786,28 +832,28 @@ def page(rows, metas, cases, services):
     the notes each run left."""
     lines = ["# Benchmarks\n", "Measurements from the recorded commands and checked outputs. The conditions say which binary and machines they ran on.\n", "## Conditions\n"]
     if any(meta.get("quick") for meta in metas):
-        lines.append("these are smoke-test sizes and rounds, not full benchmark results.\n")
+        lines.append("These are smoke-test sizes and rounds, not full benchmark results.\n")
     lines += machines(metas)
     lines += networks(metas)
-    lab_metas = [meta for meta in metas if meta.get("kind") == "lab"]
-    lines.append(method(frozen(lab_metas), headline_rounds(lab_metas)))
     warmup_failures = sum(bool(row.get("warmup")) and row.get("status") == "failed" for row in rows)
     if warmup_failures:
         lines.append(f"{warmup_failures} warmup commands failed; their records remain in runs.jsonl.\n")
+    lab_metas = [meta for meta in metas if meta.get("kind") == "lab"]
+    lines += how_to_read(frozen(lab_metas), headline_rounds(lab_metas), cases)
     for case in cases:
         lines += case_section(case)
     lines += capabilities(rows)
     if any(row.get("kind") == "live" for row in rows):
         lines += ["## Live services, over the internet\n",
-                  "absolute times depend on the connection, so only the paired ratios are compared.\n",
-                  "each service's own tool runs beside fetchloom in every round, in alternating order (ABBA), so a service's "
-                  "slow minute meets both alike, and its time over fetchloom's pairs the rounds. the ratios hold for that "
-                  "run alone, so they get no verdict and confirm none of the lab's. file comparisons retain layout and "
-                  "content differences, and a content difference fails the run.\n",
-                  "dataverse's full dataset is not in the real run: it holds a tabular file that dataverse ingested, which "
+                  "Absolute times depend on the connection, so only the paired ratios are compared.\n",
+                  "Each service's own tool runs beside fetchloom in every round, in alternating order (ABBA), so a service's "
+                  "slow minute meets both alike, and its time over fetchloom's pairs the rounds. Vs fetchloom carries a 95% "
+                  "interval. The ratios hold for that run alone, so they get no verdict and confirm none of the lab's. File "
+                  "comparisons retain layout and content differences, and a content difference fails the run.\n",
+                  "Dataverse's full dataset isn't in the real run: it holds a tabular file that Dataverse ingested, which "
                   "fetchloom takes as the original TSV and datahugger as the ingested TAB, so no pair of runs could pass the shared "
-                  "check. figshare is not in it either: the live budget of 1.3 hours has room for four services at 20 minutes "
-                  "each, and the figshare article would be a fifth.\n"]
+                  "check. The figshare article isn't in it either: the live budget of 1.3 hours has room for four services at 20 "
+                  "minutes each, and it would be a fifth.\n"]
     for service, measured in services.items():
         lines += live_section(service, measured)
     lines += notes(rows)
@@ -818,18 +864,17 @@ def page(rows, metas, cases, services):
 
 # what an offline check's row says, in the table
 VERDICTS = {"passed": "pass", "failed": "fail"}
-OFFLINE_NOTE = ("each check ran with the network and name lookups shut: the command ran in a network namespace that holds only "
-                "loopback and a mount namespace that hides the resolver's file and sockets. before the checks, a public name had to "
+OFFLINE_NOTE = ("Each check ran with the network and name lookups shut: the command ran in a network namespace that holds only "
+                "loopback and a mount namespace that hides the resolver's file and sockets. Before the checks, a public name had to "
                 "fail at the resolver and the lab server, found by its hosts entry, at the connection inside it, while the lab "
-                "server answered outside it. they are "
-                "checks that pass or fail, not speeds. n/a means the tool keeps no cache to restore from, or that only fetchloom is "
-                "checked.\n")
-OFFLINE_CHECKS = ("- warm cache restore: a second project is restored from what the first one's run left, with fetchloom's "
+                "server answered outside it. They're checks that pass or fail, not speeds. A cell reads n/a when the tool keeps "
+                "no cache to restore from, or when only fetchloom is checked.\n")
+OFFLINE_CHECKS = ("- Warm cache restore: a second project is restored from what the first one's run left, with fetchloom's "
                   "`sync --offline`, DVC's `checkout`, pooch's `retrieve` from its cache and datalad's `get` from a clone of the "
                   "first project; curl and aria2c keep no cache.",
-                  "- folder mirror restore: a teammate with an empty cache runs fetchloom's `sync --locked --mirror` on the folder "
+                  "- Folder mirror restore: a teammate with an empty cache runs fetchloom's `sync --locked --mirror` on the folder "
                   "the first teammate pushed to, as in s11.",
-                  "- missing pin: fetchloom's `--offline sync` of a project with a dataset that data.lock does not pin must fail "
+                  "- Missing pin: fetchloom's `--offline sync` of a project with a dataset that data.lock does not pin must fail "
                   "with exit 20, saying it needs a new entry in data.lock.\n")
 
 
@@ -846,7 +891,7 @@ def capabilities(rows):
     for tool in dict.fromkeys(row["tool"] for row in checks):
         cells = [VERDICTS.get((found.get((tool, name)) or {}).get("status"), "n/a") for name in names]
         lines.append(f"| {tool} | {' | '.join(cells)} |")
-    lines += [f"- {row['check']}, {row['tool']}: {'; '.join(row['reasons'])}" for row in checks if row["status"] == "failed"]
+    lines += [f"- {sentence(row['check'])}, {row['tool']}: {'; '.join(row['reasons'])}" for row in checks if row["status"] == "failed"]
     return lines + [""]
 
 
@@ -855,7 +900,7 @@ def networks(metas):
     shaping = network_profiles(metas)
     if not shaping:
         return []
-    lines = ["| profile | stands for | round-trip delay | loss per direction | server egress | queue at the server |",
+    lines = ["| profile | stands for | round trip | loss each way | server rate | queue at the server |",
              "|---|---|---:|---:|---:|---:|"]
     # this machine's own disk is no network
     for name in sorted((name for name in shaping if name != "local"), key=link_order):
@@ -900,6 +945,21 @@ def shown_version(version):
     return " ".join(word for word in str(version).split() if not re.search(r"<(kernel|host|user|model|machine-id)>", word))
 
 
+def version_only(version):
+    """a tool's version alone, such as 8.18.0 from curl's whole build line, or the line as it is when it
+    holds no version number."""
+    shown = shown_version(version)
+    found = next((match for word in re.split(r"[\s/]+", shown) if (match := re.match(r"v?(\d+(?:\.\d+)+\S*)", word))), None)
+    return found[1] if found else shown
+
+
+def versions_line(versions):
+    """each tool's name and version, leaving out an arm, such as curl+sync, whose tool shows the same version."""
+    shown = {name: version_only(version) for name, version in versions.items()}
+    kept = [name for name in shown if not ("+" in name and shown.get(name.split("+")[0]) == shown[name])]
+    return "- versions: " + "; ".join(f"{name} `{shown[name]}`" for name in kept)
+
+
 def machines(metas):
     """each whole run's machine, versions and cases as list lines; chunks of one share a
     machine and versions, which are shown once."""
@@ -908,7 +968,7 @@ def machines(metas):
     for meta in metas:
         setting = [f"- seed: `{meta.get('seed', 'unknown')}`",
                    f"- fetchloom: `{meta.get('tool_versions', {}).get('fetchloom', 'unknown')}`; repository: `{meta.get('repo_head', 'unknown')}`",
-                   "- versions: " + "; ".join(f"{name} `{shown_version(version)}`" for name, version in meta.get("tool_versions", {}).items())]
+                   versions_line(meta.get("tool_versions", {}))]
         if meta.get("disks"):
             setting.append(disk_line(meta["disks"]))
         # an unpinned run has every cpu, whose count would name the machine; runs before `pinned` was kept were
@@ -933,92 +993,83 @@ def machines(metas):
 
 
 def case_section(case):
-    """a lab case's heading, story, table of every tool and its card."""
+    """a lab case's heading, story, table of every tool, what holds for this case alone and its card."""
     summaries = case["summaries"]
     title = TITLES[case["scenario"]]
     # in a headline case fetchloom, its control and the frozen rival run more rounds than the rest
     rounds = " or ".join(str(count) for count in sorted({item["rounds"] for item in summaries.values()}))
     judged = case["judged"]
-    # a case no tool asked the server anything in has no requests in flight to estimate
-    asked = any(item.get("requests") for item in summaries.values())
     floor = max((item.get("in_flight_floor_ms") or 0 for item in summaries.values() if item.get("requests")), default=0)
     lines = [f"## {case['scenario']}: {title[0].upper()}{title[1:]}, {link_in_words(case['profile'])} ({case['filesystem']})\n",
-             f"{case['link']}: {story(case['scenario'], case['count'], case['file_size'])}, median of {rounds} runs.\n",
-             f"| tool | median | min to max | time over fetchloom's, 95% interval unless marked, or bootstrap spread | verdict | CPU | peak memory | largest process | written | disk | requests | connections | most in flight to a host{', estimated' if asked else ''} | failures |",
+             sentence(f"{case['link']}: {story(case['scenario'], case['count'], case['file_size'])}, median of {rounds} runs.\n"),
+             "| tool | median | range | vs fetchloom | verdict | CPU | peak memory | largest process | written | disk use | requests | connections | most at once | failed |",
              "|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for tool, entry in sorted(summaries.items(), key=lambda item: item[1]["median"] or float("inf")):
-        lines.append(f"| {tool} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(tool, judged)} | {verdict_cell(tool, judged)} | {duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['largest'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} | {value_or_na(entry['requests'])} | {value_or_na(entry['connections'])} | {in_flight_text(entry)} | {failure_text(entry)} |")
-    lines += verdict_lines(case)
-    if case["scenario"] not in UNWRITTEN:
-        lines.append(flushing(summaries))
-    if case["scenario"] == "s5":
-        lines.append(reuse_note(summaries, case["runs"].get(ab.BASE, [])))
-    if asked:
-        lines.append("\nthe most in flight is an estimate on every link: nginx cannot see a request still outstanding at the "
-                     "client, before it arrives or once its answer has left, so each request counts from its arrival until "
-                     "nginx logged it, and for at least the link's round trip.")
+        lines.append(f"| {shown_name(tool)} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(tool, judged)} | {verdict_cell(tool, judged)} | {duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['largest'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} | {value_or_na(entry['requests'])} | {value_or_na(entry['connections'])} | {in_flight_text(entry)} | {failure_text(entry)} |")
+    lines.append("")
+    notes = verdict_lines(case)
     if floor:
-        lines.append(f"on this link the estimate has a floor of {floor} ms: with no round trip to wait "
-                     f"for, a request counts only while nginx served it, less {floor} ms for its log's millisecond clock, so "
-                     f"a request answered within {floor} ms is not counted, and a tool over the budget by such short "
-                     "requests can go unflagged.")
-    if case["scenario"] == fixtures.NOOP:
-        lines.append(f"\n{NOOP_CHECKS}")
+        notes.append(f"On this link the in-flight estimate has a floor of {floor} ms.")
     for tool, entry in summaries.items():
         if entry.get("clock") == WARM_CALL:
-            lines.append(f"\n{tool}'s times are its calls inside a warm interpreter, as a notebook makes them, and its CPU is "
-                         f"theirs: importing it took {duration(entry['import_seconds'])} more, and its whole process "
+            notes.append(f"Importing {tool} took {duration(entry['import_seconds'])} more, and its whole process took "
                          f"{duration(entry['process'])}.")
+    if case["scenario"] == "s5":
+        notes.append(reuse_note(summaries, case["runs"].get(ab.BASE, [])))
+    if case["scenario"] == fixtures.NOOP:
+        notes.append(NOOP_CHECKS)
+    lines += [f"{note}\n" for note in notes if note]
     if case["scenario"] == "s10":
         unbroken = case.get("unbroken", {})
-        lines += ["", f"| tool | with the drop | unbroken, s1 on this link | added | idle once the link was back | {REFETCH} |",
+        lines += ["| tool | with the drop | unbroken (s1) | added | idle after the link came back | bytes served / dataset |",
                   "|---|---:|---:|---:|---:|---:|"]
         for tool, entry in summaries.items():
             plain = unbroken.get(tool, {}).get("median")
             added = f"{entry['median'] - plain:+.2f} s" if entry["median"] is not None and plain is not None else "n/a"
             value = entry["body_bytes_ratio"]
-            lines.append(f"| {tool} | {duration(entry['median'])} | {duration(plain)} | {added} | {duration(median_idle(case['runs'].get(tool, [])))} | "
+            lines.append(f"| {shown_name(tool)} | {duration(entry['median'])} | {duration(plain)} | {added} | {duration(median_idle(case['runs'].get(tool, [])))} | "
                          f"{f'{value:.3f}x' if value is not None else 'n/a'} |")
-        lines.append("\nthe link drops at 10 s for 10 s, both ways, and nothing is stopped: new packets are lost while those "
-                     "already queued still arrive. the unbroken time is the same tool's median in s1, the same file on the same link. "
-                     "idle is how long after the link came back the client went on to receive another 64 KiB, the median of passed runs.\n")
+        lines.append("\nThe link drops at 10 s for 10 s, both ways, and nothing is stopped: new packets are lost while those "
+                     "already queued still arrive. The unbroken time is the same tool's median in s1, the same file on the same link. "
+                     "Idle after the link came back is how long after that the client went on to receive another 64 KiB, the "
+                     "median of passed runs.\n")
     if case["scenario"] == "s11":
         lines += push_table(case)
     if case["scenario"] == "s13":
-        lines.append("\neach tool runs its documented check of every file: fetchloom `fetchloom status --verify`, sha256sum "
+        lines.append("Each tool runs its documented check of every file: fetchloom `fetchloom status --verify`, sha256sum "
                      "`sha256sum -c` over the files curl downloaded, pooch its `retrieve` of each file, which hashes the copy it "
                      "has against its known hash, and datalad `git annex fsck`. aria2c's `--check-integrity` asks the server for "
-                     "each file before it checks it, so it is not a local integrity check, and DVC has no command that hashes every "
+                     "each file before it checks it, so it isn't a local integrity check, and DVC has no command that hashes every "
                      "file again; neither is here.\n")
     if case["scenario"] in (*fixtures.RESUMED, *fixtures.NEXT):
-        lines += ["", f"| tool | {REFETCH} |", "|---|---:|"]
+        lines += ["| tool | bytes served / dataset |", "|---|---:|"]
         for tool, entry in summaries.items():
             value = entry["body_bytes_ratio"]
-            lines.append(f"| {tool} | {value:.3f}x |" if value is not None else f"| {tool} | n/a |")
+            lines.append(f"| {shown_name(tool)} | {value:.3f}x |" if value is not None else f"| {shown_name(tool)} | n/a |")
+        lines.append("")
     if case["scenario"] in fixtures.RESUMED:
-        lines.append("\nwall time is the second attempt. CPU adds both attempts, peak memory is the larger of the two and bytes cover both, written ones included.")
+        lines.append("Wall time is the second attempt. CPU adds both attempts, peak memory is the larger of the two and bytes "
+                     "cover both, written ones included.\n")
     if case["scenario"] == "s7":
-        lines.append("the interruption is at 10 s, with a 5 s kill grace period.\n")
+        lines.append("The interruption is at 10 s, with a 5 s kill grace period.\n")
     if case["scenario"] == "s14":
-        lines.append("the first attempt's process group gets SIGKILL, with no grace period, once the client's end of the link "
-                     "has received about half the file, the same for every tool. the count includes handshakes, headers and "
+        lines.append("The first attempt's process group gets SIGKILL, with no grace period, once the client's end of the link "
+                     "has received about half the file, the same for every tool. The count includes handshakes, headers and "
                      "retransmissions, so the file bytes behind it are somewhat fewer, and each row keeps the count at the kill. "
-                     "nginx logs a request only when it ends, and each tool keeps its partial file somewhere else, so neither "
-                     "could be the trigger. a round counts only if the first attempt's wait status says SIGKILL and the server "
-                     "log shows file bytes served to it. the same command then runs again: curl with `-C -`, aria2c from its control file, and "
-                     "fetchloom, pooch, DVC and datalad as they are. the killed answer counts as far as nginx wrote it, a little "
-                     "more than the client received, so a tool that asked for nothing again reads slightly above 1.\n")
+                     "Neither the server's log nor the partial file could be the trigger: nginx logs a request only when it "
+                     "ends, and each tool keeps its partial file somewhere else. A round counts only if the first attempt's "
+                     "wait status says SIGKILL and the server log shows file bytes served to it. The same command then runs "
+                     "again: curl with `-C -`, aria2c from its control file, and fetchloom, pooch, DVC and datalad as they are. "
+                     "The killed answer counts as far as nginx wrote it, a little more than the client received, so a tool "
+                     "that asked for nothing again reads slightly above 1.\n")
         lines.append(resume_note(case["runs"].get("aria2c", [])))
     if case["scenario"] == "s12":
-        lines.append("\neach tool updates its own documented way: fetchloom and DVC sync and pull after a git pull brings the new "
+        lines.append("Each tool updates its own documented way: fetchloom and DVC sync and pull after a git pull brings the new "
                      "data.lock or data.dvc, datalad gets after `datalad update`, pooch retrieves each file by its new hash, "
                      "aria2c checks each file it has with `--check-integrity` and curl runs `sha256sum -c` over the files it has "
-                     "against the new list, then fetches only the files that are missing or wrong and checks those. the dataset is "
+                     "against the new list, then fetches only the files that are missing or wrong and checks those. The dataset is "
                      "the new version, so a tool that fetches only what changed asks for about 0.1 of it.\n")
-    if case["scenario"] in fixtures.REFETCHED:
-        lines.append(f"{REFETCH} counts the body bytes of the server's whole and partial answers for the dataset's files, so it says what a "
-                     "tool asked for again; the server cannot see packets the network sent twice.\n")
-    return lines + ["", card_picture(card_name(case), title)]
+    return lines + [card_picture(card_name(case), title)]
 
 
 def resume_note(rows):
@@ -1045,15 +1096,15 @@ def reuse_note(tools, own=()):
     """where s5's tools take the second project's files from, with how fetchloom placed them and what
     cp's copy is, on ext4 and on xfs."""
     local = [f"{tool} {LOCAL[tool]}" for tool in LOCAL if tool in tools]
-    lines = []
+    said = []
     if local:
-        lines.append("these reuse local files: " + "; ".join(local))
+        said.append("These reuse local files: " + "; ".join(local) + ".")
     if "cp" in tools:
-        lines.append("on ext4 cp copies independent bytes while fetchloom may hardlink, so disk used and a later write differ by "
-                     "design; on xfs, where reflinks work, both may clone")
+        said.append("On ext4 cp copies independent bytes while fetchloom may hardlink, so disk use and a later write differ by "
+                    "design. On xfs, where reflinks work, both may clone.")
     if placed_by(own):
-        lines.append(f"fetchloom's state file records its placement: {placed_by(own)}")
-    return "\n" + ". ".join(lines) + "." if lines else ""
+        said.append(f"fetchloom's state file records its placement: {placed_by(own)}.")
+    return " ".join(said)
 
 
 def flush_policy(tool):
@@ -1062,18 +1113,17 @@ def flush_policy(tool):
 
 
 def flushing(tools):
-    """what each of these tools flushed to disk before it said done, and what flushing costs."""
+    """what each of these tools flushes to disk before it says done, and what flushing costs."""
     names = list(dict.fromkeys("fetchloom" if tool.startswith("fetchloom") else tool for tool in tools))
-    clauses = [f"{name} {FLUSHES[name]}" for name in FLUSHES if name in names]
+    clauses = [f"{shown_name(name)} {FLUSHES[name]}" for name in FLUSHES if name in names]
     for group, one, many in (([name for name in RECORDS if name in names], "flushes only its own records",
                                "flush only their own records"),
                              (sorted(name for name in names if name not in FLUSHES and name not in RECORDS),
                               "flushes nothing", "flush nothing")):
         if group:
-            listed = group[0] if len(group) == 1 else f"{', '.join(group[:-1])} and {group[-1]}"
-            clauses.append(f"{listed} {one if len(group) == 1 else many}")
-    return (f"\nwhat each tool flushed to disk before it said done: {'; '.join(clauses)}. flushing costs time, most where many "
-            "small files are written; no case here cuts the power.")
+            clauses.append(f"{listed(group)} {one if len(group) == 1 else many}")
+    return (f"What each tool flushes to disk before it says done: {'; '.join(clauses)}. Flushing costs time, most where many "
+            "small files are written, and no case here cuts the power.")
 
 
 def median_idle(rows):
@@ -1090,7 +1140,7 @@ def push_table(case):
     runs = case["runs"]
     pushed = {tool: {row["round"]: dict(row.get("push") or {}, status=row.get("status") if row.get("push") else "failed")
                      for row in rows if isinstance(row.get("round"), int)} for tool, rows in runs.items()}
-    lines = ["", "| tool | push, median | min to max | time over fetchloom's, bootstrap spread | CPU | peak memory | written | disk |",
+    lines = ["| tool | push median | range | vs fetchloom | CPU | peak memory | written | disk use |",
              "|---|---:|---|---:|---:|---:|---:|---:|"]
     for tool, rounds in pushed.items():
         entry = summarize(list(rounds.values()))
@@ -1098,20 +1148,21 @@ def push_table(case):
         if tool != ab.BASE:
             comparison = described(ab.paired(pushed.get(ab.BASE, {}), rounds, seed=f"{SEED}/{case['filesystem']}/{case['profile']}/s11-push/{tool}"))
             ratio = ratio_cell(tool, dict(comparisons={tool: dict(comparison, failed=entry["failures"], rounds=entry["rounds"])}))
-        lines.append(f"| {tool} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio} | "
+        lines.append(f"| {shown_name(tool)} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio} | "
                      f"{duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} |")
-    lines.append("\nthe push copies the first teammate's files into the shared folder, fetchloom into a folder mirror, DVC to a "
-                 "local remote, datalad to a sibling and rsync as plain files. the get then fills the second teammate's project "
+    lines.append("\nThe push copies the first teammate's files into the shared folder, fetchloom into a folder mirror, DVC to a "
+                 "local remote, datalad to a sibling and rsync as plain files. The get then fills the second teammate's project "
                  "from that folder: fetchloom syncs with it as a mirror, DVC pulls from the remote, datalad gets from the sibling "
-                 "it cloned and rsync copies the files back. the lab's server answers neither, and the page cache is dropped "
-                 "before each.\n")
+                 "it cloned and rsync copies the files back. The lab's server answers neither, and the page cache is dropped "
+                 "before each. Each push is described only, so its vs fetchloom is a bootstrap spread.\n")
     return lines
 
 
 def ratio_cell(tool, judged):
-    """a tool's time over fetchloom's in the table: the median ratio and its interval. a row that only
-    describes shows the bootstrap spread of its ratios instead. a tool with a failed run shows failed n of
-    m, and fetchloom itself shows nothing."""
+    """a tool's time over fetchloom's in the table: the median ratio and its interval, such as 1.12 (1.06 to
+    1.13). a row that only describes shows the bootstrap spread of its ratios instead, and the reading
+    section says which a row carries. a tool with a failed run shows failed n of m, and fetchloom itself
+    shows nothing."""
     comparison = judged["comparisons"].get(tool)
     if comparison is None:
         return ""
@@ -1120,29 +1171,31 @@ def ratio_cell(tool, judged):
     if comparison["median_ratio"] is None:
         return "n/a"
     interval = comparison["interval"]
-    shown_interval = f" [{interval[0]:.2f}, {interval[1]:.2f}]" if interval and None not in interval else ""
-    marked = f" at {percent_text(comparison['level'])}" if shown_interval and comparison.get("level", .95) != .95 else ""
-    if shown_interval and comparison.get("described"):
-        marked = " spread"
-    return f"{comparison['median_ratio']:.2f}{shown_interval}{marked}"
+    shown_interval = f" ({interval_text(comparison)})" if interval and None not in interval else ""
+    return f"{comparison['median_ratio']:.2f}{shown_interval}"
 
 
 def verdict_cell(tool, judged):
     """what a tool's interval says against fetchloom, in the table's verdict column: the verdict, or
     why there is none, for a headline case's frozen comparators alone; withheld when the whole case
-    has no verdict, as the line under the table says why; descriptive for every other tool."""
+    has no verdict, as the line under the table says why; described only for every other tool."""
     comparison = judged["comparisons"].get(tool)
     if comparison is None or comparison["failed"]:
         return ""
     if tool == CONTROL:
-        return "control arm, never a rival"
+        return "fetchloom again"
     if tool.startswith(ab.BASE + "+"):
-        return "fetchloom variant, never a rival"
+        return "fetchloom variant"
     if judged["withheld"]:
         return "withheld"
     if judged["headline"] and tool in judged["comparators"]:
         return comparison["word"] or comparison["unmet"]
-    return "descriptive"
+    return "described only"
+
+
+def listed(names):
+    """names as a list in words, such as curl, aria2c and pooch."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
 def verdict_lines(case):
@@ -1152,12 +1205,15 @@ def verdict_lines(case):
     judged = case["judged"]
     rivals = judged["rivals"]
     if judged["withheld"] or not rivals:
-        lines = [f"\nno verdict: {judged['reason']}."]
+        lines = [f"No verdict: {judged['reason']}."]
+        frozen_here = judged["comparators"]
+        if judged["withheld"] and frozen_here:
+            lines[0] += (f" {listed(frozen_here)} {'was the frozen comparator' if len(frozen_here) == 1 else 'were the frozen comparators'}.")
     else:
         lines = []
         for rival, reason in rivals.items():
             if reason is not None:
-                lines.append(f"\nno verdict: {reason}.")
+                lines.append(f"No verdict: {reason}.")
                 continue
             comparison = judged["comparisons"][rival]
             chosen = ("the fastest other tool that passed every run" if not judged["headline"]
@@ -1165,12 +1221,12 @@ def verdict_lines(case):
             compared = (f"fetchloom {duration(case['summaries'][ab.BASE]['median'])} against {duration(case['summaries'][rival]['median'])} "
                         f"for {rival}, {chosen}; {rival}'s time over fetchloom's is {comparison['median_ratio']:.2f}, "
                         f"{'bootstrap spread' if comparison.get('described') else 'interval'} {interval_text(comparison)}")
-            lines.append(f"\nverdict (headline, {percent_text(comparison['level'])} interval): {compared}: {comparison['word']}." if judged["headline"]
-                         else f"\ndescriptive, no verdict: {compared}.")
+            lines.append(f"Verdict (headline, {percent_text(comparison['level'])} interval): {compared}: {comparison['word']}." if judged["headline"]
+                         else f"Described only, no verdict: {compared}.")
     control = judged["control"]
     if control is not None and control["interval"] is not None:
         noise = "" if case["profile"] in GATED else ", on this lossy link the network's own randomness"
-        lines.append(f"the control arm, fetchloom run again, came to {control['median_ratio']:.2f}, 95% interval {interval_text(control)}{noise}.")
+        lines.append(f"The control arm, fetchloom again, came to {control['median_ratio']:.2f}, 95% interval {interval_text(control)}{noise}.")
     return lines
 
 
@@ -1178,11 +1234,11 @@ def live_section(service, measured):
     """a live service's heading, table of both clients with the other's time over fetchloom's, and
     its card."""
     judged = measured["judged"]
-    lines = [f"### {service}\n", "| tool | median | min to max | time over fetchloom's, 95% interval | paired rounds | CPU | largest process | disk | requests | failures |",
+    lines = [f"### {service}\n", "| tool | median | range | vs fetchloom | paired rounds | CPU | largest process | disk use | requests | failed |",
              "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, entry in measured["summaries"].items():
         pairs = judged["comparisons"].get(name, {}).get("pairs", "")
-        lines.append(f"| {name} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(name, judged)} | {pairs} | {duration(entry['cpu'])} | {byte_size(entry['largest'])} | {byte_size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
+        lines.append(f"| {shown_name(name)} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(name, judged)} | {pairs} | {duration(entry['cpu'])} | {byte_size(entry['largest'])} | {byte_size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
     return lines + ["", card_picture(f"live-{service}", service)]
 
 
