@@ -26,6 +26,17 @@ include = [
     "!/src/test_support.rs",
 ]
 
+# `cargo binstall fetchloom` takes the release's own archive for the machine, never a third party's
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
+
+[package.metadata.binstall.overrides.'cfg(target_os = "windows")']
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [dependencies]
 # decrypt the cookies chromium's browsers keep on linux and macos: AES-128 in CBC mode, with a key
 # derived from the browser's secret. both are already in the tree on linux, under keyring's secret
