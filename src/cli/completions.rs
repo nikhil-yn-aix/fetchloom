@@ -289,9 +289,9 @@ pub(super) fn script(shell: Shell, short: bool) -> Vec<u8> {
     }
 }
 
-/// whether `fl`, the short name the installers and the python package make for fetchloom, runs
-/// `program` here. that holds when the first `fl` on `path` is a link to `program` or the python
-/// package's starter. another program called fl keeps its own completions.
+/// whether `fl`, the short name the installers make for fetchloom, runs `program` here. that holds
+/// when the first `fl` on `path` is a link to `program`, or the starter 0.1.0's python package
+/// made. another program called fl keeps its own completions.
 fn short_name_runs(path: Option<&std::ffi::OsStr>, program: Option<&std::path::Path>) -> bool {
     let (Some(path), Some(program)) = (path, program) else {
         return false;
@@ -685,8 +685,8 @@ mod tests {
         assert_eq!(dataset_names("[datasets.iris\n"), None);
     }
 
-    /// fl is completed only where it runs fetchloom, through a link or the python package's
-    /// starter. someone else's fl, or none, keeps its own completions.
+    /// fl is completed only where it runs fetchloom, through a link or the starter 0.1.0's python
+    /// package made. someone else's fl, or none, keeps its own completions.
     #[cfg(unix)]
     #[test]
     fn fl_is_completed_only_where_it_runs_fetchloom() {
