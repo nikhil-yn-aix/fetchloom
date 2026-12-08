@@ -1,6 +1,6 @@
 Package: fetchloom
 Title: Place Pinned Research Data with 'fetchloom'
-Version: 0.1.0
+Version: 0.1.1
 Authors@R: person("Nikhil", "Y N", email = "nikhilylkn@gmail.com", role = c("aut", "cre"))
 Description: Runs the 'fetchloom' program, which pins the data a project uses
     from published or shared places by SHA-256 and places those exact bytes on

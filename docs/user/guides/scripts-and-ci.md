@@ -74,9 +74,9 @@ The fetchloom action installs fetchloom, runs `fetchloom sync --locked --yes` an
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: nikhil-yn-aix/fetchloom@v0.1.0
+  - uses: nikhil-yn-aix/fetchloom@v0.1.1
     with:
-      version: 0.1.0
+      version: 0.1.1
 ```
 
 Its other inputs are `binary` (a fetchloom already on the runner, used instead of a release, so `version` can stay empty), `project` (the folder, `.` by default), `mirrors` and `cache`; its `cache-hit` output is `true` only when a cache saved under the same `data.lock` came back. After a lock change, the latest earlier cache is restored as a fallback, if one exists, so only changed files download; `cache-hit` stays `false`.

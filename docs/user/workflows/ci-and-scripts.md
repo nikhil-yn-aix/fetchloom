@@ -54,9 +54,9 @@ The action installs fetchloom, runs `sync --locked --yes`, and keeps the cache k
 ```yaml
 steps:
   - uses: actions/checkout@v7
-  - uses: nikhil-yn-aix/fetchloom@v0.1.0
+  - uses: nikhil-yn-aix/fetchloom@v0.1.1
     with:
-      version: 0.1.0
+      version: 0.1.1
   - run: fetchloom status --check
   - run: pytest
 ```

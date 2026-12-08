@@ -111,7 +111,7 @@ Most use no credentials; the few that do skip and say so without them. `live.yml
 4. **Check the draft.** Download every file, check the sums, and check that `release.yml` built each from the tag on a GitHub-hosted runner:
 
     ```sh
-    version=0.1.0
+    version=0.1.1
     gh release download "v$version" --repo nikhil-yn-aix/fetchloom --dir check
     (cd check && sha256sum --check SHA256SUMS)
     for file in check/*; do

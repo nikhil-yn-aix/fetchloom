@@ -32,7 +32,7 @@ curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/i
 The line needs `curl`, which minimal Debian, Ubuntu and Alpine images lack: install it first, as with `sudo apt install curl`. The script picks the build for your machine (Linux or macOS, x86_64 or arm64), downloads it with a file of checksums and compares the archive's SHA-256 with it. It runs the program once to see that it works, and only then moves it into `~/.local/bin`. Its manual page goes in `~/.local/share/man/man1`, where `man fetchloom` finds it. If anything fails, it says so and leaves what you had alone.
 
 ```text
-installed fetchloom 0.1.0 in /home/you/.local/bin
+installed fetchloom 0.1.1 in /home/you/.local/bin
 fl runs fetchloom too
 added /home/you/.local/bin to PATH in ~/.profile ~/.bashrc
 next: open a new terminal and run fetchloom to see the first steps
@@ -76,19 +76,19 @@ Every [release](https://github.com/nikhil-yn-aix/fetchloom/releases/latest) list
 
 | System | File |
 |---|---|
-| Linux, x86_64 or arm64 | `fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz` or `fetchloom-0.1.0-aarch64-unknown-linux-musl.tar.gz` |
-| macOS, Apple Silicon or Intel | `fetchloom-0.1.0-aarch64-apple-darwin.tar.gz` or `fetchloom-0.1.0-x86_64-apple-darwin.tar.gz` |
-| Windows, x86_64 or arm64 | `fetchloom-0.1.0-x86_64-pc-windows-msvc.zip` or `fetchloom-0.1.0-aarch64-pc-windows-msvc.zip` |
-| Debian or Ubuntu, x86_64 or arm64 | `fetchloom_0.1.0_amd64.deb` or `fetchloom_0.1.0_arm64.deb` |
+| Linux, x86_64 or arm64 | `fetchloom-0.1.1-x86_64-unknown-linux-musl.tar.gz` or `fetchloom-0.1.1-aarch64-unknown-linux-musl.tar.gz` |
+| macOS, Apple Silicon or Intel | `fetchloom-0.1.1-aarch64-apple-darwin.tar.gz` or `fetchloom-0.1.1-x86_64-apple-darwin.tar.gz` |
+| Windows, x86_64 or arm64 | `fetchloom-0.1.1-x86_64-pc-windows-msvc.zip` or `fetchloom-0.1.1-aarch64-pc-windows-msvc.zip` |
+| Debian or Ubuntu, x86_64 or arm64 | `fetchloom_0.1.1_amd64.deb` or `fetchloom_0.1.1_arm64.deb` |
 
 Download `SHA256SUMS` into the same folder and check the file there before you use it. `--ignore-missing` skips the release's other files:
 
 ```text
 $ sha256sum --ignore-missing -c SHA256SUMS
-fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz: OK
+fetchloom-0.1.1-x86_64-unknown-linux-musl.tar.gz: OK
 ```
 
-Each archive holds one folder with the `fetchloom` program, its manual page `fetchloom.1` and licenses. Put the program in a folder on your `PATH`. Install a `.deb` with `sudo apt install ./fetchloom_0.1.0_amd64.deb`.
+Each archive holds one folder with the `fetchloom` program, its manual page `fetchloom.1` and licenses. Put the program in a folder on your `PATH`. Install a `.deb` with `sudo apt install ./fetchloom_0.1.1_amd64.deb`.
 
 ## Check that it works
 
@@ -96,7 +96,7 @@ Open a fresh terminal, so it sees the changed `PATH`:
 
 ```text
 $ fetchloom --version
-fetchloom 0.1.0
+fetchloom 0.1.1
 ```
 
 `fl` is a short name for the same program. The one-line installers make it only when nothing else on your machine answers to `fl`, so the docs always write `fetchloom`. apt, the `.deb`, pip, uv and pipx don't make it, so they never hide or replace another `fl`. For the short name there, add `alias fl=fetchloom` to your shell's startup file, such as `~/.bashrc`. On Windows PowerShell `fl` already means `Format-List`; [platforms](../guides/platforms.md#the-short-name) shows a way around it.

@@ -71,7 +71,7 @@ fetchloom has no telemetry and no update check. A request goes out only for work
 - A download goes to the file's host, or to a mirror you named, which is asked by SHA-256 alone.
 - A key goes over HTTPS to its own host only, never after a redirect leaves it.
 - When a pinned file's link and site no longer give it, Software Heritage gets its SHA-256, then the Wayback Machine gets the original link, unless the host is private or a key was used. The Wayback Machine never gets a link with a login or query, or a share link. `fetchloom settings set web_archives false` turns both off.
-- Every request says `fetchloom/0.1.0` in its `User-Agent`.
+- Every request says `fetchloom/0.1.1` in its `User-Agent`.
 
 A path on your machine never leaves it. Your repository shares each dataset's reference, links, file names, sizes and SHA-256.
 
