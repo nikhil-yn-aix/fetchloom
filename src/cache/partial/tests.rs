@@ -676,6 +676,7 @@ fn a_full_disk_keeps_what_reached_the_part_before_its_first_record() {
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         drop(writer);
         let kept = 2 * BUFFER - usize::try_from(RECORD_ROOM).unwrap();
+        told_full(&cache, &error, kept as u64);
         let record = partial.recorded().unwrap();
         assert_eq!(record.received, kept as u64, "{whole}");
         assert_eq!(record.sha256, digest::sha256(&body[..kept]));
@@ -710,8 +711,42 @@ fn a_full_disk_keeps_what_reached_the_part_before_its_first_record() {
             &Bytes::copy_from_slice(&body[2 * BUFFER..]),
         )
         .unwrap_err();
-    drop(writer.failed(error));
+    told_full(&cache, &writer.failed(error), 2 * BUFFER as u64);
     assert_eq!(partial.recorded().unwrap().received, 2 * BUFFER as u64);
+    // a disk full before anything could be kept has nothing to go on from
+    let partial = owned(&cache, "https://example.org/nothing");
+    let mut writer = partial
+        .writer(0, None, Validators::default(), false, false)
+        .unwrap();
+    writer.full_at = Some(1000);
+    let error = writer
+        .write_chunk(0, &Bytes::copy_from_slice(&body[..BUFFER]))
+        .unwrap_err();
+    told_full(&cache, &writer.failed(error), 0);
+}
+
+/// that `error`, from a disk that filled as a download wrote, names the cache's disk and tells
+/// what the download `kept` there, and that the system's own error stays its cause.
+#[cfg(debug_assertions)]
+fn told_full(cache: &Cache, error: &io::Error, kept: u64) {
+    let told = crate::error::Error::io("could not write to the cache", error);
+    assert_eq!(
+        told.message,
+        format!(
+            "could not write to the cache: the disk holding the cache at {} is full",
+            crate::units::path(cache.root())
+        )
+    );
+    let help = if kept > 0 {
+        format!(
+            "free some space on that disk, then run the command again to go on from the {} this download kept, if its server lets it. `fetchloom cache gc --now` frees unfinished downloads, this one too, though it then starts over",
+            crate::units::size(kept)
+        )
+    } else {
+        "free some space on that disk, then run the command again".to_owned()
+    };
+    assert_eq!(told.help.as_deref(), Some(help.as_str()));
+    assert!(crate::error::io_cause(error).is_some_and(|cause| cause.raw_os_error().is_some()));
 }
 
 #[test]

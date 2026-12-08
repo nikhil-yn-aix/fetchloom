@@ -1067,7 +1067,54 @@ impl PartialWriter {
         {
             tracing::debug!(%unkept, "could not record what a failed download wrote");
         }
+        if full {
+            return self.full(err);
+        }
         err
+    }
+
+    /// `err`, from a disk that filled as this download wrote, in words that name the cache's disk
+    /// and a help that says what this download's unfinished bytes take there and what frees them.
+    /// a disk out of files, not bytes, already says so and what to do.
+    fn full(&self, err: io::Error) -> io::Error {
+        if crate::error::explained_help(&err).is_some() {
+            return err;
+        }
+        let full = format!(
+            "the disk holding the cache at {} is full",
+            crate::units::path(self.cache.root())
+        );
+        let words = match self.cache.unfinished_held() {
+            Some(held) => format!("{full}; {held}"),
+            None => full,
+        };
+        // what a later run goes on from is what the record on the disk names
+        let kept = if self.named {
+            let ranges = self
+                .record
+                .ranges
+                .iter()
+                .map(|range| range.end - range.start);
+            ranges.fold(self.record.received, u64::saturating_add)
+        } else {
+            0
+        };
+        let help = if kept > 0 {
+            format!(
+                "free some space on that disk, then run the command again to go on from the {} this download kept, if its server lets it. `fetchloom cache gc --now` frees unfinished downloads, this one too, though it then starts over",
+                crate::units::size(kept)
+            )
+        } else {
+            "free some space on that disk, then run the command again".to_owned()
+        };
+        io::Error::new(
+            err.kind(),
+            crate::error::Explained {
+                words,
+                help: Some(help),
+                cause: err,
+            },
+        )
     }
 
     /// records the bytes of the prefix in the file, read back to hash them, since the hash

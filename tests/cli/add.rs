@@ -837,7 +837,14 @@ fn an_add_a_full_disk_stopped_goes_on_from_the_bytes_it_kept() -> Result {
         .output()?;
     let stderr = text(&full.stderr)?;
     assert_eq!(full.status.code(), Some(50), "{stderr}");
-    assert!(stderr.contains("the disk is full"), "{stderr}");
+    assert!(
+        stderr.contains("the disk holding the cache at "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("this download kept, if its server lets it. `fetchloom cache gc --now`"),
+        "{stderr}"
+    );
     let again = sandbox.run(&["add", &site.url, "--as", "big"])?;
     ok(&again)?;
     assert_eq!(fs::read(sandbox.work().join("data/big/big.bin"))?, body);
