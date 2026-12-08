@@ -84,7 +84,7 @@ Offline can't search or look up a dataset `data.lock` doesn't pin. A [mirror](te
 ## Tuning for a weak link
 
 - `fetchloom settings set rate 500K` caps the speed, for a metered or shared connection. `FETCHLOOM_RATE` does the same for one run.
-- When a file's one stream stays slow, fetchloom splits the file into ranges that download in parallel: a big file as soon as it's slow, a small one when the rest would take another 10 s or more. A stream that is still speeding up, as a new connection to a far server does for its first seconds, is left alone. `FETCHLOOM_SPLIT=false` turns splitting off.
+- When a file's one stream stays slow, fetchloom splits the file into ranges that download in parallel: a big file as soon as it's slow, a small one when the rest would take another 10 s or more. A stream that is still speeding up, as a new connection to a far server does for its first seconds, is left alone. At a terminal, the file's progress line says when it splits, as `survey.bin · in 3 streams`. `FETCHLOOM_SPLIT=false` turns splitting off.
 
 [Environment](../reference/environment.md) has every setting and its limits.
 

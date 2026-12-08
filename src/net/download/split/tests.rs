@@ -593,8 +593,21 @@ fn a_slow_stream_hands_its_answer_over_to_more_streams() {
     let mut net = net(&server.url, 8);
     net.split.when = Splitting::WhenSlow;
     let (_folder, cache) = cache();
-    let fetched = download(&net, &cache, &server.url, Expect::default());
+    let told = Mutex::new(Vec::new());
+    let fetch = Fetch::new(server.url.clone());
+    let fetched = block_on(net.download(&fetch, &cache, &|event| {
+        if let Event::Streams(streams) = event {
+            told.lock().unwrap().push(streams);
+        }
+        Ok(())
+    }))
+    .unwrap();
     assert_eq!(fetched.digest, sha256(&body));
+    // the progress line says each stream added, from the second
+    let told = told.into_inner().unwrap();
+    let counted: Vec<usize> = (2..told.len() + 2).collect();
+    assert_ne!(told, Vec::<usize>::new());
+    assert_eq!(told, counted);
     let heads = server.heads();
     assert!(!heads[0].contains("range:"), "{}", heads[0]);
     assert_eq!(

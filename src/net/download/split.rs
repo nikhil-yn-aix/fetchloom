@@ -819,7 +819,9 @@ impl Net {
         let permits = self.try_permit(shared.job.key)?;
         let id = board.shares.len();
         board.assign(id, shared.job.piece)?;
+        drop(board);
         tracing::debug!(id, "added a stream to a split download");
+        let _ = (shared.job.on)(Event::Streams(id + 1));
         Some((id, permits))
     }
 }

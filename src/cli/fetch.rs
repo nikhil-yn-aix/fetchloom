@@ -1672,6 +1672,12 @@ impl<'a> Watch<'a> {
                 open,
             } => self.bar().retrying((next, of, open), wait, limit.clone()),
             Event::Behind(behind) => self.bar().behind(behind),
+            // a person tuning a slow link sees the split, which only -vv told before
+            Event::Streams(streams) => {
+                let streams = units::count(streams as u64, "stream", "streams");
+                self.bar()
+                    .saying("Downloading", &self.label(), &format!("in {streams}"));
+            }
             Event::Bytes(bytes) => {
                 self.bar().advance(bytes);
                 self.count(self.held.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes);
@@ -4044,6 +4050,40 @@ mod tests {
             })
             .unwrap();
         assert!(overall.ticker.get().is_some());
+    }
+
+    /// a split showed only at -vv, so a person tuning a slow link could not see it: the file's
+    /// progress line says how many streams it runs.
+    #[test]
+    fn a_split_download_says_its_streams_on_its_line() {
+        let screen = crate::output::screen::Screen::default();
+        let context = Context::new(Output::on_screen(screen.clone()));
+        let mut fetch = Fetch::new(Url::parse("https://example.org/big.bin").unwrap());
+        fetch.expect.size = Some(1 << 30);
+        let job = Job {
+            fetch,
+            label: "a/big.bin".to_owned(),
+            dataset: None,
+            named_by_caller: false,
+            again: None,
+        };
+        let jobs = [job];
+        let overall = Overall::new(&context, &jobs);
+        let (approval, held) = (Approval::new(crate::settings::ASK_ABOVE), Held::default());
+        let watch = Watch::new(&jobs[0], &context.output, &overall, &approval, false, &held);
+        watch
+            .on(&Event::Started {
+                total: Some(1 << 30),
+                resumed: 0,
+                resumable: Resumable::Maybe,
+            })
+            .unwrap();
+        watch.on(&Event::Streams(3)).unwrap();
+        assert!(
+            screen.shows("Downloading a/big.bin - in 3 streams"),
+            "{:?}",
+            screen.records()
+        );
     }
 
     /// a download on a bad link once read `under 10 s left` before a byte came, from the speed

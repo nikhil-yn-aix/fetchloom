@@ -304,6 +304,8 @@ pub(crate) enum Event {
     /// fetchloom keeps them as sent, since a hash published for the file matches those.
     Encoded(String),
     Bytes(u64),
+    /// one stream was slow, so the download split, and runs in this many streams so far.
+    Streams(usize),
     /// every byte is in, and the disk keeps the file now.
     Arrived,
     /// the disk is behind taking the bytes that arrived, so the download waits for it, or no
@@ -902,6 +904,7 @@ impl Reach {
             | Event::WebPage { .. }
             | Event::Named(_)
             | Event::Encoded(_)
+            | Event::Streams(_)
             | Event::Arrived
             | Event::Behind(_)
             | Event::Retrying { .. } => {}
