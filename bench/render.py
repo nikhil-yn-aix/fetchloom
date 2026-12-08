@@ -167,10 +167,11 @@ def palette(dark):
 
 WIDTH = 760
 PAD = 32
-NAMES = 128
-ROW = 32
+# wide enough for the longest name a card shows, "fetchloom again", with room before its bar
+NAMES = 156
+ROW = 38
 BAR = 12
-TIMES = 90
+TIMES = 64
 
 
 def font_faces():
@@ -193,6 +194,16 @@ def ordered(summaries):
                                                        pair[1]["median"] or float("inf"), pair[0]))
 
 
+def charted(summaries):
+    """a card's rows: fastest first, with the control arm right under fetchloom, since it is fetchloom
+    again and never a rival."""
+    rows = [row for row in ordered(summaries) if row[0] != CONTROL]
+    if CONTROL in summaries:
+        at = next((index + 1 for index, (name, _) in enumerate(rows) if name == ab.BASE), len(rows))
+        rows.insert(at, (CONTROL, summaries[CONTROL]))
+    return rows
+
+
 # the analysis plan, fixed before any data: a ratio is another tool's time over fetchloom's in the same
 # round, and its interval decides. even means the whole interval sits inside EVEN
 EVEN = (.95, 1.05)
@@ -200,6 +211,8 @@ EVEN = (.95, 1.05)
 # without loss its interval must sit inside CONTROL_GATE, or fetchloom varied too much against itself for a verdict.
 # on the lossy link its width is the network's own
 CONTROL = "fetchloom+control"
+# what a card calls the arms whose names are made for the tables
+CHART_NAMES = {CONTROL: "fetchloom again", "curl+sync": "curl + flush", "rsync+fsync": "rsync + flush"}
 CONTROL_GATE = (.97, 1.03)
 GATED = ("lan", "home", "local")
 # the only cases a claim comes from, each fetchloom against one tool frozen from the pilot before
@@ -455,7 +468,7 @@ def chart(path, title, subtitle, summaries, dark=False, label=None, note=None):
     """a card of tools, fastest first. with a label it is a hero card: label, verdict, the note under
     it, bars."""
     colors = palette(dark)
-    rows = ordered(summaries)
+    rows = charted(summaries)
     reach = max((s["high"] for _, s in rows if s["median"] is not None and not s["failures"]), default=1)
     left = PAD + NAMES
     span = WIDTH - left - PAD - TIMES - 18
@@ -478,7 +491,8 @@ def chart(path, title, subtitle, summaries, dark=False, label=None, note=None):
     for index, (name, result) in enumerate(rows):
         middle = top + ROW * index + ROW / 2
         mine = name == "fetchloom"
-        parts.append(svg_text(PAD, middle + 4, name, colors, "accent" if mine else "text", 14, 600 if mine else 400))
+        role = "accent" if mine else "muted" if name == CONTROL else "text"
+        parts.append(svg_text(PAD, middle + 4, CHART_NAMES.get(name, name), colors, role, 14, 600 if mine else 400))
         parts.append(f'<rect x="{left}" y="{middle - BAR / 2:.1f}" width="{span}" height="{BAR}" '
                      f'fill="{colors["track"]}"/>')
         right = WIDTH - PAD
@@ -681,7 +695,7 @@ def draw(charts, cases, services):
     for service, measured in services.items():
         for suffix, dark in (("", False), ("-dark", True)):
             chart(charts / f"live-{service}{suffix}.svg", service,
-                  f"{measured['count']:,} files of {byte_size(measured['file_size'])}, live", measured["summaries"], dark)
+                  f"{measured['count']:,} file{'' if measured['count'] == 1 else 's'} of {byte_size(measured['file_size'])}, over the internet", measured["summaries"], dark)
 
 
 # what each tool checks when nothing changed, which differs, so a no-op's times are never a win at
