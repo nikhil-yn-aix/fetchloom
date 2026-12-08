@@ -1,6 +1,6 @@
 # fetchloom
 
-> fetchloom is a lockfile and shared cache for research data, like uv for datasets: one command puts the exact files a project needs onto any machine. `data.toml` lists a project's datasets, `data.lock` records each file's size and checksum (SHA-256 once downloaded), and one shared cache keeps each file once. `fetchloom sync` places the same bytes in `data/` on every machine. For scripts and agents, pass `--json`: stdout is then one JSON document. Write `fetchloom`, never `fl`.
+> fetchloom is a lockfile and shared cache for research data: one command puts the exact files a project needs onto any machine. `data.toml` lists a project's datasets, `data.lock` records each file's size and checksum (SHA-256 once downloaded), and one shared cache keeps each file once. `fetchloom sync` places the same bytes in `data/` on every machine. For scripts and agents, pass `--json`: stdout is then one JSON document. Write `fetchloom`, never `fl`.
 
 ## For agents
 
@@ -40,7 +40,7 @@
 - [Sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/): how to write each kind of reference
 - [Troubleshooting](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/): common errors and their fixes
 - [Stability](https://nikhil-yn-aix.github.io/fetchloom/user/stability/): what 0.x promises
-- [Speed](https://nikhil-yn-aix.github.io/fetchloom/user/speed/): what to expect on home and poor links
+- [Speed](https://nikhil-yn-aix.github.io/fetchloom/user/speed/): what the benchmark measured, where fetchloom is faster and where it is not
 
 ## Developers
 
