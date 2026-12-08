@@ -264,7 +264,8 @@ fn a_stream_past_the_memory_allowed_is_refused() {
     }
 }
 
-/// what a file decompresses to counts against the room the cache's disk had free.
+/// what a file decompresses to counts against the room the cache's disk had free. the file is
+/// then read to its end, though not written, to say how much room it needs.
 #[test]
 fn decompressing_past_the_room_its_disk_had_free_stops() {
     let scratch = Scratch::new();
@@ -282,12 +283,19 @@ fn decompressing_past_the_room_its_disk_had_free_stops() {
     )
     .unwrap_err();
     assert_eq!(err.kind, Kind::LocalIo);
+    assert_eq!(
+        err.message,
+        format!(
+            "the file decompresses to 64.0 KiB, more than the 16.0 KiB the disk holding the cache at {} had free",
+            crate::units::path(cache.root())
+        )
+    );
     assert!(
-        err.message.starts_with(
-            "the file decompresses to more than the 16.0 KiB the disk holding the cache at "
-        ),
-        "{}",
-        err.message
+        err.help
+            .as_deref()
+            .is_some_and(|help| help.starts_with("free at least 48.0 KiB more on that disk")),
+        "{:?}",
+        err.help
     );
     assert_eq!(held(&scratch), (1, 0));
 }

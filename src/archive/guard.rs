@@ -40,6 +40,11 @@ impl Meter {
             .set(total.min(self.ceiling.get().unwrap_or(u64::MAX)));
     }
 
+    /// the compressed bytes read so far.
+    pub(super) fn read(&self) -> u64 {
+        self.compressed.get()
+    }
+
     /// counts the archive as read to its end once its readers took every file from it, though
     /// bytes after the last file, such as a tar's closing blocks, stay unread.
     pub(super) fn read_to_end(&self) {
@@ -74,6 +79,17 @@ pub(super) struct Guard<'a> {
     taken: u64,
     /// the blocks taken of the room so far, the member being written's included.
     took: u64,
+    /// the room the disk had free, and whether archives unpacking beside it shared it, once the
+    /// archive was refused for want of it.
+    short: Option<Short>,
+}
+
+/// what [`Guard::short_of_room`] gives: the room the disk had free, and whether archives
+/// unpacking beside it shared it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Short {
+    free: u64,
+    beside: bool,
 }
 
 impl<'a> Guard<'a> {
@@ -97,6 +113,7 @@ impl<'a> Guard<'a> {
             room: None,
             taken: 0,
             took: 0,
+            short: None,
         }
     }
 
@@ -319,7 +336,7 @@ impl<'a> Guard<'a> {
     /// written, would take more than its part of the room its disk had free, before those bytes
     /// are written.
     fn check_room(&mut self, member: u64) -> Result<(), Error> {
-        let Some((cache, share)) = self.room else {
+        let Some((_, share)) = self.room else {
             return Ok(());
         };
         let Some(free) = share.free() else {
@@ -331,6 +348,21 @@ impl<'a> Guard<'a> {
         if fits {
             return Ok(());
         }
+        let short = Short { free, beside };
+        self.short = Some(short);
+        Err(self.room_refusal(short, None))
+    }
+
+    /// the room the disk had free when the archive was refused for want of it, if it was.
+    pub(super) fn short_of_room(&self) -> Option<Short> {
+        self.short
+    }
+
+    /// the error for an archive refused as `short` of room. `needs` is what its files take on
+    /// the disk, where reading it to its end told that.
+    pub(super) fn room_refusal(&self, short: Short, needs: Option<u64>) -> Error {
+        let Short { free, beside } = short;
+        let cache = self.room.map_or(Path::new(""), |(cache, _)| cache);
         let (unpacks, others) = match self.unpacking {
             Unpacking::Archive => ("the archive unpacks", "the archives"),
             Unpacking::File | Unpacking::Zipped => ("the file decompresses", "what else"),
@@ -340,21 +372,33 @@ impl<'a> Guard<'a> {
         } else {
             String::new()
         };
-        Err(Error::new(
-            Kind::LocalIo,
-            format!(
-                "{unpacks} to more than the {} the disk holding the cache at {} had free{beside}",
-                units::size(free),
-                units::path(cache)
+        let place = format!(
+            "the {} the disk holding the cache at {} had free{beside}",
+            units::size(free),
+            units::path(cache)
+        );
+        let (message, more) = match needs.filter(|needs| *needs > free) {
+            Some(needs) => (
+                format!("{unpacks} to {}, more than {place}", units::size(needs)),
+                format!("at least {} more", units::size(needs - free)),
             ),
-        )
-        .help({
-            let free = "free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again";
-            match self.unpacking.packed_help() {
-                Some(packed) => format!("{free}; or {packed}"),
-                None => free.to_owned(),
-            }
-        }))
+            None => (
+                format!("{unpacks} to more than {place}"),
+                "space".to_owned(),
+            ),
+        };
+        let free = format!(
+            "free {more} on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again"
+        );
+        Error::new(Kind::LocalIo, message).help(match self.unpacking.packed_help() {
+            Some(packed) => format!("{free}; or {packed}"),
+            None => free,
+        })
+    }
+
+    /// the bytes read past without writing them, as [`Guard::pass`] reads them.
+    pub(super) fn passed(&self) -> u64 {
+        self.skipped
     }
 
     fn check_ratio(&self, at: Option<&str>) -> Result<(), Error> {
@@ -387,7 +431,7 @@ impl<'a> Guard<'a> {
 }
 
 /// what a file of `bytes` takes on its disk, in whole blocks.
-fn blocks(bytes: u64) -> u64 {
+pub(super) fn blocks(bytes: u64) -> u64 {
     bytes.div_ceil(BLOCK).saturating_mul(BLOCK)
 }
 

@@ -319,22 +319,34 @@ pub(crate) fn unpack(
     let mut guard = Guard::new(limits, watch, &meter)
         .writing_to(cache.root(), filesystem)
         .with_room(cache.root(), &room);
-    let (mut members, added) = store::store_all(cache, writers, input.keyed(), |writers| {
+    let stored = store::store_all(cache, writers, input.keyed(), |writers| {
         let mut buffer = vec![0; BUFFER];
         let mut keep = |guard: &mut Guard<'_>, path: String, size: u64, from: &mut dyn Read| {
             writers.keep(guard, path, size, from, &mut buffer)
         };
-        match format {
-            Format::Zip => zip::unpack(input, &mut guard, &mut keep)?,
-            Format::SevenZ => sevenz::unpack(input, &mut guard, &mut keep)?,
-            Format::Tar | Format::TarGz | Format::TarXz | Format::TarZst | Format::TarBz2 => {
-                tar::unpack(input, format, &mut guard, &mut keep)?;
-            }
-        }
+        walk(input, format, &mut guard, &mut keep)?;
         meter.read_to_end();
         guard.check_stopped()?;
         guard.storable()
-    })?;
+    });
+    let (mut members, added) = match (stored, guard.short_of_room()) {
+        (Ok(stored), _) => stored,
+        (Err(_), Some(short)) => {
+            // the rest of the archive is read, though not written, to tell how much room it needs
+            let reached = meter.read();
+            let stopped = std::cell::Cell::new(false);
+            let watch = |now: u64| {
+                stopped.set(watch(now.max(reached)));
+                stopped.get()
+            };
+            let needs = files_take(input, format, limits, &watch);
+            if stopped.get() {
+                guard.check_stopped()?;
+            }
+            return Err(guard.room_refusal(short, needs));
+        }
+        (Err(error), None) => return Err(error),
+    };
     room.keep();
     members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let links = guard.links();
@@ -364,6 +376,44 @@ pub(crate) fn unpack(
         added,
         skipped: guard.left_out(),
     })
+}
+
+/// passes each entry of `input`, an archive of `format`, through `guard` to `keep`.
+fn walk(
+    input: &Input,
+    format: Format,
+    guard: &mut Guard<'_>,
+    keep: &mut Keep<'_>,
+) -> Result<(), Error> {
+    match format {
+        Format::Zip => zip::unpack(input, guard, keep),
+        Format::SevenZ => sevenz::unpack(input, guard, keep),
+        Format::Tar | Format::TarGz | Format::TarXz | Format::TarZst | Format::TarBz2 => {
+            tar::unpack(input, format, guard, keep)
+        }
+    }
+}
+
+/// what the files of `input`, an archive of `format`, take on the cache's disk in whole blocks,
+/// by the sizes the archive states, read to its end without writing any. none when reading it
+/// fails or stops.
+fn files_take(
+    input: &Input,
+    format: Format,
+    limits: &Limits,
+    watch: &dyn Fn(u64) -> bool,
+) -> Option<u64> {
+    let meter = Meter::default();
+    let mut guard = Guard::new(limits, watch, &meter);
+    let mut needs = 0u64;
+    // an entry no one reads is skipped by its reader, which still decompresses it
+    let mut keep = |_: &mut Guard<'_>, _: String, size: u64, _: &mut dyn Read| {
+        needs = needs.saturating_add(guard::blocks(size));
+        Ok(())
+    };
+    walk(input, format, &mut guard, &mut keep).ok()?;
+    guard.check_stopped().ok()?;
+    Some(needs)
 }
 
 /// unpacks the cached `archive`, recording the result only when it is `tree` or none is known,

@@ -1420,7 +1420,7 @@ pub(super) fn room(
     super::ask_room(
         &context.output,
         &format!("importing {shown}"),
-        needed,
+        (needed, false),
         free.unwrap_or_default(),
         cache.root(),
     )

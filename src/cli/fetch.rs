@@ -1472,7 +1472,7 @@ impl<'a> Watch<'a> {
                 };
                 let free = free.unwrap_or_default();
                 self.approve(Question::Room, || {
-                    super::ask_room(self.output, &doing, needed, free, cache)
+                    super::ask_room(self.output, &doing, (needed, needed > left), free, cache)
                 })?;
             } else if unknown && let Some((past, doing)) = self.past_budget(total, together.1) {
                 self.approve(Question::Budget, || self.ask_budget(past, &doing))?;

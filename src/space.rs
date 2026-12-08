@@ -109,6 +109,11 @@ impl Filesystem {
     }
 }
 
+/// what a question about room for downloads says when it counts each archive's files as no larger
+/// than the archive. no source states what an archive unpacks to, so nothing knows more before it
+/// unpacks.
+pub(crate) const UNPACKED_UNKNOWN: &str = "that counts each archive's files as taking no more room than the archive itself; they often take more, and how much more shows only as it unpacks";
+
 /// refuses, before any of `files` downloads, the first the disk holding the cache at `cache`
 /// cannot hold, as `local.io` naming the file, its size and what to do.
 pub(crate) fn cache_holds<'f>(

@@ -80,8 +80,8 @@ impl Loop<'_> {
         if self.roomy.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let needed = if self.net.offline().enabled() {
-            0
+        let (needed, unpacks) = if self.net.offline().enabled() {
+            (0, false)
         } else {
             self.download_room(lock, placing)?
         };
@@ -102,7 +102,7 @@ impl Loop<'_> {
         crate::cli::ask_room(
             &self.context.output,
             self.run,
-            needed,
+            (needed, unpacks),
             free.unwrap_or_default(),
             self.cache.root(),
         )
@@ -199,9 +199,10 @@ impl Loop<'_> {
         Ok(fetch::planned_line(&self.context.output, &called, &planned))
     }
 
-    /// what downloading for placing takes on the cache's disk. an archive of unknown files counts
-    /// twice. a file the disk cannot hold, such as 4 GiB on FAT32, is refused first.
-    fn download_room(&self, lock: &Lock, placing: &Placing<'_>) -> Result<u64, Error> {
+    /// what downloading for placing takes on the cache's disk, and whether an archive of unknown
+    /// files is among it, which counts twice. a file the disk cannot hold, such as 4 GiB on FAT32,
+    /// is refused first.
+    fn download_room(&self, lock: &Lock, placing: &Placing<'_>) -> Result<(u64, bool), Error> {
         let lacks = |file: &LockedFile| self.cache.find(&file.sha256, Some(file.size)).is_none();
         let none = HashSet::new();
         let missing = archives::of(lock, placing.missing_as_is(&self.cache, &none, &none)?);
@@ -236,7 +237,7 @@ impl Loop<'_> {
             let download = if lacks(file) { file.size } else { 0 };
             needed = needed.saturating_add(download).saturating_add(file.size);
         }
-        Ok(needed)
+        Ok((needed, !unknown_files.is_empty()))
     }
 
     /// asks, as [`Loop::ask_room`] does, when the data folder's disk may lack room for the files

@@ -115,7 +115,7 @@ fn decompress(
         .decompressing()
         .writing_to(cache.root(), filesystem)
         .with_room(cache.root(), &room);
-    let (members, added) = store::store_all(cache, writers, input.keyed(), |writers| {
+    let stored = store::store_all(cache, writers, input.keyed(), |writers| {
         guard.entry()?;
         // a person asked for this one file, so one a system writes by itself stays too
         let path = match guard.name(name, false)? {
@@ -134,7 +134,25 @@ fn decompress(
         writers.keep(&mut guard, path, u64::MAX, &mut decoded, &mut buffer)?;
         meter.read_to_end();
         guard.check_stopped()
-    })?;
+    });
+    let (members, added) = match (stored, guard.short_of_room()) {
+        (Ok(stored), _) => stored,
+        (Err(_), Some(short)) => {
+            // the rest of the file is read, though not written, to tell how much room it needs
+            let reached = meter.read();
+            let stopped = std::cell::Cell::new(false);
+            let watch = |now: u64| {
+                stopped.set(watch(now.max(reached)));
+                stopped.get()
+            };
+            let needs = decompresses_to(input, format, name, limits, &watch);
+            if stopped.get() {
+                guard.check_stopped()?;
+            }
+            return Err(guard.room_refusal(short, needs));
+        }
+        (Err(error), None) => return Err(error),
+    };
     room.keep();
     let tree = tree_hash(&members);
     Ok(Unpacked {
@@ -143,6 +161,24 @@ fn decompress(
         added,
         skipped: Skipped::default(),
     })
+}
+
+/// what `input`, of the compression `format` names, decompresses to on the cache's disk in whole
+/// blocks, read to its end without writing it. none when reading it fails or stops.
+fn decompresses_to(
+    input: &Input,
+    format: super::Format,
+    name: &str,
+    limits: &Limits,
+    watch: &dyn Fn(u64) -> bool,
+) -> Option<u64> {
+    let meter = Meter::default();
+    let mut guard = Guard::new(limits, watch, &meter).decompressing();
+    let counted = tar::counted(input, &meter).ok()?;
+    let mut decoded = tar::decompressed(format, counted, limits.memory, None).ok()?;
+    guard.pass(name, &mut decoded).ok()?;
+    guard.check_stopped().ok()?;
+    Some(super::guard::blocks(guard.passed()))
 }
 
 #[cfg(test)]

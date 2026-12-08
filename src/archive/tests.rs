@@ -644,6 +644,53 @@ fn archives_unpacking_at_once_share_the_room_the_disk_had_free() {
     );
 }
 
+/// an archive refused for want of room is read to its end, though not written, to say how much
+/// room its files need in whole blocks, while its progress only moves on.
+#[test]
+fn an_archive_without_room_says_how_much_its_files_need() {
+    let files: [(&str, &[u8]); 3] = [
+        ("a.bin", &[1; 8 << 10]),
+        ("b.bin", &[2; 8 << 10]),
+        ("c.bin", &[3; 1]),
+    ];
+    for (format, bytes) in [
+        (Format::TarGz, compress(Format::TarGz, &tar_of(&files))),
+        (Format::Zip, zip_of(&files)),
+        (Format::SevenZ, seven_zip(&files)),
+    ] {
+        let scratch = Scratch::new();
+        let archive = crate::test_support::store(&scratch.cache, &bytes);
+        let cache = scratch.cache.clone().with_free_room(12 << 10);
+        let heard = std::cell::RefCell::new(Vec::new());
+        let watch = |now| {
+            heard.borrow_mut().push(now);
+            false
+        };
+        let limits = Limits::default();
+        let (digest, size) = (&archive.digest, archive.size);
+        let err =
+            super::unpack_cached(&cache, digest, size, None, &limits, &watch, Some(0)).unwrap_err();
+        assert_eq!(err.kind, Kind::LocalIo, "{format:?}");
+        assert_eq!(
+            err.message,
+            format!(
+                "the archive unpacks to 20.0 KiB, more than the 12.0 KiB the disk holding the cache at {} had free",
+                crate::units::path(cache.root())
+            ),
+            "{format:?}"
+        );
+        assert_eq!(
+            err.help.as_deref(),
+            Some(
+                "free at least 8.0 KiB more on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again; or keep the archive packed with extract = false on its dataset in data.toml, or with --no-extract"
+            ),
+            "{format:?}"
+        );
+        let heard = heard.into_inner();
+        assert!(heard.is_sorted(), "{format:?}: {heard:?}");
+    }
+}
+
 /// an archive refused part way gives back what it took of the room, as its files are removed, so
 /// the archives unpacking beside it still have it.
 #[test]

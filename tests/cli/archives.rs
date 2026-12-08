@@ -149,6 +149,36 @@ fn a_fresh_clone_unpacks_what_the_lock_pins() -> Result {
 }
 
 /// `extract = false` in data.toml keeps the zip as it is on the next sync.
+/// a disk without room for an archive and its files asks first, and says the room it names counts
+/// the files as no larger than the archive, since nothing tells more before it unpacks.
+#[test]
+fn an_archive_the_cache_disk_cannot_hold_says_its_files_may_need_more() -> Result {
+    let sandbox = Sandbox::new()?;
+    let body = zip_of(&[("a.csv", b"a,b\n1,2\n")])?;
+    let server = Server::start(PATH, vec![file(&body, "\"v1\"")])?;
+    let output = sandbox
+        .command(&["--json", "add", &server.url])
+        .env("FETCHLOOM_TEST_FREE", "10")
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr)?);
+    let document = json(&output)?;
+    let error = &document["errors"][0];
+    assert_eq!(error["kind"], "unconfirmed");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message
+                .starts_with("downloading and unpacking dataset.zip needs at least ")),
+        "{error}"
+    );
+    assert_eq!(
+        error["details"][0],
+        "that counts each archive's files as taking no more room than the archive itself; they often take more, and how much more shows only as it unpacks",
+        "{error}"
+    );
+    Ok(())
+}
+
 #[test]
 fn extract_false_keeps_the_zip_as_it_is() -> Result {
     let sandbox = Sandbox::new()?;
@@ -910,7 +940,8 @@ fn an_archive_past_a_limit_names_the_setting_that_lifts_it() -> Result {
 }
 
 /// an archive whose files would take more than the room the cache's disk had free stops before
-/// it fills that disk, naming the archive and the room, and none of its files are kept.
+/// it fills that disk, naming the archive, the room and what its files take, and none of its
+/// files are kept.
 #[cfg(debug_assertions)]
 #[test]
 fn an_archive_past_the_room_its_disk_had_free_stops_before_filling_it() -> Result {
@@ -931,11 +962,17 @@ fn an_archive_past_the_room_its_disk_had_free_stops_before_filling_it() -> Resul
     assert_eq!(
         error["message"],
         format!(
-            "the archive unpacks to more than the 8.0 KiB the disk holding the cache at {} had free",
+            "the archive unpacks to 16.0 KiB, more than the 8.0 KiB the disk holding the cache at {} had free",
             cache.display()
         )
     );
     assert_eq!(error["details"], serde_json::json!(["in dataset.zip"]));
+    assert!(
+        error["help"]
+            .as_str()
+            .is_some_and(|help| help.starts_with("free at least 8.0 KiB more on that disk")),
+        "{error}"
+    );
     assert!(!cache.join("unpacked").join(ZIP_SHA256).exists());
     Ok(())
 }

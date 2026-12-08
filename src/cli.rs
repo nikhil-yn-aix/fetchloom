@@ -1388,11 +1388,12 @@ fn confirm(
         what,
         size,
         room,
-        &format!("downloading {what}"),
+        (&format!("downloading {what}"), false),
     )
 }
 
-/// [`confirm`], with `doing` naming what needs the room, such as downloading or unpacking.
+/// [`confirm`], with `doing` naming what needs the room, such as downloading or unpacking, and
+/// whether that room counts archives' files, as [`ask_room`] takes them.
 fn confirm_doing(
     output: &Output,
     yes: bool,
@@ -1400,14 +1401,20 @@ fn confirm_doing(
     what: &str,
     size: crate::net::estimate::Size,
     room: Option<(&std::path::Path, u64)>,
-    doing: &str,
+    (doing, unpacks): (&str, bool),
 ) -> Result<bool, Error> {
     if let Some((cache, needed)) = room
         && !yes
     {
         let free = crate::space::free(cache);
         if crate::space::short(needed, free).is_some() {
-            ask_room(output, doing, needed, free.unwrap_or_default(), cache)?;
+            ask_room(
+                output,
+                doing,
+                (needed, unpacks),
+                free.unwrap_or_default(),
+                cache,
+            )?;
             return Ok(true);
         }
     }
@@ -1419,20 +1426,22 @@ fn confirm_doing(
 
 /// asks whether to go on with `doing`, which needs `needed` bytes on the disk holding `cache`.
 /// the disk has `free` bytes. a disk that compresses can hold more than it reports, so a person
-/// may say yes.
+/// may say yes. `unpacks` says `needed` counts archives' files as no larger than the archives,
+/// which the question then says.
 fn ask_room(
     output: &Output,
     doing: &str,
-    needed: u64,
+    (needed, unpacks): (u64, bool),
     free: u64,
     cache: &std::path::Path,
 ) -> Result<(), Error> {
-    ask_room_on(
+    ask_room_noting(
         output,
         doing,
         (needed, free),
         &format!("the cache at {}", units::path(cache)),
         "free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run the same command again. add --yes to go on anyway, as on a disk that compresses what it stores",
+        unpacks.then_some(crate::space::UNPACKED_UNKNOWN),
     )
 }
 
@@ -1441,21 +1450,43 @@ fn ask_room(
 fn ask_room_on(
     output: &Output,
     doing: &str,
-    (needed, free): (u64, u64),
+    room: (u64, u64),
     place: &str,
     help: &str,
 ) -> Result<(), Error> {
+    ask_room_noting(output, doing, room, place, help, None)
+}
+
+/// [`ask_room_on`], saying `note` after the shortage.
+fn ask_room_noting(
+    output: &Output,
+    doing: &str,
+    (needed, free): (u64, u64),
+    place: &str,
+    help: &str,
+    note: Option<&str>,
+) -> Result<(), Error> {
     let cancel = format!("{doing} ({})", units::size(needed));
     let shortage = shortage(doing, (needed, free), place);
+    let asked = match note {
+        Some(note) => format!("{shortage}. {note}. go on anyway?"),
+        None => format!("{shortage}. go on anyway?"),
+    };
     match output
-        .confirm(&format!("{shortage}. go on anyway?"))
+        .confirm(&asked)
         .map_err(|error| error.cancelling(&cancel))?
     {
         Some(true) => Ok(()),
         Some(false) => {
             Err(Error::new(Kind::Unconfirmed, format!("did not start {doing}")).cancelled(cancel))
         }
-        None => Err(Error::new(Kind::Unconfirmed, shortage).help(help.to_owned())),
+        None => {
+            let error = Error::new(Kind::Unconfirmed, shortage).help(help.to_owned());
+            Err(match note {
+                Some(note) => error.detail(note),
+                None => error,
+            })
+        }
     }
 }
 

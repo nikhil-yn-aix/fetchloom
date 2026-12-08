@@ -538,7 +538,7 @@ fn decompressing_past_the_room_the_disk_had_free_stops_before_filling_it() -> Re
     assert_eq!(
         error["message"],
         format!(
-            "the file decompresses to more than the 16.0 KiB the disk holding the cache at {} had free",
+            "the file decompresses to 64.0 KiB, more than the 16.0 KiB the disk holding the cache at {} had free",
             cache.display()
         )
     );

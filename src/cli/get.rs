@@ -1231,7 +1231,7 @@ fn approve(
         &what,
         planned.size(),
         Some((cache.root(), room)),
-        &doing,
+        (&doing, room > size),
     )
     .map_err(Error::unchanged)?;
     Ok(fetch::planned_line(&context.output, &called, &planned))
