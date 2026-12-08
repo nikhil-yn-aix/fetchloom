@@ -16,7 +16,7 @@ A code groups failures; a kind names the cause. A script can branch on the code,
 | 50 | `local.io`, `local.not_empty`, `project.not_found`, `project.invalid`, `project.changed` |
 | 130 | `interrupted` |
 
-Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is fetchloom's own refusal or a name that leads nowhere, so a retry won't change it. Exit 20 may pass on a later try. Exit 50 is the disk, permissions or a project file.
+Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is fetchloom's own refusal or a reference that leads nowhere, so a retry won't change it. A dataset name that `data.toml` doesn't have, as in `fetchloom path nosuch`, is a mistake on the command line: exit 2, `usage`. Exit 20 may pass on a later try. Exit 50 is the disk, permissions or a project file.
 
 ## Next steps
 
@@ -26,7 +26,7 @@ Exit 1 means a check or a question said no, and the machine is fine. Exit 10 is 
 | `lock.outdated` | `data.lock` is behind `data.toml`. Run `fetchloom lock` on purpose and commit the result. |
 | `source.changed` | `audit --check` found a newer version or a changed title, license or access. Read what changed, then `fetchloom lock --upgrade <name>` pins it. |
 | `data.not_ready` | `sync --strict` or `status --check` found data that isn't ready, or `audit --check` found a pinned file no site serves. |
-| `usage` | The command line is wrong, or a setting holds a bad value. The error names which. |
+| `usage` | The command line is wrong, such as a dataset name `data.toml` doesn't have, or a setting holds a bad value. The error names which. For a missing name, the help names datasets `data.toml` has. |
 | `reference.invalid` | The link or id can't be read. Check how it is written in [sources](sources.md). |
 | `reference.unresolved` | The data site has nothing under that name, or none you can see. Check the name and your account. |
 | `reference.ambiguous` | Several datasets match. Pick one reference; `--yes` never chooses. |
