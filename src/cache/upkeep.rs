@@ -2035,9 +2035,20 @@ mod tests {
         );
         drop(partial);
         let later = SystemTime::now() + GRACE + Duration::from_secs(60);
+        // a child another test forks shares the dropped lock until it runs its program, and a
+        // sweep leaves a held download alone, so it is swept again while that lasts
+        let removed = (0..500)
+            .map(|_| {
+                let removed = cache.sweep(&Needed::default(), later).removed_leftovers;
+                if removed == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                removed
+            })
+            .find(|removed| *removed != 0);
         assert_eq!(
-            cache.sweep(&Needed::default(), later).removed_leftovers,
-            2,
+            removed,
+            Some(2),
             "the bytes and the record that lets them resume"
         );
         assert_eq!(fs::read_dir(&shard).unwrap().count(), 0);
