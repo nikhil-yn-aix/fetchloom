@@ -99,6 +99,12 @@ tryCatch(
 )
 ```
 
+When fetchloom suggests another name to `path()` or `sync()`, `help` gives it as the R call that does it:
+
+```text
+usage: did you mean `fetchloom::path("iris")`?
+```
+
 ## Where next
 
 [Scripts and CI](../guides/scripts-and-ci.md) shows `--json` for work the helpers don't cover. [Exit codes](exit-codes.md) lists the kinds an error carries. [path](../commands/path.md), [sync](../commands/sync.md) and [get](../commands/get.md) are the commands behind them. [Use datasets from Python, R and notebooks](../workflows/python-r-notebooks.md) shows them in use.

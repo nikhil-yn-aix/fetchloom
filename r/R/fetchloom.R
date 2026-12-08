@@ -4,7 +4,14 @@
 path <- function(name, project = ".", yes = FALSE, offline = FALSE, locked = FALSE) {
   name <- one_string(name, "name")
   arguments <- c("path", switches(yes = yes, offline = offline, locked = locked), "--", name)
-  run(arguments, project)$path
+  call <- function(names) {
+    if (length(names) != 1L) {
+      return(NULL)
+    }
+    switched <- r_switches(yes = yes, offline = offline, locked = locked)
+    r_call("path", c(r_string(names), given_project(project), switched))
+  }
+  run(arguments, project, call)$path
 }
 
 sync <- function(project = ".", names = character(), yes = FALSE, offline = FALSE,
@@ -17,7 +24,18 @@ sync <- function(project = ".", names = character(), yes = FALSE, offline = FALS
   if (length(names) > 0L) {
     arguments <- c(arguments, "--", names)
   }
-  run(arguments, project)$project
+  call <- function(names) {
+    named <- if (length(names) == 1L) {
+      r_string(names)
+    } else {
+      paste0("c(", paste(r_string(names), collapse = ", "), ")")
+    }
+    switched <- r_switches(
+      yes = yes, offline = offline, strict = strict, locked = locked, verify = verify
+    )
+    r_call("sync", c(given_project(project), paste0("names = ", named), switched))
+  }
+  run(arguments, project, call)$project
 }
 
 download <- function(link, path = NULL, folder = NULL, sha256 = NULL, decompress = FALSE,
@@ -51,7 +69,8 @@ download <- function(link, path = NULL, folder = NULL, sha256 = NULL, decompress
   if (is.null(path)) result$folder else result$file
 }
 
-run <- function(arguments, project) {
+# `call` turns the dataset names in a command fetchloom suggests into the R call that does the same
+run <- function(arguments, project, call = NULL) {
   program <- program()
   words <- c("--json", "--progress", paste0("-C=", local_path(project)), arguments)
   said <- suppressWarnings(system2(
@@ -79,7 +98,7 @@ run <- function(arguments, project) {
   }
   if (!identical(answer$status, "ok")) {
     failed <- answer$errors[[1]]
-    help <- if (is.null(failed$help)) NULL else shown(failed$help)
+    help <- if (is.null(failed$help)) NULL else as_calls(shown(failed$help), arguments[[1]], project, call)
     stop(fetchloom_error(
       failed$kind, shown(failed$message), shown(unlist(failed$details)), help, code, answer$result
     ))
@@ -161,6 +180,64 @@ windows_word <- function(word) {
 # and bidi characters become escapes as in the cli, so a name from a server cannot recolor the console or reorder its words.
 shown <- function(text) {
   escaped(gsub("`fetchloom --json --progress ", "`fetchloom ", as.character(text), fixed = TRUE))
+}
+
+# fetchloom suggests a fix by retyping the command the helper ran, as `fetchloom -C=. path -- iris`,
+# or by an example such as `fetchloom path iris`. each with plain names becomes the R call `call`
+# makes from them; a name or folder a shell needs quoted stays as fetchloom wrote it.
+as_calls <- function(text, command, project, call) {
+  given <- given_word(project)
+  if (is.null(call) || is.null(given)) {
+    return(text)
+  }
+  plain <- "[A-Za-z0-9_./:@%+=,~-]+"
+  pattern <- paste0(
+    "`fetchloom (?:\\Q", given, "\\E )?", command,
+    "(?: --[a-z-]+)*(?: --)?((?: ", plain, ")+)`"
+  )
+  found <- gregexpr(pattern, text, perl = TRUE)
+  regmatches(text, found) <- lapply(regmatches(text, found), function(commands) {
+    vapply(commands, function(suggested) {
+      named <- trimws(sub(pattern, "\\1", suggested, perl = TRUE))
+      names <- strsplit(named, " ", fixed = TRUE)[[1]]
+      made <- call(names)
+      if (is.null(made)) suggested else paste0("`", made, "`")
+    }, character(1), USE.NAMES = FALSE)
+  })
+  text
+}
+
+# the -C word the helper gives fetchloom for `project`, as fetchloom retypes it, or NULL for a folder
+# it quotes. a plain word is quoted anyway where it holds ~ after its =, and on windows where
+# powershell would split it, as at a dash and a dot
+given_word <- function(project, windows = .Platform$OS.type == "windows") {
+  word <- paste0("-C=", local_path(project))
+  safe <- if (windows) "^[A-Za-z0-9_./:@%+=~-]+$" else "^[A-Za-z0-9_./:@%+=~,-]+$"
+  if (!grepl(safe, word) || grepl("~", substring(word, 4L), fixed = TRUE)) {
+    return(NULL)
+  }
+  if (windows && grepl(".", word, fixed = TRUE)) {
+    return(paste0("\"", word, "\""))
+  }
+  word
+}
+
+r_string <- function(text) {
+  encodeString(as.character(text), quote = "\"")
+}
+
+r_call <- function(helper, words) {
+  paste0("fetchloom::", helper, "(", paste(words, collapse = ", "), ")")
+}
+
+given_project <- function(project) {
+  if (identical(project, ".")) character() else paste0("project = ", r_string(project))
+}
+
+r_switches <- function(...) {
+  wanted <- list(...)
+  on <- vapply(wanted, isTRUE, logical(1))
+  sprintf("%s = TRUE", names(wanted)[on])
 }
 
 escaped <- function(text) {

@@ -70,7 +70,7 @@ test_that("a mistyped name stops with fetchloom's kind, help and exit code", {
   expect_s3_class(error, "fetchloom_error")
   expect_identical(error$kind, "usage")
   expect_identical(error$code, 2L)
-  expect_match(error$help, "did you mean `fetchloom -C=", fixed = TRUE)
+  expect_identical(error$help, paste0("did you mean `fetchloom::path(\"iris\", project = \"", project, "\")`?"))
   expect_match(conditionMessage(error), "usage: data.toml has no dataset called", fixed = TRUE)
 })
 
@@ -183,13 +183,93 @@ test_that("an error and a warning hold fetchloom's text with control characters 
   )
   expect_identical(error$message, "no dataset called \"irs\\u{202e}\"")
   expect_identical(error$details, "iris holds \\u{1b}]0;title\\u{7}")
-  expect_identical(error$help, "did you mean `fetchloom -C=. path -- iris`?")
+  expect_identical(error$help, "did you mean `fetchloom::path(\"iris\")`?")
   expect_identical(error$code, 2L)
   expect_identical(conditionMessage(error), paste0(
     "usage: no dataset called \"irs\\u{202e}\"\n",
     "  iris holds \\u{1b}]0;title\\u{7}\n",
-    "  help: did you mean `fetchloom -C=. path -- iris`?"
+    "  help: did you mean `fetchloom::path(\"iris\")`?"
   ))
+})
+
+# the help fetchloom gives for a call of `helper` that names no dataset, after fetchloom `help` gives
+failed_help <- function(help, helper, env = parent.frame()) {
+  stand_in(paste0(
+    '{"schema":1,"status":"error","result":null,"warnings":[],',
+    '"errors":[{"kind":"usage","message":"no dataset","details":[],"help":',
+    jsonlite::toJSON(help, auto_unbox = TRUE), "}]}"
+  ), code = 2L, env = env)
+  tryCatch(helper(), fetchloom_error = function(error) error$help)
+}
+
+test_that("a command fetchloom suggests reads as the R call that does it", {
+  skip_on_os("windows")
+  cases <- list(
+    list(
+      "did you mean `fetchloom --json --progress -C=. path -- iris`?",
+      function() path("irs"),
+      "did you mean `fetchloom::path(\"iris\")`?"
+    ),
+    list(
+      "name one of iris, penguins, as in `fetchloom --json --progress -C=. path -- iris`",
+      function() path("nothere"),
+      "name one of iris, penguins, as in `fetchloom::path(\"iris\")`"
+    ),
+    list(
+      "did you mean `fetchloom --json --progress -C=/w/words path --yes --locked -- iris/Iris.csv`?",
+      function() path("iris/iris.csv", "/w/words", yes = TRUE, locked = TRUE),
+      "did you mean `fetchloom::path(\"iris/Iris.csv\", project = \"/w/words\", yes = TRUE, locked = TRUE)`?"
+    ),
+    list(
+      "name a dataset, as in `fetchloom path iris`",
+      function() path("/"),
+      "name a dataset, as in `fetchloom::path(\"iris\")`"
+    ),
+    list(
+      "did you mean `fetchloom --json --progress -C=. sync -- iris`?",
+      function() sync(names = "irs"),
+      "did you mean `fetchloom::sync(names = \"iris\")`?"
+    ),
+    list(
+      "did you mean `fetchloom --json --progress -C=/w sync --offline --strict -- iris penguins`?",
+      function() sync("/w", names = c("irs", "penguins"), offline = TRUE, strict = TRUE),
+      "did you mean `fetchloom::sync(project = \"/w\", names = c(\"iris\", \"penguins\"), offline = TRUE, strict = TRUE)`?"
+    ),
+    # a name or folder a shell needs quoted stays as fetchloom wrote it
+    list(
+      "did you mean `fetchloom --json --progress -C=. path -- 'my iris'`?",
+      function() path("my irs"),
+      "did you mean `fetchloom -C=. path -- 'my iris'`?"
+    ),
+    list(
+      "did you mean `fetchloom --json --progress '-C=my words' path -- iris`?",
+      function() path("irs", "my words"),
+      "did you mean `fetchloom '-C=my words' path -- iris`?"
+    ),
+    # another project's command, or another command, is no call of this helper
+    list(
+      "did you mean `fetchloom --json --progress -C=/other path -- iris`?",
+      function() path("irs", "/w"),
+      "did you mean `fetchloom -C=/other path -- iris`?"
+    ),
+    list(
+      "run `fetchloom --json --progress -C=. add <link>` first",
+      function() path("irs"),
+      "run `fetchloom -C=. add <link>` first"
+    )
+  )
+  for (case in cases) {
+    expect_identical(failed_help(case[[1]], case[[2]]), case[[3]])
+  }
+})
+
+test_that("the -C word reads as fetchloom retypes it on each system", {
+  expect_identical(given_word(".", windows = FALSE), "-C=.")
+  expect_identical(given_word(".", windows = TRUE), "\"-C=.\"")
+  expect_identical(given_word("C:/w", windows = TRUE), "-C=C:/w")
+  expect_null(given_word("my words", windows = FALSE))
+  expect_null(given_word("/w/a~b", windows = FALSE))
+  expect_null(given_word("a,b", windows = TRUE))
 })
 
 test_that("an answer that is no JSON names the exit code", {
