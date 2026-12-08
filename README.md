@@ -92,6 +92,7 @@ Or `pip install fetchloom`, which adds the Python helper, or `cargo install --lo
 - **[How it works](https://nikhil-yn-aix.github.io/fetchloom/user/concepts/how-it-works/)**: why `data.toml`, `data.lock` and the cache are separate
 - **[Workflows](https://nikhil-yn-aix.github.io/fetchloom/user/workflows/)**: complete paths for papers, labs, clusters, CI, machine learning and more
 - **[Commands](https://nikhil-yn-aix.github.io/fetchloom/user/commands/) and [reference](https://nikhil-yn-aix.github.io/fetchloom/user/reference/)**: every command, setting, exit code and JSON field
+- **[Speed](https://nikhil-yn-aix.github.io/fetchloom/user/speed/)**: what the benchmark measured, where fetchloom is faster and where it isn't
 - **[Troubleshooting](https://nikhil-yn-aix.github.io/fetchloom/user/troubleshooting/)**: the errors people meet, each with its fix
 - **[Developer guide](https://nikhil-yn-aix.github.io/fetchloom/dev/)**: build, test and find your way around the code
 
