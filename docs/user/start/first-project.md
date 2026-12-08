@@ -74,6 +74,8 @@ $ python3 look.py
 150 rows, the first is Iris-setosa
 ```
 
+`"iris"` is the name `add` gave the dataset, which its `Added` line shows. If you got here by picking a match from `fetchloom add iris`, your dataset may have another name, such as `iris-species` for the Kaggle iris, and other files. Use the name your `Added` line shows, or choose one yourself when you add: `fetchloom add kaggle:uciml/iris --as iris`.
+
 `fetchloom.path` returns a `pathlib.Path`, and it runs a sync first if the files aren't there. Run it with the Python that has the helper installed: `python3` on Linux and macOS, `python` on Windows or inside an activated environment. In any other language, `fetchloom path iris` prints the same folder.
 
 ## Lose the data, get it back
