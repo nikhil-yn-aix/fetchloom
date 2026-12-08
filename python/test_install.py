@@ -6,6 +6,7 @@ import http.server
 import io
 import os
 import platform
+import pty
 import re
 import shutil
 import socket
@@ -113,14 +114,39 @@ class LocalRelease(unittest.TestCase):
         (self.release / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
         return executable
 
-    def install(self, modify_path=False, path=None, url=None, version="0.1.0"):
+    def environment(self, modify_path=False, path=None, url=None):
         env = installer_environment()
         env.update(HOME=str(self.home), FETCHLOOM_DOWNLOAD_URL=url or self.url, NO_PROXY="127.0.0.1",
                    PATH=os.pathsep.join(self.tools if path is None else path))
         if not modify_path:
             env["FETCHLOOM_NO_MODIFY_PATH"] = "1"
-        return subprocess.run(["sh", str(ROOT / "install.sh"), *filter(None, [version])], env=env,
+        return env
+
+    def install(self, modify_path=False, path=None, url=None, version="0.1.0"):
+        return subprocess.run(["sh", str(ROOT / "install.sh"), *filter(None, [version])],
+                              env=self.environment(modify_path, path, url),
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+
+    def install_at_terminal(self, path=None):
+        """the installer's exit code, stdout and what it showed on a terminal as its stderr."""
+        terminal, stderr = pty.openpty()
+        self.addCleanup(os.close, terminal)
+        with subprocess.Popen(["sh", str(ROOT / "install.sh"), "0.1.0"], env=self.environment(path=path),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr) as process:
+            os.close(stderr)
+            shown = b""
+            while True:
+                try:
+                    chunk = os.read(terminal, 4096)
+                except OSError:
+                    # linux reports the far end closing as an i/o error
+                    break
+                if not chunk:
+                    break
+                shown += chunk
+            stdout = process.stdout.read().decode()
+            process.wait(timeout=30)
+        return process.returncode, stdout, shown.decode(errors="replace")
 
 
 class InstallerChecks(LocalRelease):
@@ -132,6 +158,8 @@ class InstallerChecks(LocalRelease):
         self.assertEqual((self.home / "executed").read_text(), "ran")
         self.assertEqual(self.profile.read_text(), "# existing profile\n")
         self.assertIn("installed fetchloom 0.1.0", result.stdout)
+        # no progress bar where stderr is no terminal, as in a script or ci
+        self.assertEqual(result.stderr, "")
 
     def test_the_manual_page_goes_where_man_finds_it(self):
         self.package(manual=b".TH FETCHLOOM 1\n")
@@ -151,6 +179,49 @@ class InstallerChecks(LocalRelease):
         self.assertEqual(result.stderr, f"warning: the manual page was not put in {self.home}/.local/share/man/man1; "
                                         "fetchloom itself is installed\n")
         self.assertIn("next: add", result.stdout)
+
+    @unittest.skipUnless(shutil.which("curl"), "shows curl's progress bar")
+    def test_curl_shows_the_archive_download_progress_at_a_terminal(self):
+        executable = self.package()
+        code, stdout, shown = self.install_at_terminal()
+        self.assertEqual(code, 0, stdout + shown)
+        self.assertEqual(self.bin.read_bytes(), executable)
+        self.assertIn("100.0%", shown)
+
+    @unittest.skipUnless(shutil.which("curl"), "the stand-in wget downloads with curl")
+    def test_gnu_wget_shows_the_archive_download_progress_at_a_terminal(self):
+        executable = self.package()
+        tools = self.root / "tools"
+        tools.mkdir()
+        for tool in TOOLS:
+            found = shutil.which(tool)
+            if found and tool != "wget":
+                (tools / tool).symlink_to(found)
+        # gnu wget, which keeps its arguments beside itself and downloads with curl. curl must
+        # not be found, so the installer picks wget
+        log = self.root / "wget-arguments"
+        wget = tools / "wget"
+        wget.write_text(
+            '#!/bin/sh\n[ "$1" = --help ] && { echo "--https-only --secure-protocol --show-progress"; exit 0; }\n'
+            f'echo "$*" >> {log}\n'
+            'while [ "$#" -gt 1 ]; do [ "$1" = -O ] && out=$2; shift; done\n'
+            f'exec {shutil.which("curl")} -sf -o "$out" "$1"\n', encoding="utf-8")
+        wget.chmod(0o755)
+        (tools / "curl").unlink()
+        for terminal in [False, True]:
+            with self.subTest(terminal=terminal):
+                log.unlink(missing_ok=True)
+                if terminal:
+                    code, stdout, shown = self.install_at_terminal(path=[str(tools)])
+                else:
+                    result = self.install(path=[str(tools)])
+                    code, stdout, shown = result.returncode, result.stdout, result.stderr
+                self.assertEqual(code, 0, stdout + shown)
+                self.assertEqual(self.bin.read_bytes(), executable)
+                sums, archive = log.read_text().splitlines()
+                self.assertTrue(sums.endswith("/SHA256SUMS") and archive.endswith(".tar.gz"), (sums, archive))
+                self.assertNotIn("--show-progress", sums)
+                self.assertEqual("--show-progress" in archive, terminal)
 
     def test_wrong_digest_neither_executes_nor_replaces(self):
         self.package(matching=False)

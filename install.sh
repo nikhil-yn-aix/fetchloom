@@ -55,23 +55,37 @@ on_this_machine() {
     esac
 }
 
+# a third argument asks for a progress bar, shown only when stderr is a terminal
 if command -v curl > /dev/null 2>&1; then
     download() {
-        curl --proto "$protocols" --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+        if [ -n "${3:-}" ] && [ -t 2 ]; then
+            shown=--progress-bar
+        else
+            shown=--silent
+        fi
+        curl --proto "$protocols" --tlsv1.2 --fail "$shown" --show-error --location --retry 3 \
             --output "$2" "$1"
     }
 elif command -v wget > /dev/null 2>&1; then
     # gnu wget takes the options rustup's installer passes. busybox wget knows neither, and a
     # download it cannot hold to https lets anyone on the way swap the archive and its sum alike
-    case $(wget --help 2>&1 || true) in
+    wget_help=$(wget --help 2>&1 || true)
+    case $wget_help in
         *--https-only*--secure-protocol* | *--secure-protocol*--https-only*) ;;
         *) fail "this wget cannot hold the download to https and tls 1.2, since it lacks --https-only or --secure-protocol, so nothing was installed. install curl, then run the installer again" ;;
     esac
     download() {
+        shown=-q
+        if [ -n "${3:-}" ] && [ -t 2 ]; then
+            case $wget_help in
+                *--show-progress*) shown='-q --show-progress' ;;
+            esac
+        fi
+        # shellcheck disable=SC2086
         if [ "$protocols" = '=https' ]; then
-            wget --https-only --secure-protocol=TLSv1_2 -q -O "$2" "$1"
+            wget --https-only --secure-protocol=TLSv1_2 $shown -O "$2" "$1"
         else
-            wget --secure-protocol=TLSv1_2 -q -O "$2" "$1"
+            wget --secure-protocol=TLSv1_2 $shown -O "$2" "$1"
         fi
     }
 else
@@ -165,7 +179,7 @@ if [ -z "${FETCHLOOM_DOWNLOAD_URL:-}" ]; then
 fi
 
 echo "downloading $release/$asset"
-download "$release/$asset" "$work/$asset" || fail "could not download $release/$asset"
+download "$release/$asset" "$work/$asset" progress || fail "could not download $release/$asset"
 actual=$(hash_file "$work/$asset")
 if [ "$actual" != "$expected" ]; then
     fail "$asset has SHA-256 $actual, but SHA256SUMS lists $expected. nothing was installed"
