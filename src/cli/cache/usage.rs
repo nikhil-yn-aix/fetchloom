@@ -172,7 +172,7 @@ impl Usage {
 
 /// how the file at `path` is a copy of its cached object at `object`, if it is: a copy, a clone or
 /// a hardlink that lost its other name, still looking as `placed` records, so an edit is never
-/// counted. a copy says too whether linux refused to link it, as [`refused_link`] tells.
+/// counted. a copy says too whether linux refused to link it, as `refused_link` tells there.
 fn copied(path: &Path, placed: &Placed, object: &Path) -> Option<(Method, bool)> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || Look::of(&metadata) != placed.look {
