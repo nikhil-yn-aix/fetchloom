@@ -319,9 +319,9 @@ class PageTests(Quiet):
                       "minutes each, and it would be a fifth.\n", page)
         self.assertNotIn("without ratios", page)
         self.assertIn("| tool | median | range | vs fetchloom | paired rounds | CPU | largest process | disk use | requests | failed |", page)
-        self.assertIn("| zenodo_get | 2.00 s | 2.00 s to 6.00 s | 2.00 (2.00 to 2.00) | 10 |", page)
-        self.assertIn("| fetchloom | 1.00 s | 1.00 s to 3.00 s |  |  |", page)
-        self.assertIn("| datahugger | 2.00 s | 2.00 s to 2.00 s | failed 1 of 10 | 9 |", page)
+        self.assertIn("| zenodo_get | 2.00 s | 2.00–6.00 s | 2.00 (2.00–2.00) | 10 |", page)
+        self.assertIn("| fetchloom | 1.00 s | 1.00–3.00 s |  |  |", page)
+        self.assertIn("| datahugger | 2.00 s | 2.00–2.00 s | failed 1 of 10 | 9 |", page)
 
     def render(self, rows, meta):
         folder = tempfile.TemporaryDirectory()
@@ -437,7 +437,7 @@ class PageTests(Quiet):
         # every arm stopped after 10 of the 20 planned rounds, so each still pairs with fetchloom
         rows = headline_rows(curl=2)
         page = self.render(rows, lab_meta(rows, rounds=20, comparators={"ext4/home/s1": "curl"}))
-        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 (2.00 to 2.00) | withheld |", page)
+        self.assertIn("| curl | 2.00 s | 2.00–2.00 s | 2.00 (2.00–2.00) | withheld |", page)
         # a withheld case still names its frozen comparator, whose row carries the family's level
         self.assertIn("\nNo verdict: fetchloom ran 10 of the 20 planned rounds. curl was the frozen comparator.\n", page)
         cards = Path(self.printed.getvalue().split(" and ")[1].strip())
@@ -495,9 +495,9 @@ class PageTests(Quiet):
         rows = [lab_row(connections=2, peak_in_flight={"lab.flb": 4}, over_budget=False),
                 lab_row(tool="curl", wall_seconds=2, connections=1, peak_in_flight={"lab.flb": 6, "store.flb": 1}, over_budget=True)]
         page = self.render(rows, dict(kind="lab", quick=True, budget=4))
-        self.assertIn("| connections | most at once | failed |", page)
-        self.assertIn("| n/a | 2 | 4 | 0/1 |", page)
-        self.assertIn("| n/a | 1 | 6, over the budget in 1 of 1 runs | 0/1 |", page)
+        self.assertIn("| connections | most at once |", page)
+        self.assertIn("| n/a | 2 | 4 |", page)
+        self.assertIn("| n/a | 1 | 6, over the budget in 1 of 1 runs |", page)
         self.assertIn("- politeness budget: at most 4 requests in flight to one host, for every tool", page)
 
     def test_each_tool_shows_its_whole_trees_memory_beside_its_largest_process_and_what_it_wrote(self):
@@ -528,7 +528,7 @@ class PageTests(Quiet):
         home = next(part for heading, part in cases.items() if heading.startswith("s1: ") and render.LINKS["home"] in heading)
         check = next(part for heading, part in cases.items() if heading.startswith("s13: "))
         for part in (lan, home, check):
-            self.assertIn("| connections | most at once | failed |", part)
+            self.assertIn("| connections | most at once |", part)
         self.assertIn("\nOn this link the in-flight estimate has a floor of 2 ms.\n", lan)
         self.assertNotIn("floor", home)
         self.assertNotIn("floor", check)
@@ -562,14 +562,16 @@ class PageTests(Quiet):
     def test_a_verdict_gives_the_seconds_before_the_ratio(self):
         rows = headline_rows(curl=2, aria2c=1.5, **{"fetchloom+lean": 1.1})
         page = self.render(rows, lab_meta(rows, comparators={"ext4/home/s1": "curl"}))
-        self.assertIn("| tool | median | range | vs fetchloom | verdict | CPU | peak memory | largest process | written | disk use "
-                      "| requests | connections | most at once | failed |", page)
+        self.assertIn("| tool | median | range | vs fetchloom | verdict | failed |", page)
+        self.assertIn("| tool | CPU | peak memory | largest process | written | disk use | requests | connections | most at once |", page)
+        self.assertIn("### What each column measures", page)
+        self.assertEqual(page.count("## How to read the tables"), 1)
         self.assertIn("downloaded and checked, median of 10 runs.", page)
-        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 (2.00 to 2.00) | fetchloom faster |", page)
+        self.assertIn("| curl | 2.00 s | 2.00–2.00 s | 2.00 (2.00–2.00) | fetchloom faster |", page)
         # faster in these runs, but not the comparator frozen before them, so it only describes
-        self.assertIn("| aria2c | 1.50 s | 1.50 s to 1.50 s | 1.50 (1.50 to 1.50) | described only |", page)
-        self.assertIn("| fetchloom again | 1.00 s | 1.00 s to 1.00 s | 1.00 (1.00 to 1.00) | fetchloom again |", page)
-        self.assertIn("| fetchloom+lean | 1.10 s | 1.10 s to 1.10 s | 1.10 (1.10 to 1.10) | fetchloom variant |", page)
+        self.assertIn("| aria2c | 1.50 s | 1.50–1.50 s | 1.50 (1.50–1.50) | described only |", page)
+        self.assertIn("| fetchloom again | 1.00 s | 1.00–1.00 s | 1.00 (1.00–1.00) | control |", page)
+        self.assertIn("| fetchloom+lean | 1.10 s | 1.10–1.10 s | 1.10 (1.10–1.10) | fetchloom variant |", page)
         self.assertNotIn("| fetchloom+control |", page)
         # against the comparator frozen before the runs, though aria2c was faster in them
         self.assertIn("\nVerdict (headline, 99.444% interval): fetchloom 1.00 s against 2.00 s for curl, the comparator frozen "
@@ -581,9 +583,9 @@ class PageTests(Quiet):
         rows = headline_rows(curl=2) + [row for row in headline_rows(control=(), aria2c=1.5) if row["tool"] == "aria2c" and row["round"] <= 5]
         page = self.render(rows, lab_meta(rows, rounds=10, comparators={"ext4/home/s1": "curl"}))
         self.assertIn("median of 5 or 10 runs.", page)
-        self.assertIn("| curl | 2.00 s | 2.00 s to 2.00 s | 2.00 (2.00 to 2.00) | fetchloom faster |", page)
-        self.assertIn("| aria2c | 1.50 s | 1.50 s to 1.50 s | 1.50 (1.50 to 1.50) | described only |", page)
-        self.assertIn("| fetchloom again | 1.00 s | 1.00 s to 1.00 s | 1.00 (1.00 to 1.00) | fetchloom again |", page)
+        self.assertIn("| curl | 2.00 s | 2.00–2.00 s | 2.00 (2.00–2.00) | fetchloom faster |", page)
+        self.assertIn("| aria2c | 1.50 s | 1.50–1.50 s | 1.50 (1.50–1.50) | described only |", page)
+        self.assertIn("| fetchloom again | 1.00 s | 1.00–1.00 s | 1.00 (1.00–1.00) | control |", page)
         self.assertIn("\nVerdict (headline, 99.444% interval): fetchloom 1.00 s against 2.00 s for curl", page)
         # the cells carry no level; the reading section says which interval each kind of row carries
         self.assertNotIn(" at 99.444%", page)
@@ -611,7 +613,7 @@ class PageTests(Quiet):
                       "1,000 by hardlink in 9 of 10 runs; 1,000 by copy in 1 of 10 runs.\n", page)
         self.assertNotIn("already checked", page)
         self.assertEqual(render.placed_by([]), "")
-        self.assertIn("| cp | 1.50 s | 1.50 s to 1.50 s | 1.50 (1.50 to 1.50) | fetchloom faster |", page)
+        self.assertIn("| cp | 1.50 s | 1.50–1.50 s | 1.50 (1.50–1.50) | fetchloom faster |", page)
         self.assertEqual(render.pick([dict(row, round=1, warmup=False) for row in headline_rows(
             rounds=1, scenario="s5", profile="lan", cp=.8, datalad=.9)]), {"ext4/lan/s5": ["cp"]})
 
@@ -754,8 +756,8 @@ class PageTests(Quiet):
         self.assertIn("## s11: The team's shared folder, local network (ext4)", page)
         self.assertIn("| tool | push median | range | vs fetchloom | CPU | peak memory | written | disk use |\n"
                       "|---|---:|---|---:|---:|---:|---:|---:|\n"
-                      "| fetchloom | 2.00 s | 2.00 s to 2.00 s |  | 1.00 s | 1 MiB | 4 MiB | 4 MiB |\n"
-                      "| rsync | 1.50 s | 1.00 s to 2.00 s | 0.71 (0.50 to 1.00) | 0 ms | n/a | 4 MiB | n/a |", page)
+                      "| fetchloom | 2.00 s | 2.00–2.00 s |  | 1.00 s | 1 MiB | 4 MiB | 4 MiB |\n"
+                      "| rsync | 1.50 s | 1.00–2.00 s | 0.71 (0.50–1.00) | 0 ms | n/a | 4 MiB | n/a |", page)
         self.assertIn("The lab's server answers neither", page)
         self.assertIn("Each push is described only, so its vs fetchloom is a bootstrap spread.", page)
 

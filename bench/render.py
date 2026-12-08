@@ -97,6 +97,15 @@ def in_flight_text(entry):
     return f"{entry['in_flight']}" + (f", over the budget in {over} of {entry['rounds']} runs" if over else "")
 
 
+def span(low, high):
+    """the fastest to the slowest run, with one unit where both share it: 22.85–22.89 s."""
+    first, last = duration(low), duration(high)
+    if first == "n/a" or last == "n/a":
+        return f"{first} to {last}"
+    (value, unit), (other, unit_too) = first.split(" "), last.split(" ")
+    return f"{value}–{other} {unit}" if unit == unit_too else f"{first}–{last}"
+
+
 def failure_text(entry):
     """failures over rounds, such as 2/5, with timed out when every failure was one."""
     text = f"{entry['failures']}/{entry['rounds']}"
@@ -787,7 +796,8 @@ def how_to_read(comparators, rounds=10, cases=()):
         bullets.append("Bytes served / dataset counts the body bytes of the server's whole and partial answers for the "
                        "dataset's files, over the dataset's size, so it says what a tool asked for again. The server can't "
                        "see packets the network sent twice.")
-    bullets += [
+    measured = bullets
+    bullets = [
         "On the cards, each bar is a tool's median and the thin line on it spans the fastest and slowest run. A tool with any "
         "failed or timed-out run has no bar.",
         "Every tool runs 5 rounds. Vs fetchloom is the tool's time over fetchloom's in the same round: the median of those "
@@ -820,11 +830,17 @@ def how_to_read(comparators, rounds=10, cases=()):
         "Withheld means the whole case has no verdict, and the line under its table says why. A case where fetchloom failed "
         "a run has no verdict either.",
     ]
+    judging = bullets[1:]
+    cards = [bullets[0], "The `hero-*` cards repeat the headline verdicts that aren't inconclusive. The "
+             "[speed page](../../user/speed.md) uses them."]
+    groups = [("What each column measures", measured), ("Ratios, intervals and verdicts", judging)]
     if written:
-        bullets.append(flushing(written))
-    bullets.append("The `hero-*` cards repeat the headline verdicts that aren't inconclusive. The [speed page](../../user/speed.md) "
-                   "uses them.")
-    return ["## How to read the tables\n", *(f"- {bullet}" for bullet in bullets), ""]
+        groups.append(("Flushing", [flushing(written)]))
+    groups.append(("The cards", cards))
+    lines = ["## How to read the tables\n"]
+    for heading, group in groups:
+        lines += [f"### {heading}\n", *(f"- {bullet}" for bullet in group), ""]
+    return lines
 
 
 def page(rows, metas, cases, services):
@@ -1002,10 +1018,15 @@ def case_section(case):
     floor = max((item.get("in_flight_floor_ms") or 0 for item in summaries.values() if item.get("requests")), default=0)
     lines = [f"## {case['scenario']}: {title[0].upper()}{title[1:]}, {link_in_words(case['profile'])} ({case['filesystem']})\n",
              sentence(f"{case['link']}: {story(case['scenario'], case['count'], case['file_size'])}, median of {rounds} runs.\n"),
-             "| tool | median | range | vs fetchloom | verdict | CPU | peak memory | largest process | written | disk use | requests | connections | most at once | failed |",
-             "|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
-    for tool, entry in sorted(summaries.items(), key=lambda item: item[1]["median"] or float("inf")):
-        lines.append(f"| {shown_name(tool)} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(tool, judged)} | {verdict_cell(tool, judged)} | {duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['largest'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} | {value_or_na(entry['requests'])} | {value_or_na(entry['connections'])} | {in_flight_text(entry)} | {failure_text(entry)} |")
+             "| tool | median | range | vs fetchloom | verdict | failed |",
+             "|---|---:|---:|---:|---|---:|"]
+    tools = sorted(summaries.items(), key=lambda item: item[1]["median"] or float("inf"))
+    for tool, entry in tools:
+        lines.append(f"| {shown_name(tool)} | {duration(entry['median'])} | {span(entry['low'], entry['high'])} | {ratio_cell(tool, judged)} | {verdict_cell(tool, judged)} | {failure_text(entry)} |")
+    lines += ["", "| tool | CPU | peak memory | largest process | written | disk use | requests | connections | most at once |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for tool, entry in tools:
+        lines.append(f"| {shown_name(tool)} | {duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['largest'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} | {value_or_na(entry['requests'])} | {value_or_na(entry['connections'])} | {in_flight_text(entry)} |")
     lines.append("")
     notes = verdict_lines(case)
     if floor:
@@ -1148,7 +1169,7 @@ def push_table(case):
         if tool != ab.BASE:
             comparison = described(ab.paired(pushed.get(ab.BASE, {}), rounds, seed=f"{SEED}/{case['filesystem']}/{case['profile']}/s11-push/{tool}"))
             ratio = ratio_cell(tool, dict(comparisons={tool: dict(comparison, failed=entry["failures"], rounds=entry["rounds"])}))
-        lines.append(f"| {shown_name(tool)} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio} | "
+        lines.append(f"| {shown_name(tool)} | {duration(entry['median'])} | {span(entry['low'], entry['high'])} | {ratio} | "
                      f"{duration(entry['cpu'])} | {byte_size(entry['memory'])} | {byte_size(entry['written'])} | {byte_size(entry['disk'])} |")
     lines.append("\nThe push copies the first teammate's files into the shared folder, fetchloom into a folder mirror, DVC to a "
                  "local remote, datalad to a sibling and rsync as plain files. The get then fills the second teammate's project "
@@ -1171,7 +1192,7 @@ def ratio_cell(tool, judged):
     if comparison["median_ratio"] is None:
         return "n/a"
     interval = comparison["interval"]
-    shown_interval = f" ({interval_text(comparison)})" if interval and None not in interval else ""
+    shown_interval = f" ({interval[0]:.2f}–{interval[1]:.2f})" if interval and None not in interval else ""
     return f"{comparison['median_ratio']:.2f}{shown_interval}"
 
 
@@ -1183,7 +1204,7 @@ def verdict_cell(tool, judged):
     if comparison is None or comparison["failed"]:
         return ""
     if tool == CONTROL:
-        return "fetchloom again"
+        return "control"
     if tool.startswith(ab.BASE + "+"):
         return "fetchloom variant"
     if judged["withheld"]:
@@ -1238,7 +1259,7 @@ def live_section(service, measured):
              "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, entry in measured["summaries"].items():
         pairs = judged["comparisons"].get(name, {}).get("pairs", "")
-        lines.append(f"| {shown_name(name)} | {duration(entry['median'])} | {duration(entry['low'])} to {duration(entry['high'])} | {ratio_cell(name, judged)} | {pairs} | {duration(entry['cpu'])} | {byte_size(entry['largest'])} | {byte_size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
+        lines.append(f"| {shown_name(name)} | {duration(entry['median'])} | {span(entry['low'], entry['high'])} | {ratio_cell(name, judged)} | {pairs} | {duration(entry['cpu'])} | {byte_size(entry['largest'])} | {byte_size(entry['disk'])} | n/a | {entry['failures']}/{entry['rounds']} |")
     return lines + ["", card_picture(f"live-{service}", service)]
 
 
