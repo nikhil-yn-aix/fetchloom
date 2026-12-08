@@ -620,6 +620,10 @@ body[data-md-color-scheme="slate"] {
   border-radius: 6px;
   overflow: hidden;
 }
+/* a number and its unit stay on one line, in the right-aligned columns that hold them */
+.md-typeset table:not([class]) td[style*="text-align: right"] {
+  white-space: nowrap;
+}
 /* words and code names stay whole in a cell; a table too wide for them scrolls */
 .md-typeset table:not([class]) :is(code, kbd) {
   word-break: normal;
