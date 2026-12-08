@@ -10,12 +10,14 @@ The server here cuts the connection twice, each time after 8 MiB:
 
 ```text
 $ fetchloom add http://127.0.0.1:8765/survey.bin
-Downloading survey.bin · 24.0 MiB · under 10 s left
+Downloading survey.bin · 24.0 MiB · under 10 s
 warning: the connection to 127.0.0.1 broke partway through the file. trying survey.bin again in 394 ms (try 2, more while the file keeps coming)
  Downloaded survey.bin · 24.0 MiB in 955 ms
     Started a project in ~/survey
       Added survey, its files are in data/survey
 ```
+
+The `under 10 s` on the first line is a forecast, from how fast this machine found that host before. A progress bar says how long is left only once it has measured this download's own speed, so a link slower than last time doesn't promise too soon.
 
 Two cuts, one warning: fetchloom warns about a host's trouble at most once every 30 seconds. Each later try asked only for the bytes after the ones it had, with a `Range` request (a request for part of a file), so the first 8 MiB weren't fetched again. A try that made progress doesn't use up your retries, so a link that keeps dying but keeps moving still finishes.
 
@@ -48,7 +50,7 @@ Press Ctrl-C and fetchloom keeps what it has:
 
 ```text
 $ fetchloom add http://127.0.0.1:8766/survey.bin
-Downloading survey.bin · 24.0 MiB · under 10 s left
+Downloading survey.bin · 24.0 MiB · under 10 s
    Stopping (press ctrl-c again to quit at once)
     Stopped, and nothing was added
             the 12.0 MiB downloaded so far is kept, and the next run continues from there
@@ -58,7 +60,7 @@ The exit code is 130. On Windows, Ctrl-Break and closing the console window stop
 
 ```text
 $ fetchloom add http://127.0.0.1:8766/survey.bin
-Downloading survey.bin · 24.0 MiB · under 10 s left
+Downloading survey.bin · 24.0 MiB · under 10 s
  Downloaded survey.bin · 24.0 MiB in 3.0 s · 4.0 MiB/s · 12.0 MiB from an earlier run
 ```
 

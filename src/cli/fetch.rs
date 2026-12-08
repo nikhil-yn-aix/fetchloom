@@ -507,9 +507,6 @@ impl Overall {
             );
             let (total, unknown) = sized(sizes());
             bar.start((unknown == 0).then_some(total), 0);
-            if unknown == 0 {
-                foresee(&bar, &hosts, limits(context));
-            }
             bar
         });
         let sizes = sized(sizes());
@@ -637,8 +634,8 @@ impl Overall {
     }
 
     /// adds the size a download from `host` just told, and once every size is known, says about
-    /// how long the batch takes, which a lone download's bar shows as its own.
-    fn sized(&self, host: &str, bytes: u64) -> Option<String> {
+    /// how long the batch takes on its plain lines.
+    fn sized(&self, host: &str, bytes: u64) {
         let known = {
             let mut length = self
                 .length
@@ -658,10 +655,6 @@ impl Overall {
         if let Some(ticker) = self.ticker.get() {
             ticker.sized(bytes, time.as_deref());
         }
-        if let (Some(bar), Some(time)) = (&self.bar, &time) {
-            bar.foreseen(time.clone());
-        }
-        time
     }
 
     /// counts `bytes` among `host`'s downloads, and once every size is `known`, how long the
@@ -688,15 +681,6 @@ impl Drop for Overall {
         for _ in 0..*self.waiting.get_mut() {
             self.stop.ended(false);
         }
-    }
-}
-
-/// gives `bar` about how long the downloads from `hosts` take under `limits`, where this machine
-/// remembers how fast those hosts are.
-fn foresee(bar: &Bar, hosts: &BTreeMap<String, estimate::Host>, limits: estimate::Limits) {
-    let hosts: Vec<estimate::Host> = hosts.values().cloned().collect();
-    if let Some(time) = estimate::time(&hosts, limits) {
-        bar.foreseen(time.words());
     }
 }
 
@@ -1084,7 +1068,7 @@ impl<'a> Watch<'a> {
 
     /// the download's bar, made when it is first needed. in a batch, it shows once the download
     /// has lasted [`FILE_BAR_AFTER`] and leaves the time left to the batch's bar; alone, it shows
-    /// at once and says about how long it takes until it can tell its own.
+    /// at once.
     fn bar(&self) -> &Bar {
         self.bar.get_or_init(|| {
             // until its server answers, a download says whom it waits for; the answer names it
@@ -1094,11 +1078,7 @@ impl<'a> Watch<'a> {
                 bar.untimed();
                 return bar;
             }
-            let bar = self.output.bar("Connecting", host);
-            if let Some(time) = self.overall.time() {
-                bar.foreseen(time);
-            }
-            bar
+            self.output.bar("Connecting", host)
         })
     }
 
@@ -1534,10 +1514,8 @@ impl<'a> Watch<'a> {
             if let Some(total) = total
                 && !self.sized.swap(true, Ordering::Relaxed)
                 && self.overall.first(self.job, Telling::Size)
-                && let Some(time) = self.overall.sized(&host_of(self.job), total)
-                && self.overall.bar.is_none()
             {
-                self.bar().foreseen(time);
+                self.overall.sized(&host_of(self.job), total);
             }
             self.unbounded
                 .store(total.is_none() && !asked, Ordering::Relaxed);
@@ -4068,9 +4046,57 @@ mod tests {
         assert!(overall.ticker.get().is_some());
     }
 
+    /// a download on a bad link once read `under 10 s left` before a byte came, from the speed
+    /// this machine remembered of its host, and took 25 s. no bar says a time left before it
+    /// measures its own rate: a batch's, nor a lone download's, sized ahead or by its server.
+    #[test]
+    fn no_bar_says_a_time_left_before_it_measures_its_rate() {
+        let remembered = tempfile::tempdir().unwrap();
+        std::fs::write(
+            remembered.path().join(crate::machine::SPEEDS),
+            r#"{"hosts":{"example.org":{"rate":1048576.0,"overhead":0.1,"heard":1}}}"#,
+        )
+        .unwrap();
+        let screen = crate::output::screen::Screen::default();
+        let mut context = Context::new(Output::on_screen(screen.clone()));
+        context.speeds = crate::net::speeds::Speeds::at(Some(remembered.path().to_path_buf()));
+        let job = |label: &str, size| {
+            let mut fetch = Fetch::new(Url::parse("https://example.org/a.bin").unwrap());
+            fetch.expect.size = size;
+            Job {
+                fetch,
+                label: label.to_owned(),
+                dataset: None,
+                named_by_caller: false,
+                again: None,
+            }
+        };
+        let (approval, held) = (Approval::new(crate::settings::ASK_ABOVE), Held::default());
+        let jobs = [job("a/a.bin", Some(1 << 20)), job("a/b.bin", Some(1 << 20))];
+        let batch = Overall::new(&context, &jobs);
+        assert!(screen.shows("2 files"), "{:?}", screen.records());
+        let known = [job("a/d.bin", Some(1 << 20))];
+        let sized = Overall::new(&context, &known);
+        let watch = Watch::new(&known[0], &context.output, &sized, &approval, false, &held);
+        watch.bar();
+        assert!(screen.shows("to example.org"), "{:?}", screen.records());
+        let lone = [job("a/c.bin", None)];
+        let alone = Overall::new(&context, &lone);
+        let watch = Watch::new(&lone[0], &context.output, &alone, &approval, false, &held);
+        watch
+            .on(&Event::Started {
+                total: Some(1 << 20),
+                resumed: 0,
+                resumable: Resumable::Maybe,
+            })
+            .unwrap();
+        assert!(screen.shows("a/c.bin"), "{:?}", screen.records());
+        assert!(!screen.text().contains("left"), "{:?}", screen.records());
+        drop(batch);
+    }
+
     /// a batch ending in 15 s once had a file of it needing 29 s. its files' bars leave the time
-    /// left to the batch's bar, which, as a lone download's bar, says about how long it takes from
-    /// the speed this machine remembers until it can tell its own.
+    /// left to the batch's bar, as a lone download's bar tells its own.
     #[test]
     fn one_bar_tells_a_batchs_time_left() {
         let remembered = tempfile::tempdir().unwrap();
@@ -4109,19 +4135,12 @@ mod tests {
         let approval = Approval::new(crate::settings::ASK_ABOVE);
         let held = Held::default();
         let file = Watch::new(&jobs[0], &context.output, &batch, &approval, false, &held);
-        assert_eq!(file.bar().timing(), (false, None));
-        assert_eq!(
-            batch.bar.as_ref().map(Bar::timing),
-            Some((true, Some("under 10 s".to_owned())))
-        );
+        assert!(!file.bar().timing());
+        assert_eq!(batch.bar.as_ref().map(Bar::timing), Some(true));
         let known = [job("a/d.bin", Some(1 << 20))];
         let sized = Overall::new(&context, &known);
         let watch = Watch::new(&known[0], &context.output, &sized, &approval, false, &held);
-        assert_eq!(
-            watch.bar().timing(),
-            (true, Some("under 10 s".to_owned())),
-            "a size data.lock knows"
-        );
+        assert!(watch.bar().timing(), "a size data.lock knows");
         let lone = [job("a/c.bin", None)];
         let alone = Overall::new(&context, &lone);
         let watch = Watch::new(&lone[0], &context.output, &alone, &approval, false, &held);
@@ -4132,7 +4151,7 @@ mod tests {
                 resumable: Resumable::Maybe,
             })
             .unwrap();
-        assert_eq!(watch.bar().timing(), (true, Some("under 10 s".to_owned())));
+        assert!(watch.bar().timing());
     }
 
     /// a batch's own bar counts its files. so a file of it gets a bar of its own only once it has

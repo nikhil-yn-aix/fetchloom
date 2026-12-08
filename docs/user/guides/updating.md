@@ -24,7 +24,7 @@ On its own `audit` exits 0 whatever it finds. `--check` makes it exit 1 for a fi
 
 ```text
 $ fetchloom lock --upgrade labels
-Downloading labels/labels.csv · 17 B · under 10 s left
+Downloading labels/labels.csv · 17 B · under 10 s
  Downloaded 1 file · 17 B in 7 ms
      Locked labels · 1 file in data.lock
    Upgraded labels · http://127.0.0.1:8765/labels.csv · 1 file changed

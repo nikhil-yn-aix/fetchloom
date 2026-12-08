@@ -100,9 +100,6 @@ struct Moved {
     marks: Mutex<[(Instant, u64); 2]>,
     /// whether the bar leaves its time left to the bar of its batch, so a screen shows one.
     untimed: AtomicBool,
-    /// about how long the transfer takes, as fetchloom foresaw it from the speeds it remembers,
-    /// which the bar shows until it can tell its own time left.
-    foreseen: Mutex<Option<String>>,
     /// how long the rest of a batch whose sizes are unknown takes, as the files done foretell
     /// it, and when they did.
     by_files: Mutex<Option<(Instant, Duration)>>,
@@ -138,7 +135,6 @@ impl Moved {
             heard: AtomicBool::new(false),
             marks: Mutex::new([(Instant::now(), 0); 2]),
             untimed: AtomicBool::new(false),
-            foreseen: Mutex::new(None),
             by_files: Mutex::new(None),
             room: Mutex::new(Room::default()),
             told: Arc::default(),
@@ -238,18 +234,9 @@ impl Moved {
         (rate, left)
     }
 
-    /// what a bar saying `verb` knows of its time left, with `left` its own. a batch's bar tells
-    /// it, so a bar in a batch knows none. the time foreseen shows only while it downloads, never
-    /// while it waits or checks.
-    fn timed(&self, verb: &str, left: Duration) -> Timed {
-        let foreseen = (verb == "Downloading")
-            .then(|| {
-                self.foreseen
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone()
-            })
-            .flatten();
+    /// what a bar knows of its time left, with `left` its own. a batch's bar tells it, so a bar
+    /// in a batch knows none.
+    fn timed(&self, left: Duration) -> Timed {
         let by_files = self
             .by_files
             .lock()
@@ -258,7 +245,6 @@ impl Moved {
             .filter(|left| !left.is_zero());
         Timed {
             left: (!self.untimed.load(Ordering::Relaxed)).then_some(left),
-            foreseen,
             by_files,
         }
     }
@@ -411,16 +397,6 @@ impl Bar {
         self.moved.untimed.store(true, Ordering::Relaxed);
     }
 
-    /// says about how long the transfer takes, as `about 2 min`, until the bar can tell its own
-    /// time left.
-    pub(crate) fn foreseen(&self, time: String) {
-        *self
-            .moved
-            .foreseen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(time);
-    }
-
     /// says the rest of the batch takes about `left` from now, as the files it has done foretell
     /// while their sizes are unknown.
     pub(crate) fn files_left(&self, left: Duration) {
@@ -501,18 +477,10 @@ impl Bar {
         self.moved.heard.load(Ordering::Relaxed)
     }
 
-    /// whether the bar tells a time left of its own, and about how long it was foreseen to take,
-    /// for tests.
+    /// whether the bar tells a time left of its own, for tests.
     #[cfg(test)]
-    pub(crate) fn timing(&self) -> (bool, Option<String>) {
-        (
-            !self.moved.untimed.load(Ordering::Relaxed),
-            self.moved
-                .foreseen
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        )
+    pub(crate) fn timing(&self) -> bool {
+        !self.moved.untimed.load(Ordering::Relaxed)
     }
 
     /// what the bar fills to as it draws it, none while it has no length, for tests.
@@ -714,7 +682,7 @@ fn saying(
                     .unwrap_or_else(|| {
                         // this run's bytes over its own time, as the time left is
                         let (rate, left) = moved.pace(state.pos(), state.len(), Instant::now());
-                        let timed = moved.timed(verb, left);
+                        let timed = moved.timed(left);
                         measure((done, total), rate, state.elapsed(), timed, quiet, stopping)
                     });
                 parted(verb, &mut counters);
@@ -1061,11 +1029,12 @@ fn middle(name: &str, width: usize) -> String {
     format!("{head}~{tail}")
 }
 
-/// what a bar knows of its time left: its own, unless the bar of its batch tells it, and about
-/// how long fetchloom foresaw the transfer taking, shown until the bar can tell its own.
+/// what a bar knows of its time left: its own, unless the bar of its batch tells it. a time
+/// foreseen from the speeds this machine remembers is no measure of this transfer, so a bar
+/// shows none until its own rate settles.
+#[derive(Clone, Copy)]
 struct Timed {
     left: Option<Duration>,
-    foreseen: Option<String>,
     /// the time left the files done foretell, for a batch whose sizes are unknown.
     by_files: Option<Duration>,
 }
@@ -1110,11 +1079,6 @@ fn measure(
             && (elapsed >= STEADY || *left <= elapsed.saturating_mul(REACH))
     });
     let rate = settled.then(|| units::speed(rate));
-    // before its length is known, a bar has yet to start the transfer it foresaw
-    let foreseen = timed
-        .foreseen
-        .filter(|_| timed.left.is_some() && total.is_some() && !still)
-        .map(|foreseen| format!("{foreseen} left"));
     // a batch whose sizes are unknown has its files done to go by
     let by_files = timed
         .by_files
@@ -1125,7 +1089,6 @@ fn measure(
             Some(format!("{} left", units::seconds(whole_up(left)))),
             true,
         ),
-        None if foreseen.is_some() => (foreseen, true),
         None if by_files.is_some() => (by_files, true),
         None if done == 0 && elapsed >= MOMENT && !still => (Some(units::seconds(elapsed)), false),
         None => (None, false),
@@ -1409,8 +1372,9 @@ impl Shared {
         (self.unknown.load(Ordering::Relaxed) == 0).then(|| self.total.load(Ordering::Relaxed))
     }
 
-    /// says what the batch does unless it already has, ending with `time` when one is known. it
-    /// returns whether it said so now.
+    /// says what the batch does unless it already has, ending with `time` when one is known, as a
+    /// plan says it: it was foreseen, not measured, so no time is `left` yet. it returns whether
+    /// it said so now.
     fn begin(&self, time: Option<&str>) -> bool {
         if self.begun.swap(true, Ordering::Relaxed) {
             return false;
@@ -1423,7 +1387,7 @@ impl Shared {
             true,
         );
         match time {
-            Some(time) => (self.say)(verb, &format!("{text} · {time} left")),
+            Some(time) => (self.say)(verb, &format!("{text} · {time}")),
             None => (self.say)(verb, &text),
         }
         true
@@ -1716,7 +1680,6 @@ mod tests {
     ) -> String {
         let timed = Timed {
             left: Some(left),
-            foreseen: None,
             by_files: None,
         };
         measure((done, total), rate, elapsed, timed, quiet, stopping).said()
@@ -1786,7 +1749,6 @@ mod tests {
         let six = Duration::from_secs(6);
         let timed = Timed {
             left: None,
-            foreseen: None,
             by_files: None,
         };
         let mut counters = measure((0, None), 0.0, six, timed, None, false);
@@ -1803,7 +1765,6 @@ mod tests {
     fn a_batch_without_a_total_tells_the_time_its_files_foretell() {
         let timed = |by_files| Timed {
             left: None,
-            foreseen: None,
             by_files,
         };
         let second = Duration::from_secs(1);
@@ -2466,7 +2427,7 @@ mod tests {
         drop(ticker);
         assert_eq!(
             *heard.lock().unwrap(),
-            ["Downloading 2 files · 96 B · under 10 s left"]
+            ["Downloading 2 files · 96 B · under 10 s"]
         );
     }
 
@@ -2674,17 +2635,16 @@ mod tests {
     }
 
     /// a batch ending in 15 s once had a file of it needing 29 s on the line under it: a file's bar
-    /// in a batch tells no time left, the batch's bar does. until a bar can tell its own, it says
-    /// about how long fetchloom foresaw the transfer taking.
+    /// in a batch tells no time left, the batch's bar does. a bar tells none before its rate
+    /// settles, as a time foreseen from the speeds this machine remembers is no measure of it.
     #[test]
-    fn one_time_left_shows_for_a_batch_and_a_foreseen_one_until_then() {
+    fn one_time_left_shows_for_a_batch_once_its_rate_settles() {
         let second = Duration::from_secs(1);
         let mib = 1024 * 1024;
         let rate = 1.9 * 1_048_576.0;
         let at = |elapsed, left: Option<Duration>| {
             let timed = Timed {
                 left,
-                foreseen: Some("about 20 s".to_owned()),
                 by_files: None,
             };
             measure(
@@ -2703,43 +2663,18 @@ mod tests {
         );
         assert_eq!(
             at(2 * second, Some(15 * second)),
-            "8.0/34.0 MiB · about 20 s left",
-            "a rate yet to settle has the time foreseen"
+            "8.0/34.0 MiB",
+            "a rate yet to settle"
         );
         assert_eq!(
             at(4 * second, None),
             "8.0/34.0 MiB · 1.9 MiB/s",
             "a file in a batch"
         );
-        assert_eq!(at(2 * second, None), "8.0/34.0 MiB");
-        let lengthless = Timed {
-            left: Some(Duration::ZERO),
-            foreseen: Some("about 20 s".to_owned()),
-            by_files: None,
-        };
-        let busy = Some(Duration::ZERO);
-        assert_eq!(
-            measure((0, None), 0.0, second, lengthless, busy, false).said(),
-            "",
-            "a bar yet to learn its length"
-        );
-    }
-
-    /// a bar that waits for another fetchloom or checks the bytes an earlier run kept is no
-    /// transfer, so it never shows the time its download was foreseen to take.
-    #[test]
-    fn a_foreseen_time_shows_only_while_a_bar_downloads() {
         let moved = Moved::new(Arc::default());
-        *moved.foreseen.lock().unwrap() = Some("about 20 s".to_owned());
-        let second = Duration::from_secs(1);
-        let downloading = moved.timed("Downloading", second);
-        assert_eq!(downloading.foreseen.as_deref(), Some("about 20 s"));
-        assert_eq!(downloading.left, Some(second));
-        for verb in ["Waiting", "Checking"] {
-            assert_eq!(moved.timed(verb, second).foreseen, None, "{verb}");
-        }
+        assert_eq!(moved.timed(second).left, Some(second));
         moved.untimed.store(true, Ordering::Relaxed);
-        assert_eq!(moved.timed("Downloading", second).left, None);
+        assert_eq!(moved.timed(second).left, None, "a file in a batch");
     }
 
     /// a link sending its bytes in bursts once had its time left climb between them, 17 s to 20 s
