@@ -154,12 +154,11 @@ impl Drop for Server {
 
 /// answers one request, counting how many the server answers at once.
 fn answer(mut stream: TcpStream, site: &Site) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    // macos refuses these on a socket the client already closed, which has nothing to answer
+    let timeout = Some(Duration::from_secs(5));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+        return;
+    }
     let head = head(&mut stream).to_ascii_lowercase();
     let index = {
         let mut heads = site.heads.lock().unwrap();
@@ -285,11 +284,14 @@ fn respond(stream: &mut TcpStream, head: &str, site: &Site, index: usize) {
 
 /// whether the client still holds a connection another thread answers. it waits briefly for a
 /// byte rather than switching to non-blocking, which would also switch the answering thread's
-/// writes.
+/// writes. macos refuses the wait on a socket the client closed.
 fn held(stream: &TcpStream) -> bool {
-    stream
+    if stream
         .set_read_timeout(Some(Duration::from_millis(1)))
-        .unwrap();
+        .is_err()
+    {
+        return false;
+    }
     match stream.peek(&mut [0u8; 1]) {
         Ok(read) => read > 0,
         Err(err) => matches!(
