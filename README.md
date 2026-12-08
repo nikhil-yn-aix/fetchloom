@@ -35,7 +35,7 @@ It's for researchers, labs and machine learning teams who need their results to 
 - **Find data by name.** `fetchloom add iris` searches Hugging Face, Kaggle, Zenodo, GEO and OpenNeuro, and lets you pick the right one. `fetchloom search` lists matches with their size and downloads. Scripts name the exact id, so nothing is ever picked for them.
 - **Every data site, one tool.** Hugging Face, Kaggle, Zenodo, figshare, Dataverse, Dryad, OSF, GEO, ENA, DANDI, OpenNeuro, GitHub, S3, Google Cloud Storage, Azure, Google Drive, plain links and DOIs. [All sources](https://nikhil-yn-aix.github.io/fetchloom/user/reference/sources/)
 - **Each file stored once.** One shared cache holds every file, and projects get them by reflink or hardlink, so ten projects using a dataset cost one copy.
-- **Built for flaky networks.** A download that dies at 90% picks up where it stopped. Mirrors and offline mode keep work going when a site is slow or gone.
+- **Built for slow and flaky internet.** A download that dies at 90% picks up where it stopped. Mirrors and offline mode keep work going when a site is slow or gone.
 - **Ready for scripts and agents.** `--json` output, stable exit codes, Python and R helpers, a GitHub Action and an agent skill.
 - **One small program.** A single binary for Linux, macOS and Windows, with nothing else to install.
 
