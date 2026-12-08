@@ -1,8 +1,16 @@
 # Install
 
-This page installs fetchloom, checks that it runs and shows how to remove it again.
+This page installs fetchloom, checks that it runs and shows how to remove it again. Every way gets the same program; pick the one that fits how you already install tools.
 
-**Coming soon.** The first release, 0.1.0, is almost out. Until it's out, the installers and `pip` have nothing to fetch; build from source with `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom`, which needs [Rust](https://rustup.rs).
+| You use | Run |
+|---|---|
+| Linux or macOS | the one-line installer [below](#linux-and-macos) |
+| Windows | the PowerShell line [below](#windows) |
+| Debian or Ubuntu | [apt](#debian-and-ubuntu), or the `.deb` from a [release](#a-release-file-by-hand) |
+| Python | `pip install fetchloom`, `uv tool install fetchloom` or `pipx install fetchloom` |
+| Rust | `cargo install --locked fetchloom` |
+| GitHub Actions | the [fetchloom action](../guides/scripts-and-ci.md) |
+| None of these | a [release file by hand](#a-release-file-by-hand) |
 
 ## Supported systems
 
@@ -32,7 +40,9 @@ next: open a new terminal and run fetchloom to see the first steps
 
 The script adds `~/.local/bin` to your `PATH` in your shell profiles when it's missing. `FETCHLOOM_NO_MODIFY_PATH=1` before `sh` keeps it out of them. To install another version, add `-s -- 0.1.0` after `sh`.
 
-On Debian and Ubuntu you can use apt instead. The repository is signed. It's a flat repository, one folder with no release names, so its line ends in `./`:
+## Debian and Ubuntu
+
+The repository is signed. It's a flat repository, one folder with no release names, so its line ends in `./`:
 
 ```sh
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -58,7 +68,20 @@ pip install fetchloom
 cargo install --locked fetchloom
 ```
 
-`pip install fetchloom` brings the same program plus the [Python helper](../reference/python-and-r.md), and needs Python 3.10 or later. `cargo install` builds from source, with Rust 1.100 or later.
+`pip install fetchloom` brings the same program plus the [Python helper](../reference/python-and-r.md), and needs Python 3.10 or later. To have the command alone, in an environment of its own, use `uv tool install fetchloom` or `pipx install fetchloom`. `cargo install` builds from source, with Rust 1.100 or later.
+
+## A release file by hand
+
+Every [release](https://github.com/nikhil-yn-aix/fetchloom/releases/latest) lists its files with a `SHA256SUMS`. Take the one for your system:
+
+| System | File |
+|---|---|
+| Linux, x86_64 or arm64 | `fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz` or `fetchloom-0.1.0-aarch64-unknown-linux-musl.tar.gz` |
+| macOS, Apple Silicon or Intel | `fetchloom-0.1.0-aarch64-apple-darwin.tar.gz` or `fetchloom-0.1.0-x86_64-apple-darwin.tar.gz` |
+| Windows, x86_64 or arm64 | `fetchloom-0.1.0-x86_64-pc-windows-msvc.zip` or `fetchloom-0.1.0-aarch64-pc-windows-msvc.zip` |
+| Debian or Ubuntu, x86_64 or arm64 | `fetchloom_0.1.0_amd64.deb` or `fetchloom_0.1.0_arm64.deb` |
+
+Each archive holds one folder with the `fetchloom` program, its manual page and licenses. Put the program in a folder on your `PATH`. Install a `.deb` with `sudo apt install ./fetchloom_0.1.0_amd64.deb`.
 
 ## Check that it works
 
@@ -77,7 +100,7 @@ To check where a release came from, as well as its checksum, download its archiv
 
 ## Update
 
-Run the same installer again; it replaces the program and leaves your projects alone. With `pip`, `pip install -U fetchloom`; with `cargo`, `cargo install --locked --force fetchloom`; with apt, `sudo apt update && sudo apt upgrade`. A project that needs a newer release says so and links here.
+Run the same installer again; it replaces the program and leaves your projects alone. With `pip`, `pip install -U fetchloom`; with uv, `uv tool upgrade fetchloom`; with pipx, `pipx upgrade fetchloom`; with `cargo`, `cargo install --locked --force fetchloom`; with apt, `sudo apt update && sudo apt upgrade`. A project that needs a newer release says so and links here.
 
 ## Uninstall
 
@@ -89,8 +112,10 @@ Run the same installer again; it replaces the program and leaves your projects a
 |---|---|
 | `install.sh` | delete `~/.local/bin/fetchloom`, and `~/.local/bin/fl` only if it links to it; then edit your shell profiles |
 | `install.ps1` | delete `%LOCALAPPDATA%\Programs\fetchloom` and take its `bin` folder out of your user `PATH` |
-| apt | `sudo apt remove fetchloom` |
+| apt or a `.deb` | `sudo apt remove fetchloom` |
 | `pip` or `cargo` | `pip uninstall fetchloom` or `cargo uninstall fetchloom` |
+| uv or pipx | `uv tool uninstall fetchloom` or `pipx uninstall fetchloom` |
+| a release file | delete the program where you put it |
 
 In each shell profile the installer edited, delete the `# added by the fetchloom installer` line and the `export PATH` line under it.
 

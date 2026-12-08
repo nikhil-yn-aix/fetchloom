@@ -22,9 +22,6 @@
   <a href="https://github.com/nikhil-yn-aix/fetchloom/blob/main/CHANGELOG.md">Changelog</a>
 </p>
 
-> [!NOTE]
-> The first release, 0.1.0, is coming soon. Until it's out, build fetchloom from source with `cargo install --locked --git https://github.com/nikhil-yn-aix/fetchloom`.
-
 fetchloom keeps a project's research data exact. A paper says "data from Zenodo", a script downloads a link that later moves, and a teammate quietly ends up with different files. fetchloom records exactly which files your project uses and puts those same bytes in place on every laptop, cluster and CI runner that clones it. Think of it as a lockfile for data, as `requirements.txt` or `package-lock.json` is for code.
 
 It's for researchers, labs and machine learning teams who need their results to rest on the same data everywhere.
@@ -84,7 +81,7 @@ curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/i
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.ps1 | iex"
 ```
 
-Or `pip install fetchloom`, which adds the Python helper, or `cargo install --locked fetchloom`. The installers check every download against the release's checksums and also add `fl` as a short name. [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each system and how to uninstall.
+Or `pip install fetchloom`, which adds the Python helper; `uv tool install fetchloom` or `pipx install fetchloom`; `cargo install --locked fetchloom`; or apt on Debian and Ubuntu. The installers check every download against the release's checksums and also add `fl` as a short name. [Install](https://nikhil-yn-aix.github.io/fetchloom/user/start/install/) covers each way, the release files and how to uninstall.
 
 ## Learn more
 
