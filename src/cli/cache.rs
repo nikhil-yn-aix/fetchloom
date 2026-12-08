@@ -1007,6 +1007,31 @@ pub(in crate::cli) fn needing(
     Ok(found)
 }
 
+/// of `projects`, those that may still hold changed bytes of `objects`: each goes once every file
+/// its state places from them is `set_right`, as one a sync there already put back is. one whose
+/// state places none of them may hold them anyway, so it stays.
+pub(in crate::cli) fn still_linked(
+    projects: Vec<PathBuf>,
+    objects: &HashSet<Sha256>,
+    set_right: &dyn Fn(&Path, &Sha256) -> bool,
+) -> Vec<PathBuf> {
+    projects
+        .into_iter()
+        .filter(|root| {
+            let (state, _) = Project::at(root.clone()).state();
+            let mut placed = state
+                .files
+                .iter()
+                .filter(|(_, placed)| objects.contains(&placed.sha256))
+                .peekable();
+            placed.peek().is_none()
+                || placed.any(|(path, placed)| {
+                    !set_right(&crate::project::native(root, path), &placed.sha256)
+                })
+        })
+        .collect()
+}
+
 /// whether `here` and `root` name one project folder.
 fn same_project(here: &Path, root: &Path) -> bool {
     here == root

@@ -2985,8 +2985,13 @@ fn shared_with(
     if linked.is_empty() {
         return Vec::new();
     }
-    crate::cli::cache::needing(cache, (&project.root, None), &linked, stop)
-        .map_or_default(|needing| needing.others)
+    // a project a sync already set right links the cache's copy, which holds the pinned bytes again
+    let set_right = |file: &Path, sha256: &Sha256| {
+        crate::volume::is_same_file(file, &cache.object_path(sha256))
+    };
+    crate::cli::cache::needing(cache, (&project.root, None), &linked, stop).map_or_default(
+        |needing| crate::cli::cache::still_linked(needing.others, &linked, &set_right),
+    )
 }
 
 /// counts a replaced file as restored when no edit of this project's put it in the survey.

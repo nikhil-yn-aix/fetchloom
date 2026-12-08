@@ -1021,8 +1021,18 @@ fn linked_copies(
     let objects = linked.iter().map(|target| target.sha256).collect();
     // the other projects only word a hint, so one that cannot be read leaves it out, but a stop
     // ends status as anywhere else
+    // a project a sync already set right no longer shares a file here that holds the changed bytes
+    let holding: Vec<PathBuf> = linked
+        .iter()
+        .map(|target| native(root, &target.path))
+        .collect();
+    let set_right = |file: &std::path::Path, _: &Sha256| {
+        !holding
+            .iter()
+            .any(|here| crate::volume::is_same_file(file, here))
+    };
     let shared = match super::cache::needing(cache, (root, None), &objects, stop) {
-        Ok(needing) => needing.others,
+        Ok(needing) => super::cache::still_linked(needing.others, &objects, &set_right),
         Err(error) if error.kind == crate::error::Kind::Interrupted => return Err(error),
         Err(error) => {
             tracing::debug!(%error, "could not tell which projects share a changed copy");

@@ -1509,7 +1509,7 @@ fn status_verify_counts_the_download_a_changed_link_needs() -> Result {
 
 /// an edit through one project's link changes the other's file too: status and the sync that puts
 /// it back name the project that shares the copy, and once the cache holds the pinned bytes again,
-/// the edited project's file is told as linked no more.
+/// the edited project's file is told as linked no more, and the project set right is named no more.
 #[test]
 fn a_change_through_a_shared_link_names_the_other_project() -> Result {
     let sandbox = Sandbox::new()?;
@@ -1540,13 +1540,20 @@ fn a_change_through_a_shared_link_names_the_other_project() -> Result {
     let stderr = text(&synced.stderr)?;
     assert_eq!(synced.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains(&shared(&sandbox.work())), "{stderr}");
-    let status = text(&sandbox.run(&["status"])?.stdout)?;
+    let status = sandbox.run(&["status"])?;
+    let (stdout, stderr) = (text(&status.stdout)?, text(&status.stderr)?);
     assert!(
-        status.contains(
+        stdout.contains(
             "Damaged data/iris/iris.csv · was linked to the cache's copy, which was changed"
         ),
-        "{status}"
+        "{stdout}"
     );
+    // the other project holds the pinned bytes again, so neither status nor sync sends anyone there
+    assert!(!stderr.contains("places the same files"), "{stderr}");
+    let synced = sandbox.run(&["sync"])?;
+    let stderr = text(&synced.stderr)?;
+    assert_eq!(synced.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("places the same files"), "{stderr}");
     Ok(())
 }
 
