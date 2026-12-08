@@ -14,7 +14,7 @@ $ fetchloom cache
 
 Your data folder usually shares bytes with the cache by link, so two copies cost one. [Cache and placement](../concepts/cache-and-placement.md) explains how.
 
-A `Copies` line counts files in projects that are copies of cached files rather than links, and says why when it can tell, as when Linux kept a teammate from linking files you downloaded into a [shared cache](../guides/teams.md#links-or-copies). In a cache a group shares, `cache` also warns with `cache.unshared` about a folder the group can't write to, and names its owner.
+`Used by` lists every project registered with the cache, and `Needed` counts those that need some of its files. After a `remove` they can differ, as in `Needed 45.8 KiB by 2 of 3 projects`. A `Copies` line counts files in projects that are copies of cached files rather than links, and says why when it can tell, as when Linux kept a teammate from linking files you downloaded into a [shared cache](../guides/teams.md#links-or-copies). In a cache a group shares, `cache` also warns with `cache.unshared` about a folder the group can't write to, and names its owner.
 
 ## Drop, remove or gc?
 

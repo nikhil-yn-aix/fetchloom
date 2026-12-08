@@ -116,7 +116,7 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
     if unfinished.downloads > 0 {
         output.label("Unfinished", &unfinished_line(&unfinished));
     }
-    tell_usage(output, &usage, needing, blocked);
+    tell_usage(output, &usage, (needing, projects.len()), blocked);
     if usage.unneeded_objects > 0 {
         tell_waiting(output, &waiting);
     }
@@ -235,13 +235,15 @@ fn tell_waiting(output: &Output, waiting: &[WaitingIn]) {
     output.hint(&text);
 }
 
-fn tell_usage(output: &Output, usage: &Usage, projects: usize, blocked: bool) {
+/// tells where the cache's space goes, with `projects` saying how many of the projects that use
+/// the cache need any of its files, of how many.
+fn tell_usage(output: &Output, usage: &Usage, projects: (usize, usize), blocked: bool) {
     if usage.objects == 0 {
         output.done("Ok", "the cache has no data files");
         return;
     }
     // a project's needed files may all be empty, so the objects tell, not the bytes
-    if projects > 0 && usage.objects > usage.unneeded_objects {
+    if projects.0 > 0 && usage.objects > usage.unneeded_objects {
         output.label("Needed", &needed_line(usage, projects));
     }
     let unneeded = unneeded_line(usage, blocked);
@@ -262,12 +264,15 @@ fn tell_usage(output: &Output, usage: &Usage, projects: usize, blocked: bool) {
     }
 }
 
-fn needed_line(usage: &Usage, projects: usize) -> String {
-    let mut line = format!(
-        "{} by {}",
-        units::size(usage.needed),
-        units::count(projects as u64, "project", "projects")
-    );
+/// what the projects need, by how many of the projects that use the cache: a project that uses it
+/// may need none of its files now, as after a `remove`.
+fn needed_line(usage: &Usage, (needing, using): (usize, usize)) -> String {
+    let by = if needing < using {
+        format!("{needing} of {using} projects")
+    } else {
+        units::count(needing as u64, "project", "projects")
+    };
+    let mut line = format!("{} by {by}", units::size(usage.needed));
     if usage.linked > 0 {
         line.push_str(" · ");
         line.push_str(&linked_part(usage.linked, usage.needed));
@@ -1993,6 +1998,19 @@ mod tests {
             .unwrap();
         let refused = walk().unwrap_err();
         assert!(refused.contains("larger than"), "{refused}");
+    }
+
+    /// a project that uses the cache but needs none of its files, as after a `remove`, is still
+    /// listed as using it, so the count says of how many.
+    #[test]
+    fn the_needed_line_counts_projects_of_those_that_use_the_cache() {
+        let usage = Usage {
+            needed: 1024,
+            ..Usage::default()
+        };
+        assert_eq!(needed_line(&usage, (2, 3)), "1.0 KiB by 2 of 3 projects");
+        assert_eq!(needed_line(&usage, (1, 1)), "1.0 KiB by 1 project");
+        assert_eq!(needed_line(&usage, (2, 2)), "1.0 KiB by 2 projects");
     }
 
     #[test]
