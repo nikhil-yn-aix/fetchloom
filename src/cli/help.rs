@@ -43,9 +43,10 @@ a mirror is a folder, web server or S3 bucket that keeps pinned files, such
 as a lab disk. fetchloom asks the mirrors you name before the sources, and
 `fetchloom push` copies a project's pinned files into a folder or bucket.
 
-commit data.toml and data.lock with your code, and data.lock.d once it is
-there: each big dataset keeps its file list in it. leave data/ out. anyone
-who clones the project runs `fetchloom sync` to place the pinned files.
+commit data.toml and data.lock with your code. a dataset of more than 50,000
+files keeps its file list in data.lock.d, a folder fetchloom makes beside
+data.lock; commit it too once it is there. leave data/ out. anyone who
+clones the project runs `fetchloom sync` to place the pinned files.
 sync warns when it keeps edited or conflicting files.
 `fetchloom status` shows what differs.
 
