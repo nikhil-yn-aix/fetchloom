@@ -1899,6 +1899,50 @@ impl Cache {
 /// nothing new, so the help names a cache of the person's own.
 pub(crate) const READ_ONLY: &str = "the cache is read-only for you, as a shared cache may be: set FETCHLOOM_CACHE to a folder you may write to, or ask whoever keeps the shared cache to add what you need";
 
+/// the help for the cache at `root`, which refused this account: [`READ_ONLY`], unless the account
+/// may not even open the cache's folder, as a group's cache refuses a user outside the group.
+pub(crate) fn refused_help(root: &Path) -> String {
+    #[cfg(unix)]
+    if let Some(help) = unopened_help(root, &sharing::in_group, &said_user) {
+        return help;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    READ_ONLY.to_owned()
+}
+
+/// the help for a cache folder at `root` this account may not list or enter, if it is one. `member`
+/// says whether this user is in a group, and `name` names a user.
+#[cfg(unix)]
+fn unopened_help(
+    root: &Path,
+    member: &dyn Fn(u32) -> bool,
+    name: &dyn Fn(u32) -> String,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let denied = |result: io::Result<()>| {
+        result.is_err_and(|err| err.kind() == io::ErrorKind::PermissionDenied)
+    };
+    let closed = denied(fs::read_dir(root).map(drop))
+        || denied(fs::symlink_metadata(root.join("objects")).map(drop));
+    if !closed {
+        return None;
+    }
+    let found = fs::metadata(root).ok()?;
+    let owner = name(found.uid());
+    Some(
+        if sharing::group_shares(found.mode()) && !member(found.gid()) {
+            format!(
+                "you may not open the cache's folder, which a group you are not in shares: ask {owner}, who keeps it, to add you to that group, or set FETCHLOOM_CACHE to a folder of your own"
+            )
+        } else {
+            format!(
+                "you may not open the cache's folder, which belongs to {owner}: ask them to let you in, or set FETCHLOOM_CACHE to a folder of your own"
+            )
+        },
+    )
+}
+
 /// whether `err`, from writing in the cache, says the cache is read-only for this account. on
 /// windows a refused write is more often a file another program holds open.
 pub(crate) fn read_only(err: &io::Error) -> bool {
@@ -3267,6 +3311,42 @@ pub(crate) mod tests {
             assert_eq!(error.help.as_deref(), Some(help.as_str()), "{mode:o}");
         }
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// a user outside the group a cache is shared with may not even open it, so the help says that
+    /// and how to get in, rather than calling the cache read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_this_user_may_not_open_is_not_called_read_only() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if rustix::process::geteuid().is_root() {
+            return crate::test_skips::skip("unprivileged", "root ignores file permissions");
+        }
+        let (_dir, cache) = cache();
+        let root = cache.root.clone();
+        let name = |_: u32| "alice".to_owned();
+        assert_eq!(unopened_help(&root, &|_| true, &name), None, "it opens");
+        // as `chmod 2770` makes a lab's cache, seen by a user outside its group
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o2070)).unwrap();
+        let kept = fs::metadata(&root).unwrap().mode() & 0o7777 == 0o2070;
+        let outside = unopened_help(&root, &|_| false, &name);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+        let private = unopened_help(&root, &|_| false, &name);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        if kept {
+            assert_eq!(
+                outside.as_deref(),
+                Some(
+                    "you may not open the cache's folder, which a group you are not in shares: ask alice, who keeps it, to add you to that group, or set FETCHLOOM_CACHE to a folder of your own"
+                )
+            );
+        }
+        assert_eq!(
+            private.as_deref(),
+            Some(
+                "you may not open the cache's folder, which belongs to alice: ask them to let you in, or set FETCHLOOM_CACHE to a folder of your own"
+            )
+        );
     }
 
     #[test]

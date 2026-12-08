@@ -74,6 +74,8 @@ chmod 2770 /scratch/lab/fetchloom-cache
 
 Each member sets `FETCHLOOM_CACHE=/scratch/lab/fetchloom-cache`. fetchloom gives the group write on every folder it makes there, whatever the member's umask. A folder made or changed some other way can still lock the group out. Then `sync`, `status` and `fetchloom cache` warn with `cache.unshared`, name the folder, and name who owns it, since only they can run the `chmod` that fixes it.
 
+Someone outside the group can't open the cache at all. fetchloom says so and suggests asking to join the group, or setting `FETCHLOOM_CACHE` to a folder of their own.
+
 `cache gc` reads every project that uses the cache, to keep what each one needs, so every project has to be reachable by the group: its `data.toml` and `data.lock` readable, and every folder above it one the group may enter. A project in a home folder only its owner may enter, as Ubuntu makes them, stops gc for everyone. gc then keeps every file and names the folder that blocks it. Keep projects on the shared disk, or let the group through that folder.
 
 A team that would rather not share write access can share a mirror instead: everyone's cache stays private, and files move between them by SHA-256.

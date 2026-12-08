@@ -740,7 +740,7 @@ fn open_unheld() -> Result<Cache, Error> {
         // a cache folder that is there but takes no write is read-only for this account, as an
         // empty shared cache may be. a folder that could not be made is the container case below
         if existed && crate::cache::read_only(&err) {
-            return error.help(crate::cache::READ_ONLY);
+            return error.help(crate::cache::refused_help(&root));
         }
         moved_by_variable(error, &err, &root)
     })?;
