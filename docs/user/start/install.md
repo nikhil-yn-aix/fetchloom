@@ -29,7 +29,7 @@ The Linux programs are static, so they don't depend on your distribution's libra
 curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh
 ```
 
-The script picks the build for your machine (Linux or macOS, x86_64 or arm64), downloads it with a file of checksums and compares the archive's SHA-256 with it. It runs the program once to see that it works, and only then moves it into `~/.local/bin`. If anything fails, it says so and leaves what you had alone.
+The script picks the build for your machine (Linux or macOS, x86_64 or arm64), downloads it with a file of checksums and compares the archive's SHA-256 with it. It runs the program once to see that it works, and only then moves it into `~/.local/bin`. Its manual page goes in `~/.local/share/man/man1`, where `man fetchloom` finds it. If anything fails, it says so and leaves what you had alone.
 
 ```text
 installed fetchloom 0.1.0 in /home/you/.local/bin
@@ -110,7 +110,7 @@ Run the same installer again; it replaces the program and leaves your projects a
 
 | installed with | remove with |
 |---|---|
-| `install.sh` | delete `~/.local/bin/fetchloom`, and `~/.local/bin/fl` only if it links to it; then edit your shell profiles |
+| `install.sh` | delete `~/.local/bin/fetchloom`, `~/.local/share/man/man1/fetchloom.1`, and `~/.local/bin/fl` only if it links to it; then edit your shell profiles |
 | `install.ps1` | delete `%LOCALAPPDATA%\Programs\fetchloom` and take its `bin` folder out of your user `PATH` |
 | apt or a `.deb` | `sudo apt remove fetchloom` |
 | `pip` or `cargo` | `pip uninstall fetchloom` or `cargo uninstall fetchloom` |

@@ -1,7 +1,7 @@
 #!/bin/sh
 # installs fetchloom from a github release into ~/.local/bin, with fl as a short name for it
 # there unless another fl would be hidden, and adds that folder to PATH in your shell profiles
-# when PATH lacks it.
+# when PATH lacks it. its manual page goes in ~/.local/share/man/man1, where man finds it.
 #
 #   curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh
 #   curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh -s -- 0.1.0
@@ -185,6 +185,16 @@ fi
 check_destination
 mv -f "$folder/fetchloom" "$bin_dir/fetchloom"
 echo "installed $installed in $bin_dir"
+
+# man looks in ../share/man beside each folder of PATH. the program works without its page, so a
+# page that cannot go there leaves the install standing
+man_dir=$HOME/.local/share/man/man1
+if [ -f "$folder/fetchloom.1" ]; then
+    if [ -d "$man_dir/fetchloom.1" ] ||
+        ! { mkdir -p "$man_dir" && mv -f "$folder/fetchloom.1" "$man_dir/fetchloom.1"; } 2> /dev/null; then
+        echo "warning: the manual page was not put in $man_dir; fetchloom itself is installed" >&2
+    fi
+fi
 
 # fl is a link beside fetchloom, so it runs whatever version is installed. it is made only where
 # no other fl would be hidden or replaced, and a link made before is kept

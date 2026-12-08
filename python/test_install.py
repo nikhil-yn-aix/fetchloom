@@ -91,7 +91,7 @@ class LocalRelease(unittest.TestCase):
         with opener.open(self.url + "/", timeout=5) as response:
             self.assertEqual(response.status, 200)
 
-    def package(self, matching=True, exit_code=0, build="", said="fetchloom 0.1.0", flat=False):
+    def package(self, matching=True, exit_code=0, build="", said="fetchloom 0.1.0", flat=False, manual=None):
         name = f"fetchloom-0.1.0-{self.target}"
         executable = (
             '#!/bin/sh\nprintf ran > "$HOME/executed"\n'
@@ -104,6 +104,11 @@ class LocalRelease(unittest.TestCase):
             entry.mode = 0o755
             entry.size = len(executable)
             packed.addfile(entry, io.BytesIO(executable))
+            if manual is not None:
+                page = tarfile.TarInfo(f"{name}/fetchloom.1")
+                page.mode = 0o644
+                page.size = len(manual)
+                packed.addfile(page, io.BytesIO(manual))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest() if matching else "0" * 64
         (self.release / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
         return executable
@@ -127,6 +132,25 @@ class InstallerChecks(LocalRelease):
         self.assertEqual((self.home / "executed").read_text(), "ran")
         self.assertEqual(self.profile.read_text(), "# existing profile\n")
         self.assertIn("installed fetchloom 0.1.0", result.stdout)
+
+    def test_the_manual_page_goes_where_man_finds_it(self):
+        self.package(manual=b".TH FETCHLOOM 1\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        page = self.home / ".local/share/man/man1/fetchloom.1"
+        self.assertEqual(page.read_bytes(), b".TH FETCHLOOM 1\n")
+        self.assertEqual(result.stderr, "")
+
+    def test_a_manual_page_that_cannot_be_placed_leaves_the_install_standing(self):
+        executable = self.package(manual=b".TH FETCHLOOM 1\n")
+        # a file where the folder of manual pages belongs
+        (self.home / ".local/share").write_text("not a folder\n", encoding="utf-8")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.bin.read_bytes(), executable)
+        self.assertEqual(result.stderr, f"warning: the manual page was not put in {self.home}/.local/share/man/man1; "
+                                        "fetchloom itself is installed\n")
+        self.assertIn("next: add", result.stdout)
 
     def test_wrong_digest_neither_executes_nor_replaces(self):
         self.package(matching=False)
