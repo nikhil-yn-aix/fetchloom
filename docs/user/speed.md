@@ -49,7 +49,13 @@ Where the link itself is the limit, fetchloom matches the best tool and no more.
 
 ## Where it is slower, and why
 
-fetchloom flushes each file to disk before the cache trusts it by name, so a power cut can't leave a file that looks finished but isn't. curl, pooch and plain rsync don't flush, and where many small files arrive quickly that shows:
+Almost every slower case has one cause: fetchloom waits for each file to reach the disk.
+
+When a program saves a file, your computer first holds the bytes in memory and writes them to the disk a moment later. That's fast, but if the power dies in that moment the file can end up with missing or garbage bytes. Waiting until the bytes are really on the disk is called a flush.
+
+fetchloom flushes every file before it enters the cache, because the cache names each file by its fingerprint and every project trusts that name from then on. A file with the right name and the wrong bytes would break that promise for all of them. curl, pooch and plain rsync don't flush, so they finish sooner but leave the gap open. On Linux it keeps the cost down by flushing a large batch of small downloads in one go instead of one by one. There's no switch to turn it off, since one damaged file in a shared cache would reach every project that uses it.
+
+The cost shows where many small files arrive quickly. The benchmark also ran curl and rsync with a flush added, to show what the same safety costs them:
 
 - **10,000 tiny files, local network:** 3.0 s against 2.2 s for curl, and 2.4 s for curl followed by a flush.
 - **A zip of 10,000 tiny files, at home:** 4.7 s against 4.3 s for curl, and 4.6 s for curl followed by a flush.
