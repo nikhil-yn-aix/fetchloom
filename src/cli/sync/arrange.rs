@@ -2985,9 +2985,14 @@ fn shared_with(
     if linked.is_empty() {
         return Vec::new();
     }
-    // a project a sync already set right links the cache's copy, which holds the pinned bytes again
+    // a project a sync already set right links the cache's copy, which holds the pinned bytes
+    // again, or placed a clone or copy that none of the changed copies the cache marked can be
+    let marks = cache.marks().unwrap_or_default();
     let set_right = |file: &Path, sha256: &Sha256| {
         crate::volume::is_same_file(file, &cache.object_path(sha256))
+            || marks.get(sha256).is_some_and(|mark| {
+                !crate::cache::Identity::of(file).is_ok_and(|copy| mark.copies.contains(&copy))
+            })
     };
     crate::cli::cache::needing(cache, (&project.root, None), &linked, stop).map_or_default(
         |needing| crate::cli::cache::still_linked(needing.others, &linked, &set_right),
