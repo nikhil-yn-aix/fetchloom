@@ -39,7 +39,7 @@ The guard counts what is *written*, never what a header claims, because the head
 
 [Environment](../user/reference/environment.md) has the defaults.
 
-The ratio is checked after 4 MiB, so a small file of zeros doesn't trip it. Deflate can't exceed about 1032 to 1, so 1000 admits nearly all zip data while still stopping bzip2, xz and zstd bombs. The room check refuses an archive that won't fit before the disk fills, and `-y` doesn't lift it. Decoder memory is checked from the header before decoding starts.
+The ratio is checked after 4 MiB, so a small file of zeros doesn't trip it. Deflate can't exceed about 1032 to 1, so 1000 admits nearly all zip data while still stopping bzip2, xz and zstd bombs. The room check refuses an archive that won't fit before the disk fills, and `-y` doesn't lift it. The refused archive is then read to its end without writing (`files_take` in `src/archive.rs`, `decompresses_to` for one compressed file), so the error can say what its files take. No source states that before the download, so the space check before it counts an archive's files as no larger than the archive and says so. Decoder memory is checked from the header before decoding starts.
 
 ## What is refused
 

@@ -71,6 +71,23 @@ $ fetchloom cache gc --now
 
 `gc` frees only what no registered project needs (each sync registers its project), and waits a day by default. `--now` skips the wait. A project whose `data.toml` is gone stops being registered, and its files become free.
 
+## Unfinished downloads
+
+A download that stopped partway, from Ctrl-C, a dropped connection or a full disk, keeps what arrived in the cache's `partial` folder, so the next run goes on from there. Those bytes take space too, and `fetchloom cache` shows them:
+
+```text
+$ fetchloom cache
+      Cache ~/.cache/fetchloom · 0 files · 0 B in files, 0 B on disk
+ Unfinished 1 download · 10.3 MiB, which a later run continues where the server allows
+         Ok the cache has no data files
+  hint: `fetchloom cache gc --now` also frees unfinished downloads no fetchloom is running; those start over next time
+$ fetchloom cache gc --now
+    Removed 2 leftover items · 10.3 MiB of unfinished downloads and temporary files
+    Cleaned the cache; no project needs any of its files
+```
+
+Free them when you won't finish those downloads. A freed download starts over next time, so if you want to finish one on a full disk, free other space first. A download a running fetchloom is working on stays.
+
 ## Check it worked
 
 ```text

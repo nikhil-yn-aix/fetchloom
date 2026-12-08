@@ -102,6 +102,35 @@ error: downloading 3 files needs 16.6 KiB, and fetchloom cannot ask you here
 
 Exit 1. A download over `ask_above` (10 GiB by default) needs a yes, and nobody can answer in a script or in CI. Add `--yes` once you approve; [scripts and CI](guides/scripts-and-ci.md) has the rest.
 
+## The disk holding the cache is full
+
+```text
+error: could not write to the cache: the disk holding the cache at ~/.cache/fetchloom is full
+  help: free some space on that disk, then run `fetchloom add http://127.0.0.1:8766/survey.bin` again to go on from the 10.3 MiB this download kept, if its server lets it. `fetchloom cache gc --now` frees unfinished downloads, this one too, though it then starts over
+```
+
+Exit 50. The disk filled while a file downloaded. What arrived stays in the cache's `partial` folder, so it takes space there too, and the next run goes on from it when the server allows. Free space elsewhere on that disk to keep it. `fetchloom cache` shows what unfinished downloads take, and [free space](workflows/free-space.md#unfinished-downloads) says how to free them. Or set `FETCHLOOM_CACHE` to a folder on a bigger disk.
+
+## A download needs more room than the disk has
+
+```text
+error: downloading and unpacking pkg.tar.gz needs at least 11.1 MiB on the disk holding the cache at ~/.cache/fetchloom, which has 7.6 MiB free
+  that counts each archive's files as taking no more room than the archive itself; they often take more, and how much more shows only as it unpacks
+  help: free space on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run `fetchloom add http://127.0.0.1:8766/pkg.tar.gz` again. add --yes to go on anyway, as on a disk that compresses what it stores
+```
+
+Exit 1, before anything downloads. At a terminal it asks instead. For an archive the number is a floor: the archive, plus its files counted as no bigger than the archive. A compressed archive's files are usually bigger, and no site says by how much, so free more than it asks. If the files can wait, `--no-extract` keeps the archive packed and needs only its own size. `--yes` goes on anyway, which helps only on a disk that compresses what it stores, since a full disk stops the download partway.
+
+## The archive unpacks to more than the disk had free
+
+```text
+error: the archive unpacks to 31.2 MiB, more than the 19.1 MiB the disk holding the cache at ~/.cache/fetchloom had free
+  in pkg/pkg.tar.gz
+  help: free at least 12.1 MiB more on that disk, or set FETCHLOOM_CACHE to a folder on a bigger one, then run `fetchloom add http://127.0.0.1:8766/pkg.tar.gz` again; or keep the archive packed with extract = false on its dataset in data.toml, or with --no-extract
+```
+
+Exit 50. fetchloom stops an archive before its files would fill the disk, then reads the rest of it, without writing, to say how much its files take. Nothing half-made is left in the project. The archive stays in the cache, and when its site can say it hasn't changed, the next run unpacks it without downloading it again. When the archive can't be read to its end, the message says only that it unpacks to more than the disk had free.
+
 ## Files were copied, not linked
 
 ```text
