@@ -7,7 +7,7 @@ Use it when you know a topic but not a link. It downloads nothing, and it works 
 ```text
 $ fetchloom search fashion mnist --limit 3
   Searching hugging face, kaggle, zenodo, GEO and openneuro for "fashion mnist"
-      Found 13 datasets for "fashion mnist"
+      Found 13 datasets for "fashion mnist", up to 3 from each site
 hf:datasets/zalando-datasets/fashion_mnist	zalando-datasets/fashion_mnist	34.4 MiB
 kaggle:zalando-research/fashionmnist	Fashion MNIST	68.8 MiB
 zenodo:17360336	Unlearning Subsets: MNIST, Colored MNIST and Fashion MNIST
@@ -22,8 +22,8 @@ Each line is the reference, the title and, where the site says, the size, separa
 ## Gotchas
 
 - Without `--source`, it searches Hugging Face, Kaggle, Zenodo, GEO and OpenNeuro. ENA, DANDI, arXiv and Semantic Scholar are searched only when you name them: `--source arxiv`.
-- Sizes are what each site lists. A zipped download is larger once unpacked.
-- `--limit` is per site, 1 to 20. Without it you get up to 12 in all, and no more than 3 from any one site.
+- Sizes are what each site lists. Kaggle lists the size of the zip it sends, so a Kaggle dataset takes more space once unpacked: `kaggle:uciml/iris` lists 3.6 KiB and adds 15.0 KiB.
+- `--limit` counts per site, not in all, 1 to 20. Five sites with `--limit 5` can give 25 matches, and the `Found` line says `up to 5 from each site`. To get fewer, name fewer sites with `--source`. Without `--limit` you get up to 12 in all, and no more than 3 from any one site.
 - A site that is down is left out, and the run says so. The others still answer.
 - `fetchloom add iris` and `fetchloom get iris` search too, then ask you to pick at a terminal.
 

@@ -28,9 +28,16 @@ pub(super) async fn run(context: &Context, args: &args::Search) -> Result<Report
     // screen
     let piped = output.pipes_answer();
     if !piped {
+        // --limit counts per site, which a person reading `--limit 5` above 25 rows would not guess
+        let each = match limit {
+            Some(limit) if Catalog::asked(&args.source).len() > 1 => {
+                format!(", up to {limit} from each site")
+            }
+            _ => String::new(),
+        };
         output.done(
             "Found",
-            &format!("{} for \"{words}\"", counted(&report.candidates)),
+            &format!("{} for \"{words}\"{each}", counted(&report.candidates)),
         );
     }
     // without an interactive terminal, as under CI, the references on stdout are the list

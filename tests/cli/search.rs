@@ -435,6 +435,21 @@ fn source_and_limit_narrow_the_search() -> Result {
         stderr.contains("each site's first match is shown; `--limit 20` shows up to 20 from each"),
         "{stderr}"
     );
+    assert!(
+        stderr.contains("Found 1 dataset for \"iris\"\n"),
+        "one site's limit is the whole count: {stderr}"
+    );
+    // --limit counts per site, so the count says so where it runs past the limit
+    let output = Catalogs::new(HF, KAGGLE, ZENODO)?
+        .command(&sandbox, &["search", "iris", "--limit", "2"])
+        .output()?;
+    let stderr = text(&output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(text(&output.stdout)?.lines().count(), 6, "{stderr}");
+    assert!(
+        stderr.contains("Found 6 datasets for \"iris\", up to 2 from each site\n"),
+        "{stderr}"
+    );
     let output = catalogs
         .command(&sandbox, &["search", "iris", "--source", "figshare"])
         .output()?;
