@@ -3091,13 +3091,20 @@ pub(crate) fn decide(
             Some(blocker) => Action::Blocked(blocker),
         });
     };
+    // a writable file with the look a link was placed with, but no other name, is not the cache's
+    // copy made writable: something replaced it keeping its size and time, so its bytes are read
+    let replaced = |placed: &Placed| {
+        placed.method == Method::Hardlink
+            && survey.writable.contains(path)
+            && !place::has_other_names(destination)
+    };
     match survey.state.files.get(path) {
         Some(_) if survey.elsewhere.contains(path) || survey.damaged.contains(path) => {
             Ok(Action::Replace(Stale::Damaged {
                 linked: survey.elsewhere.contains(path),
             }))
         }
-        Some(placed) if survey.vouched.contains(path) => {
+        Some(placed) if survey.vouched.contains(path) && !replaced(placed) => {
             if placed.sha256 == target.sha256
                 && look.size != target.size
                 && let Some(label) = pinned_label(target)
@@ -3111,7 +3118,9 @@ pub(crate) fn decide(
                 Action::Replace(Stale::Outdated)
             })
         }
-        Some(placed) if placed.look == *look && !survey.edited.contains(path) => {
+        Some(placed)
+            if placed.look == *look && !survey.edited.contains(path) && !replaced(placed) =>
+        {
             if let Some(label) = pinned_label(target)
                 && let Some(actual) =
                     placed_other_size(destination, placed, &target.sha256, target.size)

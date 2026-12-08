@@ -1411,6 +1411,40 @@ fn a_link_made_writable_is_sealed_again() -> Result {
     Ok(())
 }
 
+/// a link replaced by a writable file of other bytes that kept its size and time, as `cp -p` or
+/// `touch -r` leave one, has only its own name, so sync reads it and keeps the edit rather than
+/// taking it for the cache's copy made writable.
+#[test]
+fn a_link_replaced_with_its_size_and_time_keeps_the_edit() -> Result {
+    let sandbox = Sandbox::new()?;
+    if !sandbox.links()?.hardlink {
+        return skipped("hardlinks", "this disk makes no hardlinks");
+    }
+    let server = Server::start("/files/iris.csv", vec![file(V1, "\"v1\"")])?;
+    let added = sandbox.run(&["add", &server.url])?;
+    assert_eq!(added.status.code(), Some(0), "{}", text(&added.stderr)?);
+    link_iris(&sandbox, &sandbox.work())?;
+    let placed = sandbox.work().join("data").join("iris").join("iris.csv");
+    let edited = b"sepal_length,species\n5.1,SETOSA\n";
+    assert_eq!(edited.len(), V1.len());
+    delete(&placed)?;
+    fs::write(&placed, edited)?;
+    keep_time(&sandbox.work())?;
+
+    let synced = sandbox.run(&["sync"])?;
+
+    let stderr = text(&synced.stderr)?;
+    let kept = fs::read_dir(placed.parent().ok_or("a placed file has a folder")?)?
+        .filter_map(std::result::Result::ok)
+        .any(|entry| fs::read(entry.path()).is_ok_and(|bytes| bytes == edited));
+    assert!(kept, "the edit is gone: {stderr}");
+    assert!(
+        !stderr.contains("a link to the cache's copy made writable"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 /// with no mark and the same size and time, a plain sync would miss the edit.
 #[test]
 fn status_points_to_sync_verify_for_changes_only_hashing_finds() -> Result {
