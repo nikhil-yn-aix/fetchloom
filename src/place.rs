@@ -1562,7 +1562,8 @@ pub(crate) fn belongs_to_another_user(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(path).is_ok_and(|found| found.uid() != crate::cache::made_as())
+        let me = rustix::process::geteuid().as_raw();
+        fs::symlink_metadata(path).is_ok_and(|found| found.uid() != me)
     }
     #[cfg(not(target_os = "linux"))]
     {

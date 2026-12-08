@@ -4437,7 +4437,11 @@ mod tests {
         let overall = Overall::new(&context, two).checking();
         assert!(screen.shows("Checking 2 files"), "{}", screen.text());
         overall.finished(&jobs[1]);
-        assert!(screen.shows("Checking 2 files - 1 done"), "{}", screen.text());
+        assert!(
+            screen.shows("Checking 2 files - 1 done"),
+            "{}",
+            screen.text()
+        );
         let approval = Approval::new(crate::settings::ASK_ABOVE);
         let held = Held::default();
         let watch = Watch::new(&jobs[0], &context.output, &overall, &approval, false, &held);

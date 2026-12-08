@@ -947,7 +947,11 @@ fn render_saying(
     let tone = super::paint(color, super::tinted(super::Tone::Work));
     let whole = said.map_or_else(|| name.to_owned(), |said| format!("{name} \u{b7} {said}"));
     let named = console::measure_text_width(&whole);
-    let passes = said.map(|said| (name, said)).into_iter().map(Some).chain([None]);
+    let passes = said
+        .map(|said| (name, said))
+        .into_iter()
+        .map(Some)
+        .chain([None]);
     for (said, (with_verb, mark, rate, count, then, least)) in
         passes.flat_map(|said| LINES.into_iter().map(move |line| (said, line)))
     {
