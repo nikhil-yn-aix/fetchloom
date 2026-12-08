@@ -240,6 +240,9 @@ impl<'a> Retry<'a> {
             && heard == 0
             && !self.net.watched
         {
+            if unreached == Unreached::Anything {
+                self.net.outage.found_none();
+            }
             return Err(cut_off_from(self.url, unreached, &reason));
         }
         let lost = self.net.outage.lost(heard, tokio::time::Instant::now());
@@ -1421,6 +1424,8 @@ pub(super) struct Outage {
     back: tokio::sync::Notify,
     /// the outage under way, if one is.
     lost: std::sync::Mutex<Option<Gone>>,
+    /// a request ended because this machine has no network, as [`Retry::unreachable`] found.
+    none: std::sync::atomic::AtomicBool,
 }
 
 /// an outage: what the run had heard when it began, when that was, and whether a person heard
@@ -1451,6 +1456,16 @@ impl Outage {
     /// from since.
     pub(super) fn answers(&self) -> u64 {
         self.answers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// a request found this machine has no network.
+    fn found_none(&self) {
+        self.none.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// whether a request found this machine has no network.
+    pub(super) fn found_no_network(&self) -> bool {
+        self.none.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// a failure at `now` found the network gone, with `heard` answers and bytes heard in all:
@@ -2791,7 +2806,7 @@ mod tests {
     /// a job that heard from no host ends its request at once where this machine has no route to
     /// the host's network, or none out of itself: waiting brings no route to a node without one.
     /// the error says which, names offline mode, which uses what the cache holds, and offers no
-    /// more tries.
+    /// more tries. no network at all is noted, so the run's fallback hosts are not asked.
     #[tokio::test(start_paused = true)]
     async fn a_job_with_no_route_to_its_host_ends_at_once_and_names_offline() {
         let url = Url::parse("https://example.org/file").unwrap();
@@ -2835,6 +2850,10 @@ mod tests {
                 heard.lock().unwrap().is_empty(),
                 "{cut:?}: no wait to tell of"
             );
+            // the rest of the run's fallback hosts are skipped until any host answers
+            assert_eq!(net.has_no_network(), said == nowhere, "{cut:?}");
+            net.outage.answered();
+            assert!(!net.has_no_network(), "{cut:?}");
         }
     }
 

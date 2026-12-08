@@ -42,7 +42,7 @@ How long it waits depends on who is watching, which `Net::with_watched` decides 
 | Someone's at a terminal | up to 5 minutes (`LONGEST_OUTAGE`): a laptop rejoins wifi in seconds, a router restarts in one to three minutes |
 | A script, CI or a job | 30 seconds (`UNWATCHED_OUTAGE`) |
 
-An unwatched run also ends at once when nothing has answered yet and the machine has no route out (`routed` reads Linux's routing tables). A job on a node with no network gets none by waiting, and a quick failure that names `--offline` is kinder than a hung job. After the window, tries count as before. The person hears about the wait only after 5 s of silence (`TELL_OUTAGE_AFTER`), so a blip stays quiet.
+An unwatched run also ends at once when nothing has answered yet and the machine has no route out (`routed` reads Linux's routing tables). A job on a node with no network gets none by waiting, and a quick failure that names `--offline` is kinder than a hung job. `Outage` notes that finding, and `Net::has_no_network` stays true until any host answers, so `cli::fetch::archived` asks no web archive after it: each would cost another failed lookup. After the window, tries count as before. The person hears about the wait only after 5 s of silence (`TELL_OUTAGE_AFTER`), so a blip stays quiet.
 
 A host that refuses a connection *has* answered, and one host down while others answer is down alone. Both spend tries as usual.
 

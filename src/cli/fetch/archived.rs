@@ -3,7 +3,8 @@
 //! in data.lock. the pinned hash decides, as for a mirror, so an archive can withhold a file but
 //! never change one. neither is asked about a file this machine could have needed a key for,
 //! judged by its host or by the cache's mark of a key that came with it before. neither is asked
-//! about a link on a private network, or when the run is offline or in mirror-only mode.
+//! about a link on a private network, when the run is offline or in mirror-only mode, or once a
+//! request found this machine has no network.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,6 +62,8 @@ pub(in crate::cli) struct Archived {
 enum Unasked {
     Off,
     Offline,
+    /// a request this run found this machine has no network.
+    NoNetwork,
     MirrorsOnly,
     /// its host is this machine, its network or an origin the settings allow there.
     Private(String),
@@ -71,6 +74,15 @@ enum Unasked {
     KeyWent,
     /// the run already asked about the most files one run asks about.
     Most,
+}
+
+/// what the run can reach, as far as the archives go.
+#[derive(Clone, Copy)]
+enum Reach {
+    Online,
+    Offline,
+    /// a request this run found this machine has no network.
+    None,
 }
 
 impl Unasked {
@@ -86,7 +98,10 @@ impl Unasked {
             Unasked::Most => Some(format!(
                 "no web archive was asked, since this run already asked about {MOST} files, the most one run asks about"
             )),
-            Unasked::Offline | Unasked::MirrorsOnly | Unasked::Private(_) => None,
+            Unasked::Offline
+            | Unasked::NoNetwork
+            | Unasked::MirrorsOnly
+            | Unasked::Private(_) => None,
         }
     }
 }
@@ -103,14 +118,17 @@ impl Archived {
     }
 
     /// why no archive may be asked about the file at `link`, if none may: the setting, offline,
-    /// mirror-only mode, a private host or one this machine keeps a key for, a key that went with
-    /// the file before, as `marked` says the cache recorded, then the run's cap.
-    fn unasked(&self, link: &Url, marked: bool, offline: bool, only: bool) -> Option<Unasked> {
+    /// a machine with no network, as `reach` says, mirror-only mode, a private host or one this
+    /// machine keeps a key for, a key that went with the file before, as `marked` says the cache
+    /// recorded, then the run's cap.
+    fn unasked(&self, link: &Url, marked: bool, reach: Reach, only: bool) -> Option<Unasked> {
         if !self.on {
             return Some(Unasked::Off);
         }
-        if offline {
-            return Some(Unasked::Offline);
+        match reach {
+            Reach::Offline => return Some(Unasked::Offline),
+            Reach::None => return Some(Unasked::NoNetwork),
+            Reach::Online => {}
         }
         if only {
             return Some(Unasked::MirrorsOnly);
@@ -191,7 +209,14 @@ pub(super) async fn recover(
     }
     let link = &job.fetch.url;
     let marked = cache.is_keyed(&digest);
-    if let Some(unasked) = archived.unasked(link, marked, net.offline().enabled(), only) {
+    let reach = if net.offline().enabled() {
+        Reach::Offline
+    } else if net.has_no_network() {
+        Reach::None
+    } else {
+        Reach::Online
+    };
+    if let Some(unasked) = archived.unasked(link, marked, reach, only) {
         return Err(match unasked.said() {
             Some(said) => failed.detail(said),
             None => failed,
@@ -354,8 +379,8 @@ mod tests {
     }
 
     /// a link on this machine, a private network, or an origin the settings allow there names a
-    /// file no archive may hold. so does a link that a key of this machine went with before. a run
-    /// asks about at most [`MOST`] files.
+    /// file no archive may hold. so does a link that a key of this machine went with before. a
+    /// machine found to have no network reaches no archive. a run asks about at most [`MOST`] files.
     #[test]
     fn archives_are_asked_only_about_public_files_and_at_most_so_many() {
         let archived = asking();
@@ -369,22 +394,26 @@ mod tests {
             ("http://lab.example:8080/a.csv", "lab.example"),
         ] {
             assert_eq!(
-                archived.unasked(&url(link), false, false, false),
+                archived.unasked(&url(link), false, Reach::Online, false),
                 Some(Unasked::Private(unasked.to_owned())),
                 "{link}"
             );
         }
         let public = url("https://data.example.org/a.csv");
         assert_eq!(
-            archived.unasked(&public, false, true, false),
+            archived.unasked(&public, false, Reach::Offline, false),
             Some(Unasked::Offline)
         );
         assert_eq!(
-            archived.unasked(&public, false, false, true),
+            archived.unasked(&public, false, Reach::None, false),
+            Some(Unasked::NoNetwork)
+        );
+        assert_eq!(
+            archived.unasked(&public, false, Reach::Online, true),
             Some(Unasked::MirrorsOnly)
         );
         assert_eq!(
-            archived.unasked(&public, true, false, false),
+            archived.unasked(&public, true, Reach::Online, false),
             Some(Unasked::KeyWent)
         );
         let off = Archived {
@@ -392,14 +421,14 @@ mod tests {
             ..asking()
         };
         assert_eq!(
-            off.unasked(&public, false, false, false),
+            off.unasked(&public, false, Reach::Online, false),
             Some(Unasked::Off)
         );
         for _ in 0..MOST {
-            assert_eq!(archived.unasked(&public, false, false, false), None);
+            assert_eq!(archived.unasked(&public, false, Reach::Online, false), None);
         }
         assert_eq!(
-            archived.unasked(&public, false, false, false),
+            archived.unasked(&public, false, Reach::Online, false),
             Some(Unasked::Most)
         );
     }

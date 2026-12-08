@@ -40,7 +40,7 @@ error: gave up on 127.0.0.1 after 5 tries: 127.0.0.1:8765 refused the connection
   help: nothing is listening at 127.0.0.1:8765, or a firewall turned the connection away: check that the server runs and the link names its port, then run `fetchloom sync` again later
 ```
 
-That's exit code 20. When it's your own network that goes, not one server, fetchloom notices that too. At a terminal it waits up to 5 minutes for the network to come back, without spending tries, and says so. In a script nobody watches, it waits 30 seconds, and gives up at once if the machine had no route to anything from the start. `FETCHLOOM_RETRIES` raises the count (up to 20). A server's own rate limits are respected, with waits shown as `Waiting`.
+That's exit code 20. When it's your own network that goes, not one server, fetchloom notices that too. At a terminal it waits up to 5 minutes for the network to come back, without spending tries, and says so. In a script nobody watches, it waits 30 seconds, and gives up at once if the machine had no route to anything from the start. Then it skips Software Heritage and the Wayback Machine too, since they are no easier to reach. `FETCHLOOM_RETRIES` raises the count (up to 20). A server's own rate limits are respected, with waits shown as `Waiting`.
 
 ## You stop it
 

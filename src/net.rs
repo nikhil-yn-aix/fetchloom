@@ -788,6 +788,12 @@ impl Net {
         self.offline
     }
 
+    /// whether a request this run found this machine has no network, and no host answered since,
+    /// so a request to any other host on the internet would find the same.
+    pub(crate) fn has_no_network(&self) -> bool {
+        self.outage.found_no_network() && self.heard() == 0
+    }
+
     /// answers and bytes this run received from any host: when it has not changed between two
     /// moments, the network was silent between them.
     fn heard(&self) -> u64 {
