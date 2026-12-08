@@ -344,6 +344,9 @@ struct Overall {
     /// how many downloads the batch counts, and how many of them are done.
     downloads: usize,
     done: AtomicUsize,
+    /// the bar says `Checking` while each download may yet find the cache's copy still current,
+    /// until one goes ahead. the lock keeps its words in step with the count.
+    checking: Mutex<bool>,
     /// when the batch began, which the time its done files took is counted from.
     began: Instant,
     /// the line saying what the batch downloads, told once its first download goes ahead, so a
@@ -463,7 +466,7 @@ impl Overall {
         if self.first(job, Telling::Done) {
             let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(bar) = &self.bar {
-                bar.message("Downloading", batch(done, self.downloads));
+                self.relabel(bar, None);
                 // with a size still unknown, the files done are all the batch has to go by
                 let unknown = self.length.lock().unwrap_or_else(PoisonError::into_inner).1;
                 if unknown > 0
@@ -530,7 +533,32 @@ impl Overall {
             told: std::sync::Mutex::new(HashSet::new()),
             downloads,
             done: AtomicUsize::new(0),
+            checking: Mutex::new(false),
             began: Instant::now(),
+        }
+    }
+
+    /// this batch, whose bar says `Checking` until a download goes ahead: each of its downloads
+    /// asks first whether the copy the cache holds is still current, which may answer for all.
+    fn checking(self) -> Overall {
+        if let Some(bar) = &self.bar {
+            self.relabel(bar, Some(true));
+        }
+        self
+    }
+
+    /// says on the batch's `bar` how many of its downloads are done, `Checking` while it is still
+    /// `checking`, as set now when given, else `Downloading`.
+    fn relabel(&self, bar: &Bar, checking: Option<bool>) {
+        let mut still = self.checking.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(checking) = checking {
+            *still = checking;
+        }
+        let verb = if *still { "Checking" } else { "Downloading" };
+        let count = units::count(self.downloads as u64, "file", "files");
+        match self.done.load(Ordering::Relaxed) {
+            0 => bar.message(verb, count),
+            done => bar.message(verb, batch(done, self.downloads)),
         }
     }
 
@@ -543,8 +571,13 @@ impl Overall {
         self
     }
 
-    /// tells the batch's plan, once.
+    /// tells the batch's plan, once, as a download goes ahead, which its bar then says.
     fn tell_plan(&self, output: &Output) {
+        if let Some(bar) = &self.bar
+            && *self.checking.lock().unwrap_or_else(PoisonError::into_inner)
+        {
+            self.relabel(bar, Some(false));
+        }
         let plan = self
             .plan
             .lock()
@@ -2167,7 +2200,13 @@ async fn each(
     came: &(dyn Fn(usize) + Sync),
 ) -> Result<Vec<Result<Fetched, Error>>, Error> {
     let count = jobs.len();
-    let overall = Arc::new(Overall::of(context, &jobs, cached).planned(plan));
+    let overall = Overall::of(context, &jobs, cached).planned(plan);
+    let overall = if may_all_be_current(cache, &jobs, cached) {
+        overall.checking()
+    } else {
+        overall
+    };
+    let overall = Arc::new(overall);
     let queue = Queue::new(jobs);
     let hosts = queue.hosts();
     run_each(
@@ -2181,6 +2220,16 @@ async fn each(
         came,
     )
     .await
+}
+
+/// whether every one of `jobs` that `cached` does not mark may find the copy the cache holds still
+/// current: its link has no pin, and an earlier download of it is in the cache, so its server is
+/// asked first whether that copy changed.
+fn may_all_be_current(cache: &Cache, jobs: &[Job], cached: &[bool]) -> bool {
+    jobs.iter()
+        .zip(cached)
+        .filter(|(_, held)| !**held)
+        .all(|(job, _)| job.fetch.revalidate && job.fetch.remembered(cache).is_some())
 }
 
 /// the job at `index`, its fetch carrying the name its progress line shows, which retry lines
@@ -2919,6 +2968,7 @@ mod tests {
             told: std::sync::Mutex::default(),
             downloads: 0,
             done: AtomicUsize::new(0),
+            checking: Mutex::default(),
             began: Instant::now(),
         }
     }
@@ -4278,6 +4328,73 @@ mod tests {
         assert_eq!(files_left(ten, 2, 6), Some(Duration::from_secs(20)));
         assert_eq!(files_left(ten, 0, 6), None);
         assert_eq!(files_left(ten, 6, 6), None);
+    }
+
+    /// a batch whose every download may find the cache's copy still current, as a second add of
+    /// a dataset does, says it checks them until one download goes ahead. a batch with a file the
+    /// cache lacks says it downloads from the start.
+    #[test]
+    fn a_batch_the_cache_may_answer_says_checking_until_a_download_goes_ahead() {
+        let folder = tempfile::tempdir().unwrap();
+        let cache = Cache::open(folder.path().join("cache")).unwrap();
+        let job = |name: &str, revalidate: bool| {
+            let mut fetch = Fetch::new(Url::parse(&format!("https://example.org/{name}")).unwrap());
+            fetch.revalidate = revalidate;
+            Job {
+                fetch,
+                label: format!("a/{name}"),
+                dataset: None,
+                named_by_caller: false,
+                again: None,
+            }
+        };
+        let jobs = [
+            job("one.csv", true),
+            job("two.csv", true),
+            job("pinned.csv", false),
+        ];
+        let (two, all) = (&jobs[..2], &jobs[..]);
+        assert!(!may_all_be_current(&cache, two, &[false, false]));
+        for job in two {
+            let stored = crate::test_support::store(&cache, job.label.as_bytes());
+            cache
+                .save_url_record(&crate::cache::UrlRecord {
+                    url: job.fetch.url.to_string(),
+                    sha256: stored.digest,
+                    size: stored.size,
+                    name: None,
+                    validators: crate::cache::Validators {
+                        etag: Some("\"v1\"".to_owned()),
+                        ..crate::cache::Validators::default()
+                    },
+                    page: false,
+                })
+                .unwrap();
+        }
+        assert!(may_all_be_current(&cache, two, &[false, false]));
+        assert!(!may_all_be_current(&cache, all, &[false, false, false]));
+        assert!(may_all_be_current(&cache, all, &[false, false, true]));
+        let screen = crate::output::screen::Screen::default();
+        let context = Context::new(Output::on_screen(screen.clone()));
+        let overall = Overall::new(&context, two).checking();
+        assert!(screen.shows("Checking 2 files"), "{}", screen.text());
+        overall.finished(&jobs[1]);
+        assert!(screen.shows("Checking 2 files - 1 done"), "{}", screen.text());
+        let approval = Approval::new(crate::settings::ASK_ABOVE);
+        let held = Held::default();
+        let watch = Watch::new(&jobs[0], &context.output, &overall, &approval, false, &held);
+        watch.on(&Event::Begun).unwrap();
+        assert!(
+            screen.shows("Downloading 2 files - 1 done"),
+            "{}",
+            screen.text()
+        );
+        overall.finished(&jobs[0]);
+        assert!(
+            screen.shows("Downloading 2 files - 2 done"),
+            "{}",
+            screen.text()
+        );
     }
 
     /// a download's bar names the host it waits for until its server answers, and then the file;
