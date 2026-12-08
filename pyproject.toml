@@ -32,8 +32,6 @@ Issues = "https://github.com/nikhil-yn-aix/fetchloom/issues"
 [tool.maturin]
 bindings = "bin"
 python-source = "python"
-# maturin refuses console scripts beside an executable, so the release adds fl to each built
-# wheel with python/wheel_scripts.py
 
 # ruff checks the python of python/ and bench/ for mistakes, not style, as ci's quality job runs
 # it; requires-python above makes it read them as python 3.10

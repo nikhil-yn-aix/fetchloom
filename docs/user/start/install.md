@@ -92,7 +92,7 @@ $ fetchloom --version
 fetchloom 0.1.0
 ```
 
-`fl` is a short name for the same program. The installers make it only when nothing else on your machine answers to `fl`, so the docs always write `fetchloom`. On Windows PowerShell `fl` already means `Format-List`; [platforms](../guides/platforms.md#the-short-name) shows a way around it.
+`fl` is a short name for the same program. The one-line installers make it only when nothing else on your machine answers to `fl`, so the docs always write `fetchloom`. apt, the `.deb`, pip, uv and pipx don't make it, so they never hide or replace another `fl`. For the short name there, add `alias fl=fetchloom` to your shell's startup file, such as `~/.bashrc`. On Windows PowerShell `fl` already means `Format-List`; [platforms](../guides/platforms.md#the-short-name) shows a way around it.
 
 `fetchloom --version -v` adds the commit and the cache folder. [Completions](../commands/completions.md) set up tab completion.
 

@@ -139,7 +139,7 @@ Nothing reaches a package index until someone has looked at the draft. `publish.
 
 ### Artifacts
 
-Six archives, two Debian packages, six wheels, a CycloneDX SBOM, the two installers and `SHA256SUMS`. Archives are packed so equal inputs give equal bytes: file times come from the tag commit and entries are sorted with owners zeroed. Each carries `THIRD-PARTY-LICENSES`, made with cargo-about. Each wheel holds the executable and gets an `fl` launcher from `python/wheel_scripts.py`. The macOS and Windows binaries aren't signed or notarized.
+Six archives, two Debian packages, six wheels, a CycloneDX SBOM, the two installers and `SHA256SUMS`. Archives are packed so equal inputs give equal bytes: file times come from the tag commit and entries are sorted with owners zeroed. Each carries `THIRD-PARTY-LICENSES`, made with cargo-about. Each wheel holds the executable and the Python helper, and adds no other command, so neither it nor the `.deb` makes `fl`. The macOS and Windows binaries aren't signed or notarized.
 
 ## Where next
 

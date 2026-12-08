@@ -1,4 +1,4 @@
-"""the python helper and its fl launcher, run against stand-ins for the fetchloom program."""
+"""the python helper and its python -m fetchloom launcher, run against stand-ins for the fetchloom program."""
 
 import inspect
 import io
@@ -18,7 +18,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import fetchloom
-import wheel_scripts
 
 
 class HelperOptions(unittest.TestCase):
@@ -1165,7 +1164,7 @@ class ProgramDiscovery(unittest.TestCase):
 
 
 class Launcher(unittest.TestCase):
-    """``fl`` and ``python -m fetchloom`` hand everything to the program and return its exit code."""
+    """``python -m fetchloom`` and its ``main`` hand everything to the program and return its exit code."""
 
     # stands in for fetchloom: it reports what it was given, writes to stderr and exits 3
     PROGRAM = (
@@ -1177,11 +1176,10 @@ class Launcher(unittest.TestCase):
     )
 
     def starters(self):
-        module, function = wheel_scripts.SCRIPTS["fl"].split(":")
         # the program found is this python, so no fetchloom build is needed
         found = "import runpy, sys, fetchloom\nfetchloom._program = lambda: sys.executable\n"
         return {
-            "fl": f"{found}from {module} import {function}\nsys.exit({function}())\n",
+            "main": f"{found}from fetchloom.__main__ import main\nsys.exit(main())\n",
             "python -m fetchloom": f"{found}runpy.run_module('fetchloom', run_name='__main__', alter_sys=True)\n",
         }
 
@@ -1214,7 +1212,7 @@ class Launcher(unittest.TestCase):
                     self.assertEqual(report["process"], process.pid)
 
     def test_a_missing_program_exits_127_with_the_install_hint(self):
-        starter = self.starters()["fl"].replace(
+        starter = self.starters()["main"].replace(
             "fetchloom._program = lambda: sys.executable",
             "def missing():\n    raise FileNotFoundError('the fetchloom program is missing')\n"
             "fetchloom._program = missing",
@@ -1225,8 +1223,8 @@ class Launcher(unittest.TestCase):
         self.assertEqual(stderr.splitlines(), ["error: the fetchloom program is missing"])
 
     def running(self, program):
-        """the ``fl`` starter with ``program`` found in place of fetchloom."""
-        return self.starters()["fl"].replace("lambda: sys.executable", f"lambda: {str(program)!r}")
+        """the ``main`` starter with ``program`` found in place of fetchloom."""
+        return self.starters()["main"].replace("lambda: sys.executable", f"lambda: {str(program)!r}")
 
     def test_a_program_that_cannot_start_exits_126(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1258,7 +1256,7 @@ class Launcher(unittest.TestCase):
     def test_on_windows_fetchloom_runs_as_a_child_that_decides_how_ctrl_c_stops(self):
         # windows has no exec, and ctrl-c reaches the launcher as well as its child: the stand-in
         # passes it to the launcher, which must still return the stand-in's own exit code
-        starter = self.starters()["fl"].replace("from ", "sys.platform = 'win32'\nfrom ", 1)
+        starter = self.starters()["main"].replace("from ", "sys.platform = 'win32'\nfrom ", 1)
         child = "import os, signal, sys\nos.kill(os.getppid(), signal.SIGINT)\nsys.exit(3)\n"
         process, stdout, stderr = self.launch(starter, "-c", child)
         self.assertEqual(process.returncode, 3, stderr)

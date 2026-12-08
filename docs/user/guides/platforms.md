@@ -65,13 +65,13 @@ A UTF-16 `data.lock` or link list gets the same error, naming the file. The othe
 
 ## The short name
 
-The installers make `fl`, a link beside `fetchloom`, unless another program already answers to `fl`. In PowerShell `fl` means `Format-List`, which wins over any program. Type `fl.exe sync`, or give `fl` to fetchloom in your profile:
+The one-line installers make `fl`, a link beside `fetchloom`, unless another program already answers to `fl`. apt, the `.deb`, pip, uv and pipx don't make it. In PowerShell `fl` means `Format-List`, which wins over any program. Type `fl.exe sync`, or give `fl` to fetchloom in your profile:
 
 ```powershell
 Set-Alias fl fetchloom -Force
 ```
 
-On macOS and Linux, if the installer left `fl` alone, `alias fl=fetchloom` does it.
+On macOS and Linux, where no installer made it, `alias fl=fetchloom` in your shell's startup file does it.
 
 ## macOS
 

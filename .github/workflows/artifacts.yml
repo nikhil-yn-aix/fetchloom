@@ -271,14 +271,12 @@ jobs:
           esac
           root=.release/deb
           install -Dm755 "target/${{ matrix.target }}/release/fetchloom" "$root/usr/bin/fetchloom"
-          ln -s fetchloom "$root/usr/bin/fl"
           install -Dm644 LICENSE "$root/usr/share/doc/fetchloom/copyright"
           install -Dm644 THIRD-PARTY-LICENSES "$root/usr/share/doc/fetchloom/THIRD-PARTY-LICENSES"
-          # debian keeps manual pages compressed; man fl opens the same page
+          # debian keeps manual pages compressed
           install -d "$root/usr/share/man/man1"
           gzip -9n -c docs/man/fetchloom.1 > "$root/usr/share/man/man1/fetchloom.1.gz"
           chmod 644 "$root/usr/share/man/man1/fetchloom.1.gz"
-          ln -s fetchloom.1.gz "$root/usr/share/man/man1/fl.1.gz"
           mkdir -p "$root/DEBIAN"
           # dpkg sorts 0.1.0~rc.1 before 0.1.0 and 0.1.0-rc.1 after it. the file keeps Cargo's
           # spelling, since a release upload renames a ~ in a file name to a dot
@@ -300,9 +298,10 @@ jobs:
           dpkg-deb --build --root-owner-group "$root" "$deb"
           contents=$(dpkg-deb --contents "$deb")
           echo "$contents"
+          # fl stays out, since a package would replace any /usr/bin/fl and remove it with itself
           case "$contents" in
-            *' ./usr/bin/fl -> fetchloom'*) ;;
-            *) echo "::error::the debian package lacks /usr/bin/fl as a link to fetchloom"; exit 1 ;;
+            *' ./usr/bin/fl'* | *' ./usr/share/man/man1/fl.1.gz'*)
+              echo "::error::the debian package holds fl, which may be another program's name"; exit 1 ;;
           esac
           case "$contents" in
             *' ./usr/share/doc/fetchloom/THIRD-PARTY-LICENSES'*) ;;
@@ -312,23 +311,13 @@ jobs:
             *' ./usr/share/man/man1/fetchloom.1.gz'*) ;;
             *) echo "::error::the debian package lacks the manual page"; exit 1 ;;
           esac
-          case "$contents" in
-            *' ./usr/share/man/man1/fl.1.gz -> fetchloom.1.gz'*) ;;
-            *) echo "::error::the debian package lacks fl's manual page link"; exit 1 ;;
-          esac
           sudo dpkg -i "$deb"
           trap 'sudo dpkg -r fetchloom' EXIT
           test "$(dpkg-query --show --showformat='${Version}' fetchloom)" = "$debian"
           python python/ci_journey.py --binary /usr/bin/fetchloom --version "$VERSION" \
             --commit "$FETCHLOOM_COMMIT" --report "$PROOFS/deb.json"
-          short=$(/usr/bin/fl --version)
-          test "$short" = "fetchloom $VERSION"
           sudo dpkg -r fetchloom
           trap - EXIT
-          if [ -e /usr/bin/fl ] || [ -L /usr/bin/fl ]; then
-            echo "::error::removing the debian package left /usr/bin/fl behind"
-            exit 1
-          fi
       - &wheel
         name: build the wheel
         run: |
@@ -348,7 +337,6 @@ jobs:
           # reuses the binary built and checked above
           .release/maturin/${{ matrix.scripts }}/maturin build --release --locked \
             --target ${{ matrix.target }} --out dist ${{ matrix.wheel-tags }}
-          .release/maturin/${{ matrix.scripts }}/python python/wheel_scripts.py dist/*.whl
       - &archive
         name: packaged binary journey
         run: |

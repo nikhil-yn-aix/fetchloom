@@ -1,4 +1,4 @@
-"""run the fetchloom program this package installs, as ``fl`` and ``python -m fetchloom`` do."""
+"""run the fetchloom program this package installs, as ``python -m fetchloom`` does."""
 
 import os
 import signal

@@ -17,7 +17,7 @@ from ci_journey import ROOT, check_version, digest, environment, require, wheel_
 
 def inspect_wheel(wheel, version, binary):
     """refuse ``wheel`` unless it is fetchloom ``version`` for python 3.10 or later, with the typed
-    helper, the third-party licenses and ``binary`` as its one program."""
+    helper, the third-party licenses and ``binary`` as its one program, and no other command."""
     with zipfile.ZipFile(wheel) as packed:
         metadata = [name for name in packed.namelist() if name.endswith('.dist-info/METADATA')]
         require(len(metadata) == 1, "wheel has no unique metadata")
@@ -31,12 +31,14 @@ def inspect_wheel(wheel, version, binary):
         programs = [name for name in packed.namelist() if name.endswith('/scripts/' + binary.name)]
         require(len(programs) == 1, "wheel has no unique executable")
         require(hashlib.sha256(packed.read(programs[0])).hexdigest() == digest(binary), "wheel rebuilt or omitted the checked executable")
+        # a console script such as fl would hide another program of that name on PATH
+        points = metadata[0].removesuffix('METADATA') + 'entry_points.txt'
+        require(points not in packed.namelist(), "wheel adds commands beside fetchloom")
 
 
 def copy_helper_tests(destination):
-    """copy the helper's tests and their one support module, not the helper, into ``destination``."""
-    for name in ['test_helper.py', 'wheel_scripts.py']:
-        shutil.copyfile(ROOT / 'python' / name, destination / name)
+    """copy the helper's tests, not the helper, into ``destination``."""
+    shutil.copyfile(ROOT / 'python/test_helper.py', destination / 'test_helper.py')
 
 
 def main():
@@ -69,7 +71,6 @@ def main():
         wrong.chmod(0o755)
         env = environment(home)
         env['PATH'] = str(decoy) + os.pathsep + env['PATH']
-        check_version(scripts / ('fl.exe' if sys.platform == 'win32' else 'fl'), args.version, env, cwd=tests)
         check_version([python, '-I', '-m', 'fetchloom'], args.version, env, cwd=tests)
         subprocess.run([str(python), '-I', str(ROOT / 'python/ci_journey.py'), '--binary', str(program),
                         '--helper', '--version', args.version, '--commit', args.commit, '--report', str(report)],

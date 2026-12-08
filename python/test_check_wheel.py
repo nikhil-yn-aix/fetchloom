@@ -58,6 +58,8 @@ class WheelContentTests(unittest.TestCase):
             ('notices left out', without(f'{info}/licenses/THIRD-PARTY-LICENSES'), 'wheel omitted the third-party licenses'),
             ('two executables', lambda files: files.update({'extra.data/scripts/fetchloom': b'checked binary'}),
              'wheel has no unique executable'),
+            ('an fl launcher', lambda files: files.update({f'{info}/entry_points.txt': b'[console_scripts]\nfl=fetchloom.__main__:main\n'}),
+             'wheel adds commands beside fetchloom'),
         ]:
             with self.subTest(case):
                 files = wheel_files(self.binary.read_bytes())
@@ -76,8 +78,7 @@ class WheelCheckTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         (self.root / 'python').mkdir()
-        for name in ['test_helper.py', 'wheel_scripts.py']:
-            (self.root / 'python' / name).write_text('', encoding='utf-8')
+        (self.root / 'python/test_helper.py').write_text('', encoding='utf-8')
         self.binary = self.root / 'fetchloom'
         self.binary.write_bytes(b'checked binary')
         self.wheel = self.root / wheel_name('x86_64-unknown-linux-musl')
@@ -118,7 +119,7 @@ class WheelCheckTests(unittest.TestCase):
             check_wheel.main()
         return versions
 
-    def test_the_installed_wheel_runs_its_launchers_journey_and_helper_tests(self):
+    def test_the_installed_wheel_runs_its_module_journey_and_helper_tests(self):
         versions = self.check()
         self.assertEqual(json.loads((self.root / 'proofs/wheel-current.json').read_text(encoding='utf-8')),
                          {'ok': True, 'version': VERSION, 'commit': COMMIT, 'helper': True,
@@ -131,10 +132,9 @@ class WheelCheckTests(unittest.TestCase):
         self.assertEqual(journey['command'][:5], [str(self.python), '-I', str(self.root / 'python/ci_journey.py'), '--binary', str(program)])
         self.assertIn('--helper', journey['command'])
         self.assertEqual(tests['command'][:5], [str(self.python), '-I', '-m', 'unittest', 'discover'])
-        self.assertEqual(tests['tests'], ['global-bin', 'home', 'test_helper.py', 'wheel_scripts.py'])
+        self.assertEqual(tests['tests'], ['global-bin', 'home', 'test_helper.py'])
         self.assertEqual({journey['decoy'], tests['decoy']}, {'#!/bin/sh\nexit 86\n'})
-        (fl, *_), (module, *_) = (call.args for call in versions.call_args_list)
-        self.assertEqual((fl, module), (self.scripts / ('fl.exe' if self.windows else 'fl'), [self.python, '-I', '-m', 'fetchloom']))
+        self.assertEqual([call.args[0] for call in versions.call_args_list], [[self.python, '-I', '-m', 'fetchloom']])
 
     def test_another_installed_executable_or_a_used_environment_is_refused(self):
         self.installed = b'another binary'
@@ -163,17 +163,8 @@ class WheelCheckTests(unittest.TestCase):
 
 
 class WheelTestIsolationTests(unittest.TestCase):
-    def test_isolated_helper_tests_get_support_but_not_the_source_package(self):
+    def test_isolated_helper_tests_do_not_get_the_source_package(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             check_wheel.copy_helper_tests(root)
-            self.assertFalse((root / 'fetchloom').exists())
-            self.assertTrue((root / 'test_helper.py').is_file())
-            program = (
-                'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); '
-                'import wheel_scripts; '
-                'assert Path(wheel_scripts.__file__).resolve().parent == Path(sys.argv[1]).resolve()'
-            )
-            result = subprocess.run([sys.executable, '-I', '-c', program, directory], cwd=directory,
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(os.listdir(root), ['test_helper.py'])
