@@ -131,7 +131,7 @@ To rehearse without a tag, dispatch `release.yml` against a branch. Only the rea
 
 ### Why the checks are shaped this way
 
-Checksums come from the same release as the archive, so they show a download arrived whole, not who built it: whoever can replace an archive can replace `SHA256SUMS` too. The attestation is the stronger check. A bare `--repo` would accept an attestation any workflow of the repository made from any ref, so every instruction names the release workflow and the tag. A user who wants to check one archive before unpacking downloads it with `gh release download --pattern` and runs `gh attestation verify` on it with the same four flags. The header of `install.sh` has the full command.
+Checksums come from the same release as the archive, so they show a download arrived whole, not who built it: whoever can replace an archive can replace `SHA256SUMS` too. The attestation is the stronger check. A bare `--repo` would accept an attestation any workflow of the repository made from any ref, so every instruction names the release workflow and the tag. A user who wants to check one archive before unpacking downloads it with `gh release download --pattern` and runs `gh attestation verify` on it with the same four flags. gh fetches the attestation only once it's logged in, with `gh auth login` or a `GH_TOKEN`. The header of `install.sh` has the full command.
 
 ### Publishing
 

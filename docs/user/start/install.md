@@ -29,7 +29,7 @@ The Linux programs are static, so they don't depend on your distribution's libra
 curl -LsSf https://github.com/nikhil-yn-aix/fetchloom/releases/latest/download/install.sh | sh
 ```
 
-The script picks the build for your machine (Linux or macOS, x86_64 or arm64), downloads it with a file of checksums and compares the archive's SHA-256 with it. It runs the program once to see that it works, and only then moves it into `~/.local/bin`. Its manual page goes in `~/.local/share/man/man1`, where `man fetchloom` finds it. If anything fails, it says so and leaves what you had alone.
+The line needs `curl`, which minimal Debian, Ubuntu and Alpine images lack: install it first, as with `sudo apt install curl`. The script picks the build for your machine (Linux or macOS, x86_64 or arm64), downloads it with a file of checksums and compares the archive's SHA-256 with it. It runs the program once to see that it works, and only then moves it into `~/.local/bin`. Its manual page goes in `~/.local/share/man/man1`, where `man fetchloom` finds it. If anything fails, it says so and leaves what you had alone.
 
 ```text
 installed fetchloom 0.1.0 in /home/you/.local/bin
@@ -81,7 +81,14 @@ Every [release](https://github.com/nikhil-yn-aix/fetchloom/releases/latest) list
 | Windows, x86_64 or arm64 | `fetchloom-0.1.0-x86_64-pc-windows-msvc.zip` or `fetchloom-0.1.0-aarch64-pc-windows-msvc.zip` |
 | Debian or Ubuntu, x86_64 or arm64 | `fetchloom_0.1.0_amd64.deb` or `fetchloom_0.1.0_arm64.deb` |
 
-Each archive holds one folder with the `fetchloom` program, its manual page and licenses. Put the program in a folder on your `PATH`. Install a `.deb` with `sudo apt install ./fetchloom_0.1.0_amd64.deb`.
+Download `SHA256SUMS` into the same folder and check the file there before you use it. `--ignore-missing` skips the release's other files:
+
+```text
+$ sha256sum --ignore-missing -c SHA256SUMS
+fetchloom-0.1.0-x86_64-unknown-linux-musl.tar.gz: OK
+```
+
+Each archive holds one folder with the `fetchloom` program, its manual page `fetchloom.1` and licenses. Put the program in a folder on your `PATH`. Install a `.deb` with `sudo apt install ./fetchloom_0.1.0_amd64.deb`.
 
 ## Check that it works
 
@@ -96,7 +103,7 @@ fetchloom 0.1.0
 
 `fetchloom --version -v` adds the commit and the cache folder. [Completions](../commands/completions.md) set up tab completion.
 
-To check where a release came from, as well as its checksum, download its archive and run `gh attestation verify`. The header of `install.sh` has the full command.
+To check where a release came from, as well as its checksum, download its archive and run `gh attestation verify`. It needs a logged-in `gh`, so run `gh auth login` first. The header of `install.sh` has the full command.
 
 ## Update
 
@@ -108,24 +115,25 @@ Run the same installer again; it replaces the program and leaves your projects a
 2. `fetchloom -q cache` prints the cache folder. Delete it if you don't need its files. A project's placed files stay where they are; `fetchloom sync` fetches anything that's missing later.
 3. Remove the program the way you installed it:
 
-| installed with | remove with |
-|---|---|
-| `install.sh` | delete `~/.local/bin/fetchloom`, `~/.local/share/man/man1/fetchloom.1`, and `~/.local/bin/fl` only if it links to it; then edit your shell profiles |
-| `install.ps1` | delete `%LOCALAPPDATA%\Programs\fetchloom` and take its `bin` folder out of your user `PATH` |
-| apt or a `.deb` | `sudo apt remove fetchloom` |
-| `pip` or `cargo` | `pip uninstall fetchloom` or `cargo uninstall fetchloom` |
-| uv or pipx | `uv tool uninstall fetchloom` or `pipx uninstall fetchloom` |
-| a release file | delete the program where you put it |
+    | installed with | remove with |
+    |---|---|
+    | `install.sh` | delete `~/.local/bin/fetchloom`, `~/.local/share/man/man1/fetchloom.1`, and `~/.local/bin/fl` only if it links to it; then edit your shell profiles |
+    | `install.ps1` | delete `%LOCALAPPDATA%\Programs\fetchloom` and take its `bin` folder out of your user `PATH` |
+    | apt | `sudo apt remove fetchloom`, then `sudo rm /etc/apt/sources.list.d/fetchloom.list /etc/apt/keyrings/fetchloom.gpg` so apt stops checking the repository |
+    | a `.deb` | `sudo apt remove fetchloom` |
+    | `pip` or `cargo` | `pip uninstall fetchloom` or `cargo uninstall fetchloom` |
+    | uv or pipx | `uv tool uninstall fetchloom` or `pipx uninstall fetchloom` |
+    | a release file | delete the program where you put it |
 
-In each shell profile the installer edited, delete the `# added by the fetchloom installer` line and the `export PATH` line under it.
+    In each shell profile the installer edited, delete the `# added by the fetchloom installer` line and the `export PATH` line under it.
 
 4. Delete the two small folders it leaves: one for `settings.toml` and the account files (no key stays after `auth logout`), one for `speeds.json`, which names the hosts you used. On Windows the second sits in the default cache folder, so step 2 took it unless you moved the cache.
 
-| | settings and accounts | `speeds.json` |
-|---|---|---|
-| Linux | `~/.config/fetchloom` (or under `XDG_CONFIG_HOME`) | `~/.local/state/fetchloom` (or under `XDG_STATE_HOME`) |
-| macOS | `~/Library/Application Support/fetchloom` | the same folder |
-| Windows | `%APPDATA%\fetchloom` | `%LOCALAPPDATA%\fetchloom\state` |
+    | | settings and accounts | `speeds.json` |
+    |---|---|---|
+    | Linux | `~/.config/fetchloom` (or under `XDG_CONFIG_HOME`) | `~/.local/state/fetchloom` (or under `XDG_STATE_HOME`) |
+    | macOS | `~/Library/Application Support/fetchloom` | the same folder |
+    | Windows | `%APPDATA%\fetchloom` | `%LOCALAPPDATA%\fetchloom\state` |
 
 Projects keep their `data.toml`, `data.lock` and `data/`.
 
