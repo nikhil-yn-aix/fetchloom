@@ -225,6 +225,10 @@ pub(super) fn run(context: &Context, verify: bool, strict: bool) -> Result<Statu
     let downloads = super::fetch::askable(context, std::mem::take(&mut status.downloads));
     status.to_download = super::fetch::planned(context, downloads);
     let output = &context.output;
+    #[cfg(unix)]
+    if let Ok(root) = super::cache_root() {
+        super::tell_unshared(output, &root);
+    }
     warn_git(output, &project, lists.as_deref());
     let waiting: Vec<Waiting> = status.waiting.values().cloned().collect();
     super::project::tell_waiting(output, &waiting, &super::sync::Scope::All);

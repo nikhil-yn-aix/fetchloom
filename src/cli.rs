@@ -604,11 +604,7 @@ fn tell_unshared(output: &Output, root: &std::path::Path) {
     if let Some(unshared) = crate::cache::unshared(root)
         && output.once("cache unshared")
     {
-        output.warn_with(
-            Warning::CacheUnshared,
-            &unshared,
-            "whoever owns a folder the group cannot write gives the group its write with `chmod g+rwx`",
-        );
+        output.warn_with(Warning::CacheUnshared, &unshared.said, &unshared.help);
     }
 }
 

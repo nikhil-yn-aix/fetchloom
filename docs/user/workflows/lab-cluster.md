@@ -16,7 +16,7 @@ chgrp mylab /scratch/lab/cache
 chmod 2770 /scratch/lab/cache
 ```
 
-Each member puts `umask 002` in their shell profile, so new files are writable by the group, then points fetchloom at the folder and at a mirror, once:
+fetchloom gives the group write on what it makes there, whatever each member's umask. Each member points fetchloom at the folder and at a mirror, once:
 
 ```text
 $ fetchloom settings set cache /scratch/lab/cache

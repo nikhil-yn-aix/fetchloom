@@ -410,13 +410,29 @@ fn own_records(_others_write: bool) -> Option<Arc<urls::Shards>> {
     None
 }
 
+/// the folders in a cache its group shares that stop the group from adding to it, in words, and
+/// who may open them to the group.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unshared {
+    pub(crate) said: String,
+    pub(crate) help: String,
+}
+
 /// describes the folders in the cache at `root` that stop its group from adding to it: those that
 /// let only their owners write to them. an account outside the group or another program may have
 /// made them, since a run gives the group its write on each folder it makes. it names a few and
 /// counts the rest, and gives none unless a group shares the cache: its folder is setgid and
-/// writable by its group, as the teams guide makes a lab's.
+/// writable by its group, as the teams guide makes a lab's. its help names their owners, who
+/// alone may change them.
 #[cfg(unix)]
-pub(crate) fn unshared(root: &Path) -> Option<String> {
+pub(crate) fn unshared(root: &Path) -> Option<Unshared> {
+    unshared_as(root, run_as(), &said_user)
+}
+
+/// [`unshared`] for the user `me`, naming each other owner as `name` does.
+#[cfg(unix)]
+fn unshared_as(root: &Path, me: u32, name: &dyn Fn(u32) -> String) -> Option<Unshared> {
     use std::os::unix::fs::MetadataExt;
     if !sharing::group_shares(fs::metadata(root).ok()?.mode()) {
         return None;
@@ -427,26 +443,72 @@ pub(crate) fn unshared(root: &Path) -> Option<String> {
         .map(|fan| fan.path())
         .collect();
     fans.sort();
-    let closed: Vec<String> = FOLDERS
+    let closed: Vec<(PathBuf, u32)> = FOLDERS
         .iter()
         .map(|name| root.join(name))
         .chain(fans)
-        .filter(|folder| {
-            fs::symlink_metadata(folder)
-                .is_ok_and(|found| found.is_dir() && found.mode() & 0o020 == 0)
+        .filter_map(|folder| {
+            let found = fs::symlink_metadata(&folder).ok()?;
+            (found.is_dir() && found.mode() & 0o020 == 0).then(|| (folder, found.uid()))
         })
-        .map(|folder| folder.display().to_string())
         .collect();
-    match closed.as_slice() {
-        [] => None,
-        [folder] => Some(format!(
+    let shown: Vec<String> = closed
+        .iter()
+        .map(|(folder, _)| folder.display().to_string())
+        .collect();
+    let said = match shown.as_slice() {
+        [] => return None,
+        [folder] => format!(
             "the folder {folder} in the cache lets only its owner write to it, though a group shares the cache, so the group's other members cannot add to it"
-        )),
-        many => Some(format!(
+        ),
+        many => format!(
             "the folders {} in the cache let only their owners write to them, though a group shares the cache, so the group's other members cannot add to them",
             crate::units::some_of(many, 3)
-        )),
-    }
+        ),
+    };
+    let command = match closed.as_slice() {
+        [(folder, _)] => format!(
+            "`chmod g+rwx {}`",
+            crate::suggested::shell_folder_path(folder)
+        ),
+        _ => "`chmod g+rwx` on each".to_owned(),
+    };
+    let mut owners: Vec<u32> = closed.iter().map(|(_, owner)| *owner).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let help = match (owners.as_slice(), closed.len()) {
+        ([owner], 1) if *owner == me => {
+            format!("the folder is yours: give the group its write with {command}")
+        }
+        ([owner], _) if *owner == me => {
+            format!("the folders are yours: give the group their write with {command}")
+        }
+        ([owner], 1) => format!(
+            "only {}, who owns it, may give the group its write, with {command}",
+            name(*owner)
+        ),
+        ([owner], _) => format!(
+            "only {}, who owns them, may give the group their write, with {command}",
+            name(*owner)
+        ),
+        (owners, _) => {
+            let names: Vec<String> = owners
+                .iter()
+                .map(|owner| {
+                    if *owner == me {
+                        "you".to_owned()
+                    } else {
+                        name(*owner)
+                    }
+                })
+                .collect();
+            format!(
+                "only their owners, {}, may give the group their write, with {command}",
+                crate::units::listed(&names, "and")
+            )
+        }
+    };
+    Some(Unshared { said, help })
 }
 
 /// [`exposed`] for a folder of `owner` with `mode`, as `user` sees it. `shared` is true when a
@@ -3097,6 +3159,11 @@ pub(crate) mod tests {
             set(name, 0o2770);
         }
         assert_eq!(unshared(root), None);
+        let me = run_as();
+        let said = |as_user: u32| {
+            unshared_as(root, as_user, &|owner| format!("user {owner}"))
+                .map(|unshared| unshared.said)
+        };
         let told = |names: &str| {
             format!(
                 "the folders {names} in the cache let only their owners write to them, though a group shares the cache, so the group's other members cannot add to them"
@@ -3107,19 +3174,63 @@ pub(crate) mod tests {
         set("objects", 0o2750);
         set("urls", 0o2750);
         assert_eq!(
-            unshared(root),
+            said(me),
             Some(told(&format!("{} and {}", shown("objects"), shown("urls"))))
         );
         set("tmp", 0o2750);
         set("keyed", 0o2750);
         assert_eq!(
-            unshared(root),
+            said(me),
             Some(told(&format!(
                 "{}, {}, {} and 1 more",
                 shown("objects"),
                 shown("urls"),
                 shown("tmp")
             )))
+        );
+    }
+
+    /// only a folder's owner may open it to the group again, so the help names them, or says the
+    /// folder is this user's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_closed_to_the_group_names_its_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (_dir, cache) = cache();
+        let root = &cache.root;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o2770)).unwrap();
+        if fs::metadata(root).unwrap().mode() & 0o7777 != 0o2770 {
+            return crate::test_skips::skip("permissions", "this disk keeps no setgid folder");
+        }
+        for name in FOLDERS {
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o2770)).unwrap();
+        }
+        let fan = root.join("objects").join("0f");
+        fs::create_dir(&fan).unwrap();
+        fs::set_permissions(&fan, fs::Permissions::from_mode(0o2755)).unwrap();
+        let me = run_as();
+        let help = |as_user: u32| {
+            unshared_as(root, as_user, &|owner| {
+                assert_eq!(owner, me, "only the folder's owner is named");
+                "bob".to_owned()
+            })
+            .map(|unshared| unshared.help)
+        };
+        let chmod = format!(
+            "`chmod g+rwx {}`",
+            crate::suggested::shell_folder_path(&fan)
+        );
+        assert_eq!(
+            help(me + 1),
+            Some(format!(
+                "only bob, who owns it, may give the group its write, with {chmod}"
+            ))
+        );
+        assert_eq!(
+            help(me),
+            Some(format!(
+                "the folder is yours: give the group its write with {chmod}"
+            ))
         );
     }
 

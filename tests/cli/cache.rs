@@ -290,7 +290,7 @@ fn the_cache_report_warns_of_a_file_others_may_write() -> Result {
 
 /// in a cache a group shares, a setgid folder its group may write as a lab makes it, a folder a
 /// run made without `umask 002` lets only its owner write to it. the group's other members
-/// cannot add to it, and a run that uses the cache says so.
+/// cannot add to it, and a run that uses the cache, `cache` and status say so, with who may fix it.
 #[cfg(unix)]
 #[test]
 fn a_folder_the_group_cannot_write_in_a_shared_cache_is_told() -> Result {
@@ -316,28 +316,34 @@ fn a_folder_the_group_cannot_write_in_a_shared_cache_is_told() -> Result {
         .path();
     fs::set_permissions(&fan, fs::Permissions::from_mode(0o2755))?;
 
-    let output = sandbox.run(&["--json", "sync"])?;
+    // sync adds to the cache, and `cache` and status are where a person checks it
+    for command in ["sync", "cache", "status"] {
+        let output = sandbox.run(&["--json", command])?;
 
-    let document = json(&output)?;
-    let told = document["warnings"]
-        .as_array()
-        .and_then(|warnings| {
-            warnings
-                .iter()
-                .find(|warning| warning["kind"] == "cache.unshared")
-        })
-        .ok_or_else(|| format!("no cache.unshared warning: {document}"))?;
-    assert!(
-        told["message"]
-            .as_str()
-            .is_some_and(|message| message.contains(&fan.display().to_string())),
-        "{told}"
-    );
-    assert_eq!(
-        told["help"],
-        "whoever owns a folder the group cannot write gives the group its write with `chmod g+rwx`",
-        "{told}"
-    );
+        let document = json(&output)?;
+        let told = document["warnings"]
+            .as_array()
+            .and_then(|warnings| {
+                warnings
+                    .iter()
+                    .find(|warning| warning["kind"] == "cache.unshared")
+            })
+            .ok_or_else(|| format!("{command}: no cache.unshared warning: {document}"))?;
+        assert!(
+            told["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&fan.display().to_string())),
+            "{command}: {told}"
+        );
+        assert_eq!(
+            told["help"],
+            format!(
+                "the folder is yours: give the group its write with `chmod g+rwx {}`",
+                fan.display()
+            ),
+            "{command}: {told}"
+        );
+    }
     Ok(())
 }
 

@@ -56,6 +56,8 @@ pub(super) fn info(context: &Context) -> Result<Info, Error> {
     // a report makes no cache where there is none yet
     let cache = super::peek_cache()?;
     super::tell_exposed(&context.output, cache.root());
+    #[cfg(unix)]
+    super::tell_unshared(&context.output, cache.root());
     let Found {
         needed,
         projects,
