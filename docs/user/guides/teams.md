@@ -76,6 +76,28 @@ Each member sets `umask 002`, so new files are writable by the group, and `FETCH
 
 A team that would rather not share write access can share a mirror instead: everyone's cache stays private, and files move between them by SHA-256.
 
+### Links or copies
+
+Who gets links depends on the drive under the cache:
+
+| the shared cache is on | files you downloaded | files a teammate downloaded |
+|---|---|---|
+| XFS or btrfs | linked | cloned, so they take no extra room |
+| ext4, Lustre, GPFS, NFS and most others | linked | copied, at full size in each project |
+
+Every cached file is read-only and belongs to whoever downloaded it. Linux's `fs.protected_hardlinks` setting, on by default, lets a user hardlink only files they own or may write, so on a drive that can't clone, a teammate's sync copies instead. The first sync that copies says why:
+
+```text
+$ fetchloom sync
+    Placing 2 files
+     Placed data/iris · 2 files copied, 36 B
+warning: the cache's files are another user's, and linux lets only them link those files, so files were copied
+  help: on a drive that clones files, as XFS and btrfs do, the copies take no extra room. see https://nikhil-yn-aix.github.io/fetchloom/user/guides/teams/#links-or-copies
+     Synced 1 dataset into data
+```
+
+`fetchloom cache` gives the same reason on its `Copies` line. A copy is checked against `data.lock` like a link, so it costs room, never correctness. If the room matters, put the cache on XFS or btrfs.
+
 ## Where next
 
 [Updating](updating.md) shows how to move a dataset forward. [Clusters](clusters.md) covers shared disks and quotas. [Scripts and CI](scripts-and-ci.md) runs sync in a pipeline. [Reproduce a paper](../workflows/reproduce-a-paper.md) is a teammate's first clone and sync.

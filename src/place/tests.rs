@@ -1578,6 +1578,34 @@ fn a_link_refused_for_one_file_only_is_tried_for_the_next() {
     assert_eq!(placer.unlinked(), None);
 }
 
+/// linux's `protected_hardlinks` refuses a link to a read-only file another user owns, as each
+/// object is in a cache a group shares, so that file is copied and the copy says why.
+#[test]
+fn a_link_refused_to_another_users_file_says_why_it_copied() {
+    let (folder, object) = cache(true);
+    if !places_hardlinks(folder.path()) {
+        return crate::test_skips::skip("hardlinks", "this disk places no hardlinks");
+    }
+    for (theirs, why) in [(false, None), (true, Some(Unlinked::OthersFiles))] {
+        let mut placer = Placer::starting_at(folder.path().to_path_buf(), Method::Hardlink, None);
+        placer.link_refusal = Some(|| io::Error::from_raw_os_error(1));
+        let pretend: fn(&Path) -> bool = if theirs { |_| true } else { |_| false };
+        placer.others = pretend;
+
+        let destination = folder.path().join(format!("placed-{theirs}.csv"));
+        let method = placer.place(&object, &destination, false).unwrap();
+
+        assert_eq!(method, Method::Copy);
+        assert_eq!(placer.unlinked(), why, "{theirs}");
+    }
+    assert_eq!(
+        Unlinked::OthersFiles
+            .copied_because("the project", "files were")
+            .said,
+        "the cache's files are another user's, and linux lets only them link those files, so files were copied"
+    );
+}
+
 /// no link may leave a read-only mount, even one of the project's own drive, so a read-only
 /// cache is no reason to move the project.
 #[test]

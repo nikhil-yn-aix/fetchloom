@@ -113,8 +113,12 @@ pub(crate) struct Placer {
     can_hardlink: AtomicBool,
     other_volume: AtomicBool,
     read_only_cache: AtomicBool,
+    /// whether linux refused a hardlink to a cached file another user owns.
+    others_files: AtomicBool,
     /// whether the file at a path sits on a read-only mount, which a test may pretend.
     read_only: fn(&Path) -> bool,
+    /// whether the file at a path belongs to another user, which a test may pretend.
+    others: fn(&Path) -> bool,
     /// the volume under the root, which may refuse to remove a read-only file.
     #[cfg(windows)]
     volume: Volume,
@@ -283,6 +287,9 @@ pub(crate) enum Unlinked {
     ReadOnlyCache,
     /// the drive refused reflinks and hardlinks alike, as FAT and exFAT drives do.
     NoLinks,
+    /// linux refused hardlinks to cached files another user downloaded, as its
+    /// `fs.protected_hardlinks` does in a cache a group shares, and the drive makes no reflinks.
+    OthersFiles,
 }
 
 impl Unlinked {
@@ -304,6 +311,15 @@ impl Unlinked {
             Self::ReadOnlyCache => Because {
                 said: format!("the cache is read-only, so {subject} copied"),
                 help: None,
+            },
+            Self::OthersFiles => Because {
+                said: format!(
+                    "the cache's files are another user's, and linux lets only them link those files, so {subject} copied"
+                ),
+                help: Some(format!(
+                    "on a drive that clones files, as XFS and btrfs do, the copies take no extra room. see {}",
+                    site!("user/guides/teams/#links-or-copies")
+                )),
             },
             Self::OtherDrive => Because {
                 said: format!(
@@ -397,7 +413,9 @@ impl Placer {
             can_hardlink: AtomicBool::new(first != Method::Copy),
             other_volume: AtomicBool::new(false),
             read_only_cache: AtomicBool::new(false),
+            others_files: AtomicBool::new(false),
             read_only: crate::volume::read_only,
+            others: belongs_to_another_user,
             #[cfg(target_os = "linux")]
             batch: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
@@ -478,7 +496,12 @@ impl Placer {
             return Some(Unlinked::OtherDrive);
         }
         let refused = |method: &AtomicBool| !method.load(Ordering::Relaxed);
-        (refused(&self.can_reflink) && refused(&self.can_hardlink)).then_some(Unlinked::NoLinks)
+        if refused(&self.can_reflink) && refused(&self.can_hardlink) {
+            return Some(Unlinked::NoLinks);
+        }
+        self.others_files
+            .load(Ordering::Relaxed)
+            .then_some(Unlinked::OthersFiles)
     }
 
     /// puts `object` at `destination`, which must not exist yet. creates missing parent folders.
@@ -1521,9 +1544,30 @@ impl Placer {
                 self.read_only_cache.store(false, Ordering::Relaxed);
                 self.other_volume.store(false, Ordering::Relaxed);
             }
+            // linux's protected_hardlinks lets a user link only a file they own or may write
+            Method::Hardlink
+                if error.kind() == io::ErrorKind::PermissionDenied && (self.others)(from) =>
+            {
+                self.others_files.store(true, Ordering::Relaxed);
+            }
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// whether the file at `path` belongs to another user, whom linux's `fs.protected_hardlinks`
+/// alone lets link it while it is read-only. false off linux, which has no such rule.
+pub(crate) fn belongs_to_another_user(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).is_ok_and(|found| found.uid() != crate::cache::made_as())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
     }
 }
 

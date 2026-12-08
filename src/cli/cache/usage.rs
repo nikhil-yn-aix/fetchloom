@@ -1,7 +1,7 @@
 //! where a cache's space goes, which `fetchloom cache` reports and the weekly reminder reads, so
 //! the two cannot disagree.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -52,6 +52,10 @@ pub(crate) struct Usage {
     /// how many projects add to `copies`.
     #[serde(skip)]
     pub(crate) copied_projects: u64,
+    /// of `copies`, the read-only copies of cached files another user owns on the same drive,
+    /// which linux's `fs.protected_hardlinks` kept their placer from linking.
+    #[serde(skip)]
+    pub(crate) others_files: u64,
 }
 
 impl Usage {
@@ -105,7 +109,11 @@ impl Usage {
                 usage.young += object.size;
             }
         }
-        let held: HashSet<Sha256> = scan.objects.iter().map(|object| object.digest).collect();
+        let held: HashMap<Sha256, &Path> = scan
+            .objects
+            .iter()
+            .map(|object| (object.digest, object.path.as_path()))
+            .collect();
         for root in projects {
             let before = usage.copies;
             usage.count_copies(root, &held, threads, stop)?;
@@ -121,32 +129,37 @@ impl Usage {
     fn count_copies(
         &mut self,
         root: &Path,
-        held: &HashSet<Sha256>,
+        held: &HashMap<Sha256, &Path>,
         threads: Threads,
         stop: &Stop,
     ) -> Result<(), Error> {
         let (state, _) = Project::at(root.to_path_buf()).state();
         // a file whose object the cache no longer holds is the only copy of its bytes
-        let files: Vec<(&String, &Placed)> = state
+        let files: Vec<(&String, &Placed, &Path)> = state
             .files
             .iter()
-            .filter(|(_, placed)| held.contains(&placed.sha256))
+            .filter_map(|(path, placed)| Some((path, placed, *held.get(&placed.sha256)?)))
             .collect();
-        let found = crate::place::run_all(&files, threads, |(path, placed)| {
+        let found = crate::place::run_all(&files, threads, |(path, placed, object)| {
             (!stop.is_asked())
-                .then(|| copied(&native(root, path), placed))
+                .then(|| copied(&native(root, path), placed, object))
                 .flatten()
         });
         stop.check()?;
-        for ((_, placed), method) in files.into_iter().zip(found) {
+        for ((_, placed, _), method) in files.into_iter().zip(found) {
             let size = placed.look.size;
             match method {
-                Some(Method::Copy) => self.copies += size,
-                Some(Method::Reflink) => {
+                Some((Method::Copy, refused)) => {
+                    self.copies += size;
+                    if refused {
+                        self.others_files += size;
+                    }
+                }
+                Some((Method::Reflink, _)) => {
                     self.copies += size;
                     self.cloned += size;
                 }
-                Some(Method::Hardlink) => {
+                Some((Method::Hardlink, _)) => {
                     self.copies += size;
                     self.unlinked_copies += size;
                 }
@@ -157,17 +170,51 @@ impl Usage {
     }
 }
 
-/// how the file at `path` is a copy of its cached object, if it is: a copy, a clone or a hardlink
-/// that lost its other name, still looking as `placed` records, so an edit is never counted.
-fn copied(path: &Path, placed: &Placed) -> Option<Method> {
+/// how the file at `path` is a copy of its cached object at `object`, if it is: a copy, a clone or
+/// a hardlink that lost its other name, still looking as `placed` records, so an edit is never
+/// counted. a copy says too whether linux refused to link it, as [`refused_link`] tells.
+fn copied(path: &Path, placed: &Placed, object: &Path) -> Option<(Method, bool)> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || Look::of(&metadata) != placed.look {
         return None;
     }
     match placed.method {
         Method::Hardlink if file_has_other_names(path, &metadata) => None,
-        method => Some(method),
+        Method::Copy => Some((Method::Copy, refused_by_owner(&metadata, object))),
+        method => Some((method, false)),
     }
+}
+
+/// whether linux kept the copy `metadata` describes from linking the object at `object`.
+#[cfg(target_os = "linux")]
+fn refused_by_owner(metadata: &fs::Metadata, object: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(object).is_ok_and(|found| {
+        refused_link(
+            (
+                metadata.uid(),
+                metadata.dev(),
+                metadata.permissions().readonly(),
+            ),
+            (found.uid(), found.dev()),
+        )
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn refused_by_owner(_metadata: &fs::Metadata, _object: &Path) -> bool {
+    false
+}
+
+/// whether a placed copy, by its owner, drive and whether it is read-only, is one linux's
+/// `fs.protected_hardlinks` forced, for an object of its owner and drive: a read-only object
+/// links only for its own owner. a writable copy is one a dataset's `copy = true` asked for.
+#[cfg(target_os = "linux")]
+fn refused_link(
+    (user, drive, read_only): (u32, u64, bool),
+    (owner, object_drive): (u32, u64),
+) -> bool {
+    read_only && user != owner && drive == object_drive
 }
 
 /// whether the file at `path`, which `metadata` describes, has another name. unix metadata
@@ -365,6 +412,23 @@ mod tests {
         let result = serde_json::to_value(&usage).unwrap();
         assert_eq!(result["copies"], 7, "{result}");
         assert_eq!(result["cloned"], 0, "{result}");
+    }
+
+    /// a read-only copy on the cache's drive of an object another user owns is one linux refused
+    /// to link. one of the user's own object, on another drive, or writable for `copy = true`, is
+    /// not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_of_another_users_object_on_its_drive_was_refused_a_link() {
+        let (bob, alice, drive, usb) = (1001, 1000, 66, 2049);
+        for (copy, object, refused) in [
+            ((bob, drive, true), (alice, drive), true),
+            ((alice, drive, true), (alice, drive), false),
+            ((bob, usb, true), (alice, drive), false),
+            ((bob, drive, false), (alice, drive), false),
+        ] {
+            assert_eq!(refused_link(copy, object), refused, "{copy:?} {object:?}");
+        }
     }
 
     #[test]

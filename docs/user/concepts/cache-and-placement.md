@@ -81,7 +81,7 @@ The files are right, but each project takes the full size of its data again. Fix
 export FETCHLOOM_CACHE=/path/on/the/projects/drive/fetchloom-cache
 ```
 
-In PowerShell that's `$env:FETCHLOOM_CACHE = 'D:\fetchloom-cache'`, for the session; a folder outside your profile may warn `cache.foreign`, as [platforms](../guides/platforms.md#windows) explains. Or save it once with `fetchloom settings set cache <folder>`. [Clusters](../guides/clusters.md#keep-the-project-and-the-cache-on-one-drive) compares the choices. Some places never get links, however you arrange them: FAT and exFAT drives and a read-only cache. Folders that OneDrive or Dropbox sync never get hardlinks, but may still get reflinks or copies. [Platforms](../guides/platforms.md) lists them.
+In PowerShell that's `$env:FETCHLOOM_CACHE = 'D:\fetchloom-cache'`, for the session; a folder outside your profile may warn `cache.foreign`, as [platforms](../guides/platforms.md#windows) explains. Or save it once with `fetchloom settings set cache <folder>`. [Clusters](../guides/clusters.md#keep-the-project-and-the-cache-on-one-drive) compares the choices. Some places never get links, however you arrange them: FAT and exFAT drives and a read-only cache. Folders that OneDrive or Dropbox sync never get hardlinks, but may still get reflinks or copies. On Linux, neither do files a teammate downloaded into a cache you share; [teams](../guides/teams.md#links-or-copies) says why. [Platforms](../guides/platforms.md) lists them.
 
 ## Where next
 

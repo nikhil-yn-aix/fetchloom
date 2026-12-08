@@ -352,6 +352,12 @@ fn copies_line(usage: &Usage) -> Option<String> {
             of_it(usage.cloned, usage.copies)
         ));
     }
+    if usage.others_files > 0 {
+        parts.push(format!(
+            "{} was copied, since its files in the cache are another user's and linux lets only them link those files",
+            of_it(usage.others_files, usage.copies)
+        ));
+    }
     Some(parts.join("; "))
 }
 
@@ -2059,6 +2065,20 @@ mod tests {
             };
             assert_eq!(copies_line(&usage).as_deref(), Some(said));
         }
+        let refused = Usage {
+            copies: 2048,
+            others_files: 2048,
+            copied_projects: 1,
+            ..Usage::default()
+        };
+        assert_eq!(
+            copies_line(&refused).as_deref(),
+            Some(
+                "2.0 KiB in 1 project are separate copies of cached files; all of it was copied, \
+                 since its files in the cache are another user's and linux lets only them link \
+                 those files"
+            )
+        );
         assert_eq!(copies_line(&Usage::default()), None);
     }
 }

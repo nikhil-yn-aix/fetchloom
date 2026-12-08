@@ -12,6 +12,8 @@ A link only works inside one drive, as [cache and placement](../concepts/cache-a
 | home | home | links and no copies, but the data counts against your home quota |
 | home | scratch | a copy in each project. Fine for small data |
 
+In a cache a group shares, the table holds for files you downloaded yourself. On most cluster disks (ext4, Lustre, GPFS, NFS), Linux won't let you link a file a teammate downloaded, so those come as copies. XFS and btrfs clone them instead, at no extra room. [Teams](teams.md#links-or-copies) explains why.
+
 The simplest way is to put both on scratch. Clone the project there and point the cache at it:
 
 ```sh

@@ -4,7 +4,7 @@ This page sets up one lab's cluster so every file downloads once, compute nodes 
 
 ## What you have and what you want
 
-Several people on one cluster, a big lab disk at `/scratch/lab`, a login node with internet and compute nodes without. You want each file fetched once, jobs that never wait on a network, and no one's quota eaten by copies.
+Several people on one cluster, a big lab disk at `/scratch/lab`, a login node with internet and compute nodes without. You want each file fetched once, jobs that never wait on a network, and as few copies eating quota as the disk allows.
 
 ## Make a shared cache
 
@@ -25,7 +25,7 @@ $ fetchloom settings set push_to /scratch/lab/fetchloom
       Saved push_to · not set → /scratch/lab/fetchloom · ~/.config/fetchloom/settings.toml
 ```
 
-Share a cache only among people who trust each other, since anyone who can write it can change what every project reads. [Teams](../guides/teams.md#one-cache-for-a-team) says why, and what `cache.unshared` means if it warns. Keep each project on the same disk as the cache, or files are copied, not linked: [clusters](../guides/clusters.md) shows the table.
+Share a cache only among people who trust each other, since anyone who can write it can change what every project reads. [Teams](../guides/teams.md#one-cache-for-a-team) says why, and what `cache.unshared` means if it warns. Keep each project on the same disk as the cache, or files are copied, not linked: [clusters](../guides/clusters.md) shows the table. Even on one disk, a member gets links only to files they downloaded, unless the disk clones files as XFS and btrfs do. On ext4, Lustre, GPFS or NFS, files a teammate downloaded come as copies, as [teams](../guides/teams.md#links-or-copies) explains.
 
 ## Fill it from the login node
 
@@ -76,7 +76,7 @@ $ fetchloom cache
          Ok every cached file is needed by a project
 ```
 
-"Linked outside the cache" says the project's files share their bytes with the cache. They cost one copy, not two.
+"Linked outside the cache" says the project's files share their bytes with the cache. They cost one copy, not two. A teammate on a disk that can't clone sees a `Copies` line too, which says linux kept them from linking files someone else downloaded.
 
 ## If something goes wrong
 

@@ -14,6 +14,8 @@ $ fetchloom cache
 
 Your data folder usually shares bytes with the cache by link, so two copies cost one. [Cache and placement](../concepts/cache-and-placement.md) explains how.
 
+A `Copies` line counts files in projects that are copies of cached files rather than links, and says why when it can tell, as when Linux kept a teammate from linking files you downloaded into a [shared cache](../guides/teams.md#links-or-copies).
+
 ## Drop, remove or gc?
 
 Each frees something different and keeps something different. gc keeps every file that a registered project's `data.lock` lists. A registered project is one on the cache's list of projects.

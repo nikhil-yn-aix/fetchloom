@@ -329,7 +329,13 @@ fn tell_placed(
             output.item(&line);
         }
     }
-    if let Some(why @ (Unlinked::NoLinks | Unlinked::OtherDrive | Unlinked::ReadOnlyCache)) = why {
+    if let Some(
+        why @ (Unlinked::NoLinks
+        | Unlinked::OtherDrive
+        | Unlinked::ReadOnlyCache
+        | Unlinked::OthersFiles),
+    ) = why
+    {
         output.hint(&why.copied_because(folder.display(), things).to_string());
     }
     // a person at a terminal meets them as an editor's permission denied; a script needs no telling
