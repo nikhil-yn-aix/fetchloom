@@ -399,3 +399,33 @@ pub(super) fn private(root: &Table) -> Vec<Range<usize>> {
     }
     merged
 }
+
+/// the most columns a line of data.toml that is not valid TOML shows.
+const CITED_LINE: usize = 80;
+
+/// what ends a word of a TOML line that could be a link. a link may hold any other of TOML's
+/// marks, as `=`, `,` or `[` in its query.
+const BETWEEN_WORDS: [char; 4] = [' ', '\t', '"', '\''];
+
+/// `line`, of a data.toml that is not valid TOML, as a message may show it: each word that could
+/// be a link masked as a typed link is, and cut to [`CITED_LINE`] columns. none for a line with
+/// an escape or a control character, which could spell a secret or rewrite the terminal.
+pub(super) fn masked_line(line: &str) -> Option<String> {
+    if line.contains('\\') || line.chars().any(|c| c.is_control() && c != '\t') {
+        return None;
+    }
+    let mut shown = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        let (word, after) = rest.split_at(rest.find(BETWEEN_WORDS).unwrap_or(rest.len()));
+        if word.contains([':', '@', '?', '#', '%']) {
+            shown.push_str(&crate::shown::mask_typed(word));
+        } else {
+            shown.push_str(word);
+        }
+        let between = after.chars().next().map_or(0, char::len_utf8);
+        shown.push_str(&after[..between]);
+        rest = &after[between..];
+    }
+    Some(crate::units::clip(&shown, CITED_LINE, "…"))
+}

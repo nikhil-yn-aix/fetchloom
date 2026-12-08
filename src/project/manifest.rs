@@ -436,7 +436,8 @@ struct Reader<'a> {
     text: &'a str,
     /// where each line begins, found the first time a line is cited.
     starts: std::cell::OnceCell<Vec<usize>>,
-    /// the spans [`private`] gives; invalid TOML has no trustworthy bounds for hiding credentials.
+    /// the spans [`private`] gives. invalid TOML has none it can trust, so each line it cites is
+    /// shown as [`plain::masked_line`] shows it.
     private: Option<Vec<Range<usize>>>,
 }
 
@@ -840,14 +841,18 @@ impl Reader<'_> {
         let end = self.text[start..]
             .find('\n')
             .map_or(self.text.len(), |at| start + at);
-        let private = self.private.as_ref().is_none_or(|spans| {
-            let after = spans.partition_point(|span| span.start < end);
-            after > 0 && spans[after - 1].end > start
-        });
-        if private {
-            format!("{FILE}:{line}")
-        } else {
-            format!("{FILE}:{line}   {}", self.text[start..end].trim())
+        let written = self.text[start..end].trim();
+        let shown = match &self.private {
+            Some(spans) => {
+                let after = spans.partition_point(|span| span.start < end);
+                let private = after > 0 && spans[after - 1].end > start;
+                (!private).then(|| written.to_owned())
+            }
+            None => plain::masked_line(written),
+        };
+        match shown {
+            Some(shown) => format!("{FILE}:{line}   {shown}"),
+            None => format!("{FILE}:{line}"),
         }
     }
 }

@@ -1204,6 +1204,44 @@ fn duplicate_datasets_and_duplicate_refs_are_not_silently_overwritten() {
     }
 }
 
+/// data.toml that is not TOML shows the line where reading stopped, its links masked and a long
+/// one cut. a line with an escape or a control character shows its number alone.
+#[test]
+fn a_line_that_is_not_toml_is_shown_without_its_secrets() {
+    let long = format!("[datasets.x]\nselect = [\"{}\n", "a".repeat(100));
+    for (text, detail) in [
+        (
+            "[datasets.x]\nselect = \"*.csv\n",
+            "data.toml:2   select = \"*.csv",
+        ),
+        (
+            "[datasets.x\nref = 'zenodo:1'\n",
+            "data.toml:1   [datasets.x",
+        ),
+        (
+            "[datasets.x]\nref = \"https://ada:pw@example.org/a?token=abc&v=2\n",
+            "data.toml:2   ref = \"https://***@example.org/a?token=***&v=***",
+        ),
+        (
+            &long,
+            &format!("data.toml:2   select = [\"{}…", "a".repeat(69)),
+        ),
+        (
+            "[datasets.x]\nref = \"https://example.org/a?t\\u006fken=abc\n",
+            "data.toml:2",
+        ),
+        ("[datasets.x]\nselect = \"\u{1b}[2J\n", "data.toml:2"),
+    ] {
+        let error = fails(text);
+        assert!(
+            error.message.contains("not valid TOML"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.details, [detail], "{text}");
+    }
+}
+
 #[test]
 fn path_dot_means_the_data_folder_and_empty_is_refused() {
     let table = "[datasets.x]\nref = \"https://example.org/x\"\n";
