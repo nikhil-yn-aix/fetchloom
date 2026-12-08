@@ -14,7 +14,7 @@ $ fetchloom get https://huggingface.co/datasets/scikit-learn/iris/resolve/main/I
 /home/you/iris.csv
 ```
 
-The last line is the answer on stdout: the file's path. `-o` needs a link that gives one file.
+The last line is the file's path, printed on stdout, the output a script reads. `-o` needs a link that gives one file.
 
 ## A dataset, or some of it
 
@@ -37,7 +37,7 @@ $ fetchloom get https://archive.ics.uci.edu/static/public/53/iris.zip -d uci
 
 ## Check the bytes
 
-If the file's owner publishes a SHA-256, give it with `--sha256`. fetchloom checks the file before it takes your name:
+If the file's owner publishes a SHA-256, give it with `--sha256`. fetchloom checks the file before it saves it under your name:
 
 ```text
 $ fetchloom get https://huggingface.co/datasets/scikit-learn/iris/resolve/main/Iris.csv -o iris.csv --sha256 600ac44f23c2e6e0ae37daac8ceb2baba4df963efa580eb31b3b576b28e34c55
@@ -48,7 +48,7 @@ Without a published hash, `sha256sum iris.csv` still gives you one to write down
 
 ## From words
 
-`get` takes search words, but alone and in quotes, and never picks for you. Without a terminal it lists matches and exits 10:
+`get` also takes search words, as one quoted argument on its own, but never picks for you. Without a terminal it lists matches and exits 10:
 
 ```text
 $ fetchloom get "fashion mnist"
@@ -63,7 +63,7 @@ Run it again with the id you want. [Start a project](start-a-project.md) shows `
 
 ## Check it worked
 
-`ls iris.csv`, and your tool opens it. With `--json`, `result.files` lists each file's path, size and SHA-256:
+Run `ls iris.csv` and open the file in your usual tool. With `--json`, `result.files` lists each file's path, size and SHA-256:
 
 ```text
 $ fetchloom --json get hf:datasets/scikit-learn/iris --select "*.csv" -d out | jq -c '.result.files[0] | {path, size}'
@@ -81,7 +81,7 @@ error: Iris.csv does not match --sha256
   help: check the hash given to --sha256, or ask the file's owner which bytes are right
 ```
 
-**A file is already there.** A file at `-o`'s name with other bytes is kept. Add `--force` to replace it. The same bytes are left as they are.
+**A file is already there.** If a file with different bytes already has the `-o` name, fetchloom keeps it; add `--force` to replace it. A file with the same bytes is left as it is.
 
 **You want it kept.** Downloads pass through the cache, but nothing pins them, and `cache gc` may free them later. Make a project and `fetchloom add` the same link.
 

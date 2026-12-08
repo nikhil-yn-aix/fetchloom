@@ -16,7 +16,7 @@ chgrp mylab /scratch/lab/cache
 chmod 2770 /scratch/lab/cache
 ```
 
-Each member puts `umask 002` in their shell profile, then points fetchloom at the folder and at a mirror, once:
+Each member puts `umask 002` in their shell profile, so new files are writable by the group, then points fetchloom at the folder and at a mirror, once:
 
 ```text
 $ fetchloom settings set cache /scratch/lab/cache
@@ -36,11 +36,11 @@ $ FETCHLOOM_RESOURCES=lean fetchloom sync --locked
      Synced 1 dataset into data
 ```
 
-`lean` keeps a shared login node to two requests at once. Anyone who syncs the same files later fetches nothing. `--locked` fails if `data.toml` and `data.lock` disagree, so every job sees the same files.
+`lean` limits fetchloom to two requests at once, which suits a shared login node. Anyone who syncs the same files later fetches nothing. `--locked` fails if `data.toml` and `data.lock` disagree, so every job sees the same files.
 
 ## Keep a copy on a mirror
 
-The cache is the lab's working store. A mirror is a copy by SHA-256 that survives a cleaned cache, and it serves machines that don't share the cache. With `push_to` saved, `push` needs no `--to`:
+The cache is the lab's working store. A mirror is a separate copy, stored by SHA-256. It survives when the cache is cleaned, and it serves machines that don't share the cache. With `push_to` saved, `push` needs no `--to`:
 
 ```text
 $ fetchloom push
@@ -51,7 +51,7 @@ $ fetchloom push
 
 ## Make the nodes ask nobody else
 
-On a node whose cache is empty, or a different machine, name the mirror and ask it alone:
+On a node whose cache is empty, or a different machine, name the mirror and ask only it:
 
 ```text
 $ fetchloom settings set mirrors /scratch/lab/fetchloom
@@ -61,7 +61,7 @@ $ fetchloom sync
      Synced 1 dataset into data
 ```
 
-`mirrors_only` stops fetchloom asking any data site, so a node with no route out fails fast and with a reason, not a hang. In a job script, ask for the path with no network at all:
+`mirrors_only` stops fetchloom asking any data site, so a node with no route out fails at once with a reason instead of hanging. In a job script, ask for the path with no network at all:
 
 ```sh
 python train.py --data "$(fetchloom --offline path iris)"

@@ -32,7 +32,7 @@ next: open a new terminal and run fetchloom to see the first steps
 
 The script adds `~/.local/bin` to your `PATH` in your shell profiles when it's missing. `FETCHLOOM_NO_MODIFY_PATH=1` before `sh` keeps it out of them. To install another version, add `-s -- 0.1.0` after `sh`.
 
-On Debian and Ubuntu you can use apt instead. The repository is signed, and it's flat, so its line ends in `./`:
+On Debian and Ubuntu you can use apt instead. The repository is signed. It's a flat repository, one folder with no release names, so its line ends in `./`:
 
 ```sh
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -69,7 +69,7 @@ $ fetchloom --version
 fetchloom 0.1.0
 ```
 
-`fl` is a short name for the same program. The installers make it only when nothing else on your machine answers to `fl`, so the docs always write `fetchloom`. On Windows PowerShell `fl` already means `Format-List`; [platforms](../guides/platforms.md#the-short-name) has the way round it.
+`fl` is a short name for the same program. The installers make it only when nothing else on your machine answers to `fl`, so the docs always write `fetchloom`. On Windows PowerShell `fl` already means `Format-List`; [platforms](../guides/platforms.md#the-short-name) shows a way around it.
 
 `fetchloom --version -v` adds the commit and the cache folder. [Completions](../commands/completions.md) set up tab completion.
 

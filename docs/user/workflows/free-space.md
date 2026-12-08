@@ -69,7 +69,7 @@ $ fetchloom cache gc --now
     Cleaned the cache; no project needs any of its files
 ```
 
-`gc` frees only what no registered project needs, and waits a day by default. `--now` skips the wait. A project whose `data.toml` is gone stops being registered, and its files become free.
+`gc` frees only what no registered project needs (each sync registers its project), and waits a day by default. `--now` skips the wait. A project whose `data.toml` is gone stops being registered, and its files become free.
 
 ## Check it worked
 

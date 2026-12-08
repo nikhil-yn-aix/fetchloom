@@ -18,7 +18,7 @@ The release programs aren't signed with a developer certificate.
 
 **Antivirus.** Every file fetchloom writes gets scanned, so a dataset of many small files places more slowly than the disk alone would. A Dev Drive with Defender's performance mode defers scans until after a file opens, which is faster and protects less. That's a choice for you and your IT team.
 
-**ReFS and Dev Drives.** Windows' ReFS driver can lock up while it gives a file its name, and no program can end that, Task Manager included. fetchloom waits 90 seconds for each name, then stops with `local.io` (exit 50) and says to restart Windows. Finished files stay in the cache, so the next run doesn't download them again. On Windows Server 2022's ReFS, which refuses to delete a read-only file in one step, fetchloom places reflinks or copies and never hardlinks. Keep the cache and project on NTFS there, or use ReFS on Windows 11 or Server 2025.
+**ReFS and Dev Drives.** Windows' ReFS driver can hang while it gives a file its name, and no program can end that, Task Manager included. fetchloom waits 90 seconds for each name, then stops with `local.io` (exit 50) and says to restart Windows. Finished files stay in the cache, so the next run doesn't download them again. On Windows Server 2022's ReFS, which refuses to delete a read-only file in one step, fetchloom places reflinks or copies and never hardlinks. Keep the cache and project on NTFS there, or use ReFS on Windows 11 or Server 2025.
 
 **Stopping.** Ctrl-C, Ctrl-Break and closing the console window all stop a run the same way: the `Stopped` line, exit 130 and, with `--json`, an `interrupted` document. Windows ends a run about five seconds after its window closes. [Poor connections](poor-connections.md#you-stop-it) shows what a stop keeps.
 
@@ -77,11 +77,11 @@ On macOS and Linux, if the installer left `fl` alone, `alias fl=fetchloom` does 
 
 APFS can clone files, so fetchloom places reflinks there. HFS+ can't clone, so it uses hardlinks.
 
-Names are case-insensitive by default on a Mac. fetchloom treats two paths that differ only in case as one, on every system, so a project that places on Linux places on a Mac too. It refuses a dataset with two such paths and names them; `exclude` one.
+Names are case-insensitive by default on a Mac. fetchloom treats two paths that differ only in case as one, on every system, so a project that places on Linux places on a Mac too. It refuses a dataset with two such paths and names them; `fetchloom exclude` leaves one out.
 
 ## Synced folders
 
-OneDrive, Dropbox, iCloud Drive and Google Drive's folder on Colab break hardlinks or upload each as a whole file. fetchloom skips hardlinks inside the ones it recognizes: OneDrive's folders as Windows names them in its variables, Dropbox's from its `info.json`, iCloud Drive on Windows and macOS, and OneDrive and Dropbox under macOS's `~/Library/CloudStorage`. It may still reflink or copy, and says so. This run set the `OneDrive` variable to the project's folder, as Windows does:
+OneDrive, Dropbox, iCloud Drive and Google Drive's folder on Colab break hardlinks or upload each as a whole file. fetchloom skips hardlinks inside the ones it recognizes: OneDrive's folders as Windows names them in its environment variables, Dropbox's from its `info.json`, iCloud Drive on Windows and macOS, and OneDrive and Dropbox under macOS's `~/Library/CloudStorage`. It may still reflink or copy, and says so. This run set the `OneDrive` variable to the project's folder, as Windows does:
 
 ```text
     Placing 1 file

@@ -47,7 +47,7 @@ Downloading 3 files · 16.6 KiB
 
 ## Many jobs at once
 
-Jobs that share one `FETCHLOOM_CACHE` can run fetchloom at the same time. Each file downloads once; a second job that wants it waits, then finds it. Better still, download on the login node before you submit, so jobs only read. `FETCHLOOM_RESOURCES=lean` keeps a login-node sync to two requests at once and a small memory budget.
+Jobs that share one `FETCHLOOM_CACHE` can run fetchloom at the same time. Each file downloads once; a second job that wants it waits, then finds it. Better still, download on the login node (the machine you sign in to) before you submit, so jobs only read. `FETCHLOOM_RESOURCES=lean` keeps a login-node sync to two requests at once and a small memory budget.
 
 ```sh
 FETCHLOOM_RESOURCES=lean fetchloom sync --locked
@@ -73,7 +73,7 @@ Clusters often limit how many files you can keep, which `lfs quota` shows on Lus
 fetchloom add s3://bucket/shards/ --no-extract
 ```
 
-When a dataset holds at least 8 numbered tar shards in a folder, `add`, `get` and `sync` hint at this before downloading. A disk that is out of files while it still has bytes stops an unpack with `local.io` and says the disk has no room for more files.
+When a dataset holds at least 8 numbered tar shards in a folder, `add`, `get` and `sync` hint at this before downloading. A disk that has hit its file limit but still has space stops an unpack with `local.io` and says the disk has no room for more files.
 
 ## Locks on shared disks
 

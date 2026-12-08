@@ -17,7 +17,7 @@ warning: the connection to 127.0.0.1 broke partway through the file. trying surv
       Added survey, its files are in data/survey
 ```
 
-Two cuts, one warning: fetchloom warns about a host's trouble at most once every 30 seconds. Each later try asked only for the bytes after the ones it had, with a `Range` request, so the first 8 MiB weren't fetched again. A try that made progress doesn't use up your retries, so a link that keeps dying but keeps moving still finishes.
+Two cuts, one warning: fetchloom warns about a host's trouble at most once every 30 seconds. Each later try asked only for the bytes after the ones it had, with a `Range` request (a request for part of a file), so the first 8 MiB weren't fetched again. A try that made progress doesn't use up your retries, so a link that keeps dying but keeps moving still finishes.
 
 ## The link goes silent
 
@@ -27,7 +27,7 @@ A link that stops sending is harder than one that breaks, because nothing says i
 warning: 127.0.0.1 sent nothing for 30 s. trying survey.bin again in 999 ms (try 2, more while the file keeps coming)
 ```
 
-`FETCHLOOM_TIMEOUT=2min` waits longer; a short one fails faster on a good link.
+`FETCHLOOM_TIMEOUT=2min` waits longer; a shorter one gives up sooner, which suits a good link.
 
 ## The link is gone
 
@@ -82,7 +82,7 @@ Offline can't search or look up a dataset `data.lock` doesn't pin. A [mirror](te
 ## Tuning for a weak link
 
 - `fetchloom settings set rate 500K` caps the speed, for a metered or shared connection. `FETCHLOOM_RATE` does the same for one run.
-- A file whose one stream stays slow is split into parallel ranges on its own: a big one once it is slow, a small one when the rest would take another 10 s or more. A stream that is still speeding up, as a new connection to a far server does for its first seconds, is left alone. `FETCHLOOM_SPLIT=false` turns splitting off.
+- When a file's one stream stays slow, fetchloom splits the file into ranges that download in parallel: a big file as soon as it's slow, a small one when the rest would take another 10 s or more. A stream that is still speeding up, as a new connection to a far server does for its first seconds, is left alone. `FETCHLOOM_SPLIT=false` turns splitting off.
 
 [Environment](../reference/environment.md) has every setting and its limits.
 

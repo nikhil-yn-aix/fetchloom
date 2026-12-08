@@ -2,7 +2,7 @@
 
 This page lists the errors people meet most, each with what it means and what to do, and shows how to collect a debug report when something else goes wrong.
 
-Every error has a name, such as `network.unreachable`, and an exit code. With `--json` the name is `errors[0].kind`; the exit code is the process's own status, which a script reads separately. `fetchloom help exit-codes` lists them. The `help:` line under a message is usually the next step. `fetchloom status` shows what a project's folder looks like against its lock.
+Every error has a name, such as `network.unreachable`, and an exit code. With `--json` the name is `errors[0].kind`; the exit code is the number the program ends with, which a script reads separately. `fetchloom help exit-codes` lists them. The `help:` line under a message is usually the next step. `fetchloom status` shows what a project's folder looks like against its lock.
 
 ## `fetchloom: command not found`
 
@@ -52,7 +52,7 @@ error: labels/labels.csv is not the file data.lock records
   expected 13 bytes, got 17
 ```
 
-Exit 30. The site serves other bytes than it did when you locked. fetchloom never places them. Either get the pinned bytes from someone who has them, with `push` and `--mirror`, or accept the changed ones with `lock --upgrade`. [How it works](concepts/how-it-works.md#a-locked-project-is-not-a-backup) and [updating](guides/updating.md) show both.
+Exit 30. The site now serves different bytes from the ones you locked. fetchloom never places them. Either get the pinned bytes from someone who has them, with `push` and `--mirror`, or accept the changed ones with `lock --upgrade`. [How it works](concepts/how-it-works.md#a-locked-project-is-not-a-backup) and [updating](guides/updating.md) show both.
 
 ## The network failed
 
@@ -81,7 +81,7 @@ error: fetchloom will not follow http://127.0.0.1:8765/labels.csv: it points at 
   help: if you trust that server, save it with `fetchloom settings set allowed_origins http://127.0.0.1:8765`, or put `FETCHLOOM_ALLOWED_ORIGINS=http://127.0.0.1:8765` before the command for that run alone
 ```
 
-Exit 10. This is a link read from a project's files, such as `data.toml`, `data.lock` or a redirect. A project can't make fetchloom reach into your network, so a server on a private address works only when you list it in `allowed_origins`. List servers you trust.
+Exit 10. The link came from a project's files, such as `data.toml`, `data.lock` or a redirect. A project can't make fetchloom reach into your network, so a server on a private address works only when you list it in `allowed_origins`. List servers you trust.
 
 A link you type yourself is different. `fetchloom add http://127.0.0.1:8765/labels.csv` works, with a warning, because you named the address. The project then keeps that link, so a teammate's clone, or your own on another day, is refused until `allowed_origins` lists the origin there.
 
@@ -125,7 +125,7 @@ error: data.lock is in format 2, which a newer fetchloom wrote, and this one rea
   help: update fetchloom, as https://nikhil-yn-aix.github.io/fetchloom/user/start/install/ shows, then run `fetchloom sync` again
 ```
 
-A teammate's newer release wrote the file. Update; don't delete `data.lock`, because locking again resolves everything anew and may pin newer data, and sync then warns with `lock.repinned`. A `required_version` in `data.toml` gives a similar error.
+A teammate's newer release wrote the file. Update; don't delete `data.lock`, because locking again looks up every dataset anew and may pin newer data, and sync then warns with `lock.repinned`. A `required_version` in `data.toml` gives a similar error.
 
 ## A merge conflict in data.toml or data.lock
 

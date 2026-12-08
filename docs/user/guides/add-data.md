@@ -15,7 +15,7 @@ fetchloom add https://archive.ics.uci.edu/static/public/53/iris.zip   # a plain 
 
 A data site is a place that holds research data and that fetchloom knows how to list: Hugging Face, Zenodo, Kaggle, GEO and many more. For one of those, fetchloom asks the site what the dataset holds and pins each file at that exact version. A plain link is a bare file, so fetchloom downloads it once to learn its SHA-256. [Sources](../reference/sources.md) shows how to write each kind.
 
-The dataset takes its name from its one file, or else from the title the site gives it, or else from the link: `kaggle:uciml/iris` becomes `iris-species`, after its title. `--as <name>` picks another, which is also the name of its folder in `data/`. `--dry-run` shows what would happen and leaves the project unchanged (a sign-in it offers is the one exception, and saves a key only if you agree):
+The dataset takes its name from its one file, or else from the title the site gives it, or else from the link: `kaggle:uciml/iris` becomes `iris-species`, after its title. `--as <name>` picks another, which is also the name of its folder in `data/`. `--dry-run` shows what would happen and leaves the project unchanged. The one exception is a sign-in it may offer, which saves a key only if you agree:
 
 ```text
 $ fetchloom add zenodo:3608990 --dry-run
@@ -29,7 +29,7 @@ $ fetchloom add zenodo:3608990 --dry-run
          Ok dry run, nothing was changed
 ```
 
-Plain words work too. `fetchloom add iris` searches the big sites and, at a terminal, lets you pick one. A script gets no picker. Several matches exit 10 with `reference.ambiguous`, with the matches listed in the text or `--json` output; none exits 10 with `reference.unresolved`. `fetchloom search iris` prints each match as an id you can pass to `add`.
+Plain words work too. `fetchloom add iris` searches the big sites and, at a terminal, lets you pick one. A script gets no picker. If several datasets match, it exits 10 with `reference.ambiguous` and lists the matches in the text or `--json` output. If none match, it exits 10 with `reference.unresolved`. `fetchloom search iris` prints each match as an id you can pass to `add`.
 
 ## Files on your machine
 
@@ -83,7 +83,7 @@ Downloading uci/iris.zip · 3.7 KiB
       Added uci, its files are in data/uci
 ```
 
-When an archive is the whole dataset and its files share one top folder, that folder is dropped, so `data/uci/iris.data` is where you'd hope. A `.rar` stays packed, and a warning says which program unpacks it. `--no-extract` keeps any archive packed, as `extract = false` in `data.toml` does; that's right for WebDataset shards, which loaders read as tar files. `--select` and `--exclude` match the files a site lists, so they see the archive, not what's in it. `exclude` can name a file inside one. With the `uci` dataset just added:
+When an archive is the whole dataset and its files share one top folder, that folder is dropped, so `data/uci/iris.data` is where you'd hope. A `.rar` stays packed, and a warning says which program unpacks it. `--no-extract` keeps any archive packed, as `extract = false` in `data.toml` does; that's right for WebDataset shards, which loaders read as tar files. `--select` and `--exclude` match the files a site lists, so they see the archive, not what's in it. The `fetchloom exclude` command can name a file inside one. With the `uci` dataset just added:
 
 ```text
 $ fetchloom exclude data/uci/bezdekIris.data

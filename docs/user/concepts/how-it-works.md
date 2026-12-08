@@ -36,10 +36,10 @@ files = [
   { path = "Iris.csv", size = 5107, sha256 = "600ac44f23c2e6e0ae37daac8ceb2baba4df963efa580eb31b3b576b28e34c55", url = "https://huggingface.co/datasets/scikit-learn/iris/resolve/0bda0ce801be0fa2f464ff845a9d5ceae99aad7d/Iris.csv" },
 ```
 
-Each part earns its place:
+What each part is for:
 
 - `resolved` is the exact version, here a commit. "Latest" is a moving target; a commit isn't.
-- `sha256`, a fingerprint of the file's bytes, is the file's identity. Same bytes, same fingerprint; change one bit and it differs. Because identity comes from the bytes and not from where they came from, a lab mirror, another tool's cache and the original site all answer to the same check. fetchloom takes the bytes from whichever is nearest and believes none of them until they hash right.
+- `sha256`, a fingerprint of the file's bytes, is the file's identity. Same bytes, same fingerprint; change one bit and it differs. Because identity comes from the bytes and not from where they came from, a lab mirror, another tool's cache and the original site all answer to the same check. fetchloom takes the bytes from whichever is nearest and trusts none of them until their hash matches.
 - `size` and `url` let fetchloom plan a download, show a progress bar and resume.
 - `spec` is a hash of the parts of the `data.toml` entry that decide what's downloaded: `ref`, `select` and `exclude`, plus `web_page` when it's on. If it still matches, fetchloom keeps the entry without asking any server. That is why a fresh clone knows what to fetch with no network at all.
 
@@ -49,7 +49,7 @@ They're two files because they change for different reasons. You change the wish
 
 `.fetchloom/state` records what fetchloom did here: each file it placed, and how that file looked right after (size and modified time). Its folder holds a `.gitignore` that keeps it out of git.
 
-It's separate because it's about your disk, not the project. Timestamps in git would conflict for no reason. Locally it makes checking cheap: to see whether you edited a file, fetchloom compares its size and time with the record, one `stat` per file, and hashes nothing.
+It's separate because it's about your disk, not the project. Timestamps in git would conflict for no reason. Locally it makes checking cheap: to see whether you edited a file, fetchloom compares its size and time with the record, one quick `stat` call to the disk per file, and hashes nothing.
 
 ## Sync makes the folder match the lock
 

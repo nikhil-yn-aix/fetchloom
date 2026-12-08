@@ -6,9 +6,9 @@ This page covers sharing a project through git: what to commit, reviewing a data
 
 Commit `data.toml` and `data.lock`, and `data.lock.d` when it exists. It holds the file lists of datasets with more than 50,000 files, and fetchloom creates it by itself. Leave `data/` out. Each dataset's folder carries a `.gitignore` that hides its files, in a git repository or not, and `.fetchloom/` hides itself.
 
-A teammate clones, runs `fetchloom sync` and gets the same bytes, each checked against the lock. Nobody's cache has to be warm. Anyone's first sync downloads, and later syncs on the same machine, in any project that uses the same files, fetch nothing.
+A teammate clones, runs `fetchloom sync` and gets the same bytes, each checked against the lock. Nobody's cache has to hold the files already. Anyone's first sync downloads, and later syncs on the same machine, in any project that uses the same files, fetch nothing.
 
-A `data.lock` deleted on one machine is no private matter. The next sync resolves every dataset again and may pin newer data, so what gets committed changes everyone's bytes. sync warns with `lock.repinned` when that happens; `git checkout data.lock` restores the team's pins.
+Deleting `data.lock` on one machine affects everyone. The next sync resolves every dataset again and may pin newer data, so what gets committed changes everyone's bytes. sync warns with `lock.repinned` when that happens; `git checkout data.lock` restores the team's pins.
 
 ## Review a data change
 
@@ -72,7 +72,7 @@ chgrp mylab /scratch/lab/fetchloom-cache
 chmod 2770 /scratch/lab/fetchloom-cache
 ```
 
-Each member sets `umask 002` and `FETCHLOOM_CACHE=/scratch/lab/fetchloom-cache`. fetchloom keeps a folder's permissions once it exists, and warns with `cache.unshared` when a folder in it would lock the group out. `cache gc` has to read every project that uses the cache, so keep each project's `data.toml` and `data.lock` readable by the group.
+Each member sets `umask 002`, so new files are writable by the group, and `FETCHLOOM_CACHE=/scratch/lab/fetchloom-cache`. fetchloom keeps a folder's permissions once it exists, and warns with `cache.unshared` when a folder in it would lock the group out. `cache gc` has to read every project that uses the cache, so keep each project's `data.toml` and `data.lock` readable by the group.
 
 A team that would rather not share write access can share a mirror instead: everyone's cache stays private, and files move between them by SHA-256.
 

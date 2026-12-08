@@ -46,11 +46,11 @@ ls -li data/iris/Iris.csv ../demo-cache/objects/60/0ac44f*
 52010692 -r--r--r-- 3 you users 5107 Dec  4 06:19 data/iris/Iris.csv
 ```
 
-Same inode number, same bytes. fetchloom never makes symlinks.
+Same inode number (the disk's id for a file), same bytes. fetchloom never makes symlinks, the shortcuts that point to another path.
 
 ### Why placed files are read-only
 
-A hardlink has one set of bytes and two names. Edit the project's name in place and you've edited the cache's file, and with it every other project that links to it. So placed files are read-only. Two things can still happen. If you make one writable and edit it in place, you've changed the cache's file too, so the next sync puts the right bytes back and saves your version beside it as `.changed`. If you replace the file with one of your own, sync keeps your replacement and warns, and `fetchloom sync --force` puts the pinned bytes back. `fetchloom cache verify` checks the cache itself ([cache](../commands/cache.md#verify)).
+A hardlink has one set of bytes and two names. Edit the file through the project's name and you've edited the cache's file, and with it every other project that links to it. So placed files are read-only. Two things can still happen. If you make one writable and edit it in place, you've changed the cache's file too, so the next sync puts the right bytes back and saves your version beside it as `.changed`. If you replace the file with one of your own, sync keeps your replacement and warns, and `fetchloom sync --force` puts the pinned bytes back. `fetchloom cache verify` checks the cache itself ([cache](../commands/cache.md#verify)).
 
 If your analysis writes into its inputs, say so in `data.toml`:
 

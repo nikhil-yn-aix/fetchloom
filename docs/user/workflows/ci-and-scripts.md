@@ -99,7 +99,7 @@ That run had `ask_above` set to 1 KiB to show the message. Add `--yes` only when
 
 **`lock.outdated`.** Run `fetchloom lock` on a machine, commit `data.lock`, and push.
 
-**`integrity.mismatch`, exit 30.** The host serves other bytes than the pin. Never retry this, and never upgrade from CI. [Reproduce a paper](reproduce-a-paper.md) shows the repair.
+**`integrity.mismatch`, exit 30.** The host serves different bytes from the pinned ones. Never retry this, and never upgrade from CI. [Reproduce a paper](reproduce-a-paper.md) shows the repair.
 
 **`network.unreachable`, exit 20.** Retry the job later, or name a mirror with `--mirror` or the action's `mirrors` input.
 

@@ -2,7 +2,7 @@
 
 This page shows how to drive fetchloom from scripts, CI jobs and coding agents: read its JSON, branch on exit codes, fail on stale data and keep the cache between runs.
 
-A script has no one to answer questions and no eyes for progress bars. fetchloom is built for that: its answer goes to stdout, its chatter goes to stderr, and failures have names and exit codes that don't change between releases.
+A script has no one to answer questions and no eyes for progress bars. fetchloom is built for that: its answer goes to stdout, the output a script reads, and its progress and messages go to stderr. Failures have names and exit codes that don't change between releases.
 
 ## Read the JSON
 
@@ -65,7 +65,7 @@ error: downloading 3 files needs 16.6 KiB, and fetchloom cannot ask you here
   help: fetchloom asks before a download over 1.0 KiB, its ask_above setting: add --yes to download it without being asked
 ```
 
-That run had `ask_above` set to 1 KiB to show the message. Add `--yes` only when you approve the download. It never picks a dataset for you, so `add` takes a full reference, which `fetchloom search <words> --json` finds, not words to choose from.
+That run had `ask_above` set to 1 KiB to show the message. Add `--yes` only when you approve the download. `--yes` never picks a dataset for you, so give `add` a full reference, not words to choose from; `fetchloom search <words> --json` finds one.
 
 ## GitHub Actions
 
@@ -79,7 +79,11 @@ steps:
       version: 0.1.0
 ```
 
-Its other inputs are `binary` (a fetchloom already on the runner, used instead of a release, so `version` can stay empty), `project` (the folder, `.` by default), `mirrors` and `cache`; its `cache-hit` output is `true` only when a cache saved under the same `data.lock` came back. After a lock change, the latest earlier cache is restored as a fallback, if one exists, so only changed files download; `cache-hit` stays `false`. In a public repository, anyone who opens a pull request can read GitHub's cache, so the default `auto` keeps it only where that gives nothing away: a private repository, or datasets that anyone may read, fetched with no key, into a cache no other project on the runner uses. Otherwise it neither restores nor saves, and says why. A project that passes that check can still skip the save alone: after the sync, it saves nothing if another project on the runner uses the same cache, or if a key came with the files. `always` skips these checks, so use it only when the cache holds nothing private; `never` keeps none. A private dataset's key goes in the job's secrets, in the data site's own variable, such as `HF_TOKEN`. To keep a cache, the action reads fetchloom's settings with `jq`, which GitHub's hosted runners have; a self-hosted runner needs it too, unless `cache` is `never`. On another CI system, cache the folder `FETCHLOOM_CACHE` names, keyed on `data.lock`, and run `fetchloom sync --locked --yes`.
+Its other inputs are `binary` (a fetchloom already on the runner, used instead of a release, so `version` can stay empty), `project` (the folder, `.` by default), `mirrors` and `cache`; its `cache-hit` output is `true` only when a cache saved under the same `data.lock` came back. After a lock change, the latest earlier cache is restored as a fallback, if one exists, so only changed files download; `cache-hit` stays `false`.
+
+In a public repository, anyone who opens a pull request can read GitHub's cache, so the default `auto` keeps it only where that gives nothing away: a private repository, or datasets that anyone may read, fetched with no key, into a cache no other project on the runner uses. Otherwise it neither restores nor saves, and says why. A project that passes that check can still skip just the save: after the sync, it saves nothing if another project on the runner uses the same cache, or if a key came with the files. `always` skips these checks, so use it only when the cache holds nothing private; `never` keeps none. A private dataset's key goes in the job's secrets, in the data site's own variable, such as `HF_TOKEN`.
+
+To keep a cache, the action reads fetchloom's settings with `jq`, which GitHub's hosted runners have; a self-hosted runner needs it too, unless `cache` is `never`. On another CI system, cache the folder `FETCHLOOM_CACHE` names, keyed on `data.lock`, and run `fetchloom sync --locked --yes`.
 
 For exactly the pinned bytes, add `--verify`: it hashes every placed file and every cached file it places, which takes longer.
 

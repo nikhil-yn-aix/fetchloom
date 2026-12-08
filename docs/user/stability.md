@@ -6,7 +6,7 @@ fetchloom's version is `0.x.y`. Before 1.0, a change that breaks a public interf
 
 ## What you can rely on within 0.1
 
-- **`data.lock`.** It carries `version = 1`, and a fetchloom reads only the versions it knows. Any addition to the format bumps that number, so an older fetchloom stops, says a newer one wrote the file and to update. It never calls such a lock damaged or tells you to delete it, since locking again could pin newer data.
+- **`data.lock`.** It carries `version = 1`, and each fetchloom release reads only the versions it knows. Any addition to the format bumps that number, so an older fetchloom stops, says a newer one wrote the file and to update. It never calls such a lock damaged or tells you to delete it, since locking again could pin newer data.
 - **`data.toml`.** Keys fetchloom doesn't know are an error. A key added later ships with the release that first reads it, and a project that uses one can say `required_version = ">=0.2"` so an older fetchloom stops with both versions named.
 - **`--json`.** Every document has `schema`, which is `1`. A field keeps its meaning and type within a schema, and isn't removed. Fields can be added, so read the ones you need and ignore the rest.
 - **Failure kinds and exit codes.** A kind such as `integrity.mismatch` keeps its name and [exit code](reference/exit-codes.md), and a name is never reused. Branch on kinds, not messages.
@@ -16,9 +16,9 @@ fetchloom's version is `0.x.y`. Before 1.0, a change that breaks a public interf
 ## What may change
 
 - **Wording and layout.** Messages, colors, alignment and the order of lines can change in any release. Scripts read `--json`, never the screen.
-- **Internals.** The cache folder, `.fetchloom/state` and the records inside them aren't an interchange format. If fetchloom can't read its own state, it checks the files again; your pins aren't touched.
+- **Internals.** The cache folder, `.fetchloom/state` and the records inside them are for fetchloom alone, not for other tools to read. If fetchloom can't read its own state, it checks the files again; your pins aren't touched.
 - **The Rust code.** fetchloom is a command, not a library.
-- **Data sites.** fetchloom depends on web services it doesn't control. A site can change its API or remove a dataset, and an adapter can break until a release fixes it. Pinned bytes in a cache or mirror keep working.
+- **Data sites.** fetchloom depends on web services it doesn't control. A site can change its API or remove a dataset, and fetchloom's code for that site can break until a release fixes it. Pinned bytes in a cache or mirror keep working.
 
 ## Where next
 

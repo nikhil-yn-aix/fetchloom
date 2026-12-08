@@ -88,7 +88,7 @@ processed  local                          1 file · 2.3 KiB    data/processed
 
 ## If something goes wrong
 
-**The output is rewritten on every run.** That's the intended use, and `status` will say `Edited` after each. For files that change every run, a build tool fits better than a pin; see [how it works](../concepts/how-it-works.md#when-not-to-use-fetchloom).
+**The output is rewritten on every run.** That's expected, and `status` will say `Edited` after each run. For files that change every run, a build tool fits better than a pin; see [how it works](../concepts/how-it-works.md#when-not-to-use-fetchloom).
 
 **`add` refuses with "holds other files".** The folder has files the pin doesn't, or the reverse. The error names them and the two ways out, as above.
 

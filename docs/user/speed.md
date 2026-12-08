@@ -2,13 +2,13 @@
 
 This page says what to expect from fetchloom on a home or a poor connection, and what the limits are.
 
-The honest first answer is that fetchloom can't make your link faster. What it does is waste less of it. A file already in the shared cache costs no download. A download that dies at 90% picks up where it stopped. A project with ten datasets that haven't changed checks sizes and times instead of asking the network. On a bad link that is most of the difference.
+fetchloom can't make your link faster, but it wastes less of it. A file already in the shared cache costs no download. A download that dies at 90% picks up where it stopped. A project with ten datasets that haven't changed checks sizes and times instead of asking the network. On a bad link that is most of the difference.
 
 ## What the benchmark found
 
 The 0.1.0 benchmark ran fetchloom beside curl, aria2c, pooch, DVC, DataLad, rsync and cp on one machine, over a lab network shaped like home broadband (100 Mbit/s, 20 ms) and a poor connection (10 Mbit/s, 300 ms, 3% loss), then against four real services. Every tool's output was checked against the pinned hashes. [Benchmarks](../dev/performance/benchmarks.md) has every table, and [how the benchmark works](../dev/performance/method.md) says what a verdict needs.
 
-Where fetchloom is ahead, the work it skips is the reason. A verdict needs 15 paired rounds and an interval clear of a 5% margin; the rest ran 5 rounds and only describe:
+Where fetchloom is ahead, it's because it skips work. A case gets a verdict only after 15 paired rounds, with a confidence interval clear of a 5% margin. The other cases ran 5 rounds, so they only describe what happened:
 
 | case | fetchloom | fastest other tool | result |
 |---|---:|---:|---|
@@ -62,11 +62,11 @@ The cost shows where many small files arrive quickly. The benchmark also ran cur
 - **A tar.gz of 100 files, at home:** 2.8 s against 2.4 s for curl. curl followed by a flush also took 2.8 s.
 - **A team's shared folder, local network:** 577 ms against 335 ms for rsync. rsync with a flush per file took 11.4 s.
 
-On the poor link, many small files came out at 33.5 s against 29.7 s for aria2c. That link's 3% loss makes each run a lottery, so the difference isn't settled either way.
+On the poor link, many small files came out at 33.5 s against 29.7 s for aria2c. That link's 3% loss makes each run vary a lot, so the difference isn't settled either way.
 
 ## Real services
 
-On the live services, fetchloom and each service's own tool took turns, 10 rounds each, and every pair of runs left identical files. One run of the internet proves little, so these get no verdict:
+On the live services, fetchloom and each service's own tool took turns, 10 rounds each, and every pair of runs left identical files. One session on the live internet can't be repeated, so these get no verdict:
 
 | service | fetchloom | its own tool |
 |---|---:|---:|

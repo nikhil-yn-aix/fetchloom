@@ -60,7 +60,7 @@ $ fetchloom --json add hf:datasets/scikit-learn/iris
 
 ## What to ask you first
 
-An agent should ask before `--yes`, `--force`, `lock --upgrade`, or any change to the settings that decide which servers get keys. Each can spend your bandwidth, discard your edits or change pinned data. `fetchloom help agents` explains why `fix`, the command an error suggests, is safe to run unasked, and why most commands are only a fix with `--dry-run`.
+An agent should ask before `--yes`, `--force`, `lock --upgrade`, or any change to the settings that decide which servers get keys. Each can spend your bandwidth, discard your edits or change pinned data. `fetchloom help agents` explains why `fix`, the command an error suggests, is safe to run unasked, and why commands such as `add` and `sync` appear as a `fix` only with `--dry-run`.
 
 ## Check it worked
 

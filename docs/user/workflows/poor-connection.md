@@ -4,7 +4,7 @@ This page gets a large download through a link that keeps dying, and gets a lapt
 
 ## What you have and what you want
 
-You have a slow or unreliable link, or a trip to somewhere with none: a field site, a train, a cluster node. You want downloads that finish without babysitting, and a project that works when the network is gone.
+You have a slow or unreliable link, or a trip to somewhere with none: a field site, a train, a cluster node. You want downloads that finish without you watching over them, and a project that works when the network is gone.
 
 ## Let a download die and carry on
 
@@ -74,7 +74,7 @@ $ fetchloom --offline sync --mirror /media/usb/fetchloom
 
 ## Check it worked
 
-`fetchloom status` says `Ok everything matches data.lock`, and your code reads its files. A run that stops with `Stopped, and nothing was added` didn't half-add anything. Your project is as it was.
+`fetchloom status` says `Ok everything matches data.lock`, and your code reads its files. A run that stops with `Stopped, and nothing was added` added nothing, so your project is as it was.
 
 ## If something goes wrong
 

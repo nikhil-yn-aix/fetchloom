@@ -46,7 +46,7 @@ Other languages can run `fetchloom path iris`, which prints the same folder as i
 
 ## Run from anywhere
 
-A script finds its project from the current folder, up through its parents. One run from another folder needs to be told where the project is:
+The helper looks for the project in the current folder, then in each folder above it. A script run from another folder needs to be told where the project is:
 
 ```python
 from pathlib import Path
@@ -70,7 +70,7 @@ For one file with no project, `fetchloom.get(link, path)` downloads it, and R ca
 
 ## In a notebook
 
-Where the scripts folder isn't on `PATH`, `python -m fetchloom` runs the program. Run a cell again and nothing is downloaded twice: `path` returns at once when the files are in place, and `get` returns a file whose bytes already match. To watch a long download, the helper prints its progress lines to `sys.stderr`.
+Where Python's scripts folder, the one `pip` puts programs in, isn't on `PATH`, `python -m fetchloom` runs the program. Run a cell again and nothing is downloaded twice: `path` returns at once when the files are in place, and `get` returns a file whose bytes already match. To watch a long download, the helper prints its progress lines to `sys.stderr`.
 
 ## Check it worked
 
