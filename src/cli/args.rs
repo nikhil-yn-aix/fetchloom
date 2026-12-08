@@ -533,8 +533,8 @@ fn linked(root: clap::Command) -> clap::Command {
     let mut root = append(
         root,
         format!(
-            "help topics: `fetchloom help <topic>` for concepts, environment, exit-codes, or \
-             agents, what --json and exit codes tell scripts\n\
+            "help topics: `fetchloom help <topic>` for concepts, environment or exit-codes\n\
+             for agents and scripts: `fetchloom help agents`\n\
              {}\ndocs: {SITE}\nreport a bug: {}",
             helpers(),
             crate::error::ISSUES

@@ -49,8 +49,8 @@ global options:
   -h, --help          print help: -h the common part, --help all of it
   -V, --version       print the version
 
-help topics: `fetchloom help <topic>` for concepts, environment, exit-codes, or
-agents, what --json and exit codes tell scripts
+help topics: `fetchloom help <topic>` for concepts, environment or exit-codes
+for agents and scripts: `fetchloom help agents`
 R and python helpers: https://nikhil-yn-aix.github.io/fetchloom/user/reference/
 docs: https://nikhil-yn-aix.github.io/fetchloom/
 report a bug: https://github.com/nikhil-yn-aix/fetchloom/issues
