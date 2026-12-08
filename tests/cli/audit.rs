@@ -532,6 +532,55 @@ fn a_newer_zenodo_version_is_reported_with_the_upgrade_that_takes_it() -> Result
     Ok(())
 }
 
+/// in mirror-only mode a check whose mirror serves every file still cannot ask the source whether
+/// the dataset changed. the row says why once, the error counts it with the one help that applies,
+/// and no closing line or hint says it again.
+#[test]
+fn a_check_in_mirror_only_mode_says_once_that_sources_go_unasked() -> Result {
+    let sandbox = Sandbox::new()?;
+    let routes = Routes::start(vec![
+        (
+            "/zenodo.org/api/records/101".to_owned(),
+            record(101, "cc-by-4.0")?,
+        ),
+        (
+            "/zenodo.org/api/records/101/files/iris.csv/content".to_owned(),
+            file(IRIS, "\"i\""),
+        ),
+    ])?;
+    let run = |args: &[&str], only: bool| {
+        let mut command = sandbox.command(args);
+        command.env("FETCHLOOM_TEST_HOSTS", &routes.url);
+        if only {
+            command.env("FETCHLOOM_MIRRORS_ONLY", "true");
+        }
+        command.output()
+    };
+    ok(&run(&["add", "zenodo:101", "--as", "iris"], false)?)?;
+    let root = sandbox.folder("mirror")?;
+    mirror_of(&sandbox, &root)?;
+    let mirror = root.to_string_lossy().into_owned();
+    let output = run(&["audit", "--check", "--mirror", &mirror], true)?;
+    let (stdout, stderr) = (text(&output.stdout)?, text(&output.stderr)?);
+    assert_eq!(output.status.code(), Some(10), "{stderr}");
+    let why = "fetchloom will not ask zenodo.org, since mirrors_only lets it ask its mirrors alone";
+    assert_eq!(stdout, format!("  Unchecked iris · unknown: {why}\n"));
+    assert_eq!(
+        stderr,
+        format!(
+            "     Served iris · 1 file · 1 on {mirror}\nerror: could not ask the sources of 1 dataset whether they changed\n  help: audit asks each data site whether its dataset changed, which no mirror can say: run it where mirrors_only is off\n"
+        )
+    );
+    let output = run(&["--json", "audit", "--check", "--mirror", &mirror], true)?;
+    let error = &json(&output)?["errors"][0];
+    assert_eq!(error["kind"], "network.refused", "{error}");
+    assert_eq!(
+        error["details"],
+        serde_json::json!([format!("iris · unknown: {why}")])
+    );
+    Ok(())
+}
+
 /// a record its source deleted is named as gone, and fails the check with the dataset named.
 #[test]
 fn a_dataset_its_source_deleted_fails_the_check() -> Result {

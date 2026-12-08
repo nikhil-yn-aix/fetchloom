@@ -767,9 +767,7 @@ impl Net {
         Err(Failure::Final(
             Error::new(
                 Kind::NetworkRefused,
-                format!(
-                    "fetchloom will not ask {asked}, since mirrors_only lets it ask its mirrors alone"
-                ),
+                format!("fetchloom will not ask {asked}, {MIRRORS_ALONE}"),
             )
             .help("ask whoever keeps the mirrors to add what is missing, or run `fetchloom settings unset mirrors_only` or unset FETCHLOOM_MIRRORS_ONLY, whichever turned it on, to ask sources too"),
         ))
@@ -1629,6 +1627,14 @@ fn elsewhere(hop: &Url, next: &Url) -> Error {
         ),
     )
     .help("open the link in a browser to see where it leads, or ask its owner for a direct download link")
+}
+
+/// why mirror-only mode refused a request to a source.
+const MIRRORS_ALONE: &str = "since mirrors_only lets it ask its mirrors alone";
+
+/// whether `error` is mirror-only mode's refusal to ask a source.
+pub(crate) fn refused_for_mirrors(error: &Error) -> bool {
+    error.kind == Kind::NetworkRefused && error.message.ends_with(MIRRORS_ALONE)
 }
 
 #[cfg(test)]

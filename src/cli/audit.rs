@@ -31,6 +31,9 @@ const NAMED: usize = 20;
 /// the most hints of distinct refusals and failures told after the lines.
 const HINTS: usize = 3;
 
+/// what to do about a dataset whose source mirror-only mode would not let audit ask.
+const SOURCES_ONLY: &str = "audit asks each data site whether its dataset changed, which no mirror can say: run it where mirrors_only is off";
+
 /// what `audit` found, as `--json` gives it.
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Report {
@@ -223,10 +226,16 @@ impl Unlisted {
             Kind::AuthRequired => "refused",
             _ => "unknown",
         };
+        // a mirror holds files, never word of a newer version, so adding to it is no remedy
+        let help = if crate::net::refused_for_mirrors(&error) {
+            Some(SOURCES_ONLY.to_owned())
+        } else {
+            error.help.map(String::from)
+        };
         Unlisted {
             outcome,
             message: error.message,
-            help: error.help.map(String::from),
+            help,
             kind,
         }
     }
@@ -333,9 +342,9 @@ pub(super) async fn run(context: &Context, args: args::Audit) -> Result<Report, 
         report.pins_lockless = super::project::unpinned(&manifest);
         // a check says it once, as its error
         if args.check {
-            ready(&report).map_err(|error| error.with_report(&report))?;
+            ready(&report, true).map_err(|error| error.with_report(&report))?;
         }
-        tell(output, &report);
+        tell(output, &report, true);
         return Ok(report);
     };
     let waiting: Vec<Waiting> = lock
@@ -374,11 +383,17 @@ pub(super) async fn run(context: &Context, args: args::Audit) -> Result<Report, 
             judge(&mut report.datasets[*index], asked, listed);
         }
     }
-    tell(output, &report);
-    if args.check {
-        ready(&report).map_err(|error| error.with_report(&report))?;
+    // a check that fails says its closing lines once, as its error, which names no row the
+    // answer already gave, but in json, whose error has always named them
+    let failed = args
+        .check
+        .then(|| ready(&report, output.json()).err())
+        .flatten();
+    tell(output, &report, failed.is_none());
+    match failed {
+        Some(error) => Err(error.with_report(&report)),
+        None => Ok(report),
     }
-    Ok(report)
 }
 
 /// the files data.lock pins for the datasets `wanted` names, to ask about, and what to ask each
@@ -759,8 +774,9 @@ fn local(unserved: Unserved, at: Option<&str>) -> Unserved {
     }
 }
 
-/// a line for each dataset, as [`tell_dataset`] says it; then the closing lines, and what to do.
-fn tell(output: &Output, report: &Report) {
+/// a line for each dataset, as [`tell_dataset`] says it; then, when `closing`, the closing lines
+/// and what to do.
+fn tell(output: &Output, report: &Report, closing: bool) {
     if report.lockless {
         output.done(
             "Ok",
@@ -779,6 +795,9 @@ fn tell(output: &Output, report: &Report) {
     for dataset in &report.datasets {
         tell_dataset(output, dataset, shown);
         tell_latest(output, dataset);
+    }
+    if !closing {
+        return;
     }
     let unserved = report.files - report.served - report.unchecked;
     let gone = report.gone().count();
@@ -1085,12 +1104,20 @@ fn upgrade(moved: &[&str]) -> String {
     )
 }
 
-/// fails for `--check`. the error is `data.not_ready`, naming each file no mirror or source serves
-/// and each dataset its source no longer lists. failing that it is `source.changed`, naming each
+/// fails for `--check`. the error is `data.not_ready`, for each file no mirror or source serves
+/// and each dataset its source no longer lists. failing that it is `source.changed`, for each
 /// newer version and change. failing that it is the missing list of a dataset that waits for one.
 /// otherwise, when some could not be checked, it is the error a download would meet. a refusal's
-/// comes before no answer's, since asking again later does not end a refusal.
-pub(super) fn ready(report: &Report) -> Result<(), Error> {
+/// comes before no answer's, since asking again later does not end a refusal. the error names
+/// each such file, dataset or change when `named`, where no row of the answer did.
+pub(super) fn ready(report: &Report, named: bool) -> Result<(), Error> {
+    let naming = |error: Error, lines: &[String]| {
+        if named {
+            error.details_up_to(lines, NAMED)
+        } else {
+            error
+        }
+    };
     if report.lockless {
         return Err(Error::new(
             Kind::NotReady,
@@ -1117,21 +1144,18 @@ pub(super) fn ready(report: &Report) -> Result<(), Error> {
             )
         };
         let lines: Vec<String> = files.into_iter().chain(gone).chain(behind).collect();
-        return Err(Error::new(Kind::NotReady, message)
-            .details_up_to(&lines, NAMED)
-            .help(next(report)));
+        return Err(naming(Error::new(Kind::NotReady, message), &lines).help(next(report)));
     }
     let moved = report.moved();
     if !moved.is_empty() {
-        return Err(Error::new(
+        let error = Error::new(
             Kind::SourceChanged,
             format!(
                 "data.lock is behind the sources of {}",
                 units::listed(&moved, "and")
             ),
-        )
-        .details_up_to(&behind, NAMED)
-        .help(upgrade(&moved)));
+        );
+        return Err(naming(error, &behind).help(upgrade(&moved)));
     }
     // its pin stands, but none of its files was asked about, as `lock --check` fails for it
     if let Some(waiting) = report.waiting.first() {
@@ -1171,9 +1195,7 @@ pub(super) fn ready(report: &Report) -> Result<(), Error> {
         .chain(&datasets)
         .map(|(line, _, _)| line.clone())
         .collect();
-    Err(Error::new(*kind, message)
-        .details_up_to(&lines, NAMED)
-        .help(help.unwrap_or(probe::AGAIN)))
+    Err(naming(Error::new(*kind, message), &lines).help(help.unwrap_or(probe::AGAIN)))
 }
 
 #[cfg(test)]
@@ -1232,14 +1254,14 @@ mod tests {
     #[test]
     fn the_check_fails_as_not_ready_only_for_files_served_nowhere() {
         let mut report = pets();
-        assert!(ready(&report).is_ok());
+        assert!(ready(&report, true).is_ok());
         let pets = &mut report.datasets[0];
         pets.not_served = vec![unserved("gone", Kind::ReferenceUnresolved)];
         pets.unchecked = vec![
             unserved("unknown", Kind::NetworkStatus),
             unserved("refused", Kind::AuthRequired),
         ];
-        let error = ready(&report).unwrap_err();
+        let error = ready(&report, true).unwrap_err();
         assert_eq!(error.kind, Kind::NotReady);
         assert_eq!(
             error.message,
@@ -1258,12 +1280,12 @@ mod tests {
         // pinning again brings back no file that only this machine had
         report.datasets[0].not_served = vec![unserved("imported", Kind::ReferenceUnresolved)];
         assert_eq!(
-            ready(&report).unwrap_err().help.as_deref(),
+            ready(&report, true).unwrap_err().help.as_deref(),
             Some("`fetchloom push` from a machine whose cache holds them keeps a copy on a mirror")
         );
         // with no file lost, those not checked fail it as a download would, a refusal first
         report.datasets[0].not_served.clear();
-        let error = ready(&report).unwrap_err();
+        let error = ready(&report, true).unwrap_err();
         assert_eq!(error.kind, Kind::AuthRequired);
         assert_eq!(
             error.message,
@@ -1277,7 +1299,7 @@ mod tests {
             ]
         );
         report.datasets[0].unchecked.pop();
-        let error = ready(&report).unwrap_err();
+        let error = ready(&report, true).unwrap_err();
         assert_eq!(
             (error.kind, error.help.as_deref()),
             (Kind::NetworkStatus, Some(probe::AGAIN))
@@ -1296,7 +1318,7 @@ mod tests {
             pinned: "cc-by-4.0".to_owned(),
             now: "cc0-1.0".to_owned(),
         }];
-        let error = ready(&report).unwrap_err();
+        let error = ready(&report, true).unwrap_err();
         assert_eq!(error.kind, Kind::SourceChanged);
         assert_eq!(error.message, "data.lock is behind the sources of pets");
         assert_eq!(
@@ -1318,7 +1340,7 @@ mod tests {
             Kind::ReferenceUnresolved,
             "zenodo:1 does not exist, or is not public",
         )));
-        let error = ready(&report).unwrap_err();
+        let error = ready(&report, true).unwrap_err();
         assert_eq!(error.kind, Kind::NotReady);
         assert_eq!(
             error.message,

@@ -10,7 +10,7 @@ $ fetchloom audit
          Ok all 3 files in data.lock are still served at their pinned sizes, and their sources list each dataset as data.lock pins it
 ```
 
-With `--check`, audit fails and names each problem. The error kind says what sort it is:
+With `--check`, audit fails when it finds a problem. Its rows on stdout name each one, and the error says once what sort it is and what to do. In `--json`, the error lists each one too. The error kind says what sort it is:
 
 - A file no site serves, or a dataset its site no longer lists, exits 1 with `data.not_ready`.
 - A newer version, or a changed title, license or access, exits 1 with `source.changed`.
@@ -24,6 +24,7 @@ Scripts should branch on the kind, not assume 1.
 - A newer version isn't an error until you ask for `--check`. Nothing is repinned either way: `fetchloom lock --upgrade <name>` does that, once you've read what changed.
 - A file imported from your machine, or an output, has no site to ask. It shows as not served, with the reason in the `--json` result, unless a mirror holds it. Then the mirror serves it.
 - Offline, audit can't answer. It fails with `offline.missing`.
+- With `mirrors_only` on, audit can still ask the mirrors for files, but not the data sites whether a dataset changed. `--check` fails with `network.refused`; run it on a machine where `mirrors_only` is off.
 
 ## Where next
 
