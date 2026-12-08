@@ -1020,14 +1020,18 @@ fn a_folder_asks_whether_the_bytes_its_file_holds_changed() -> Result {
 }
 
 /// a zip saved as `.csv` stays packed, as every `-o` file does, and the warning says how to
-/// unpack it; a name that says zip needs none.
+/// unpack it; a name that says zip needs none, and one with no type also gets one that says zip.
 #[test]
 fn an_archive_saved_under_another_kind_of_name_gets_a_warning() -> Result {
     let sandbox = Sandbox::new()?;
     let zipped = b"PK\x03\x04 a zip as the server sent it";
     let server = Server::start(
         "/static/public/53/iris.zip",
-        vec![file(zipped, "\"z1\""), file(zipped, "\"z1\"")],
+        vec![
+            file(zipped, "\"z1\""),
+            file(zipped, "\"z1\""),
+            file(zipped, "\"z1\""),
+        ],
     )?;
     let output = sandbox.run(&["--json", "get", &server.url, "-o", "iris_uci.csv"])?;
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout)?);
@@ -1042,6 +1046,16 @@ fn an_archive_saved_under_another_kind_of_name_gets_a_warning() -> Result {
     let stderr = text(&named.stderr)?;
     assert_eq!(named.status.code(), Some(0), "{stderr}");
     assert!(!stderr.contains("warning:"), "{stderr}");
+    // a name with no type of its own, as a folder's, also gets the name that says zip
+    let bare = sandbox.run(&["--json", "get", &server.url, "-o", "uci"])?;
+    assert_eq!(bare.status.code(), Some(0), "{}", text(&bare.stdout)?);
+    assert_eq!(fs::read(sandbox.work().join("uci"))?, zipped);
+    assert_eq!(
+        crate::support::warned(&json(&bare)?),
+        [
+            "uci holds the archive iris.zip, kept packed as it came; use `--dir iris` to unpack it into a folder, or `-o uci.zip` to save it with the archive's ending"
+        ]
+    );
     Ok(())
 }
 

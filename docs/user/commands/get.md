@@ -27,7 +27,7 @@ $ fetchloom get https://huggingface.co/datasets/scikit-learn/iris/resolve/main/I
 - `-o` needs one link that gives one file. A file already at that name with other bytes is kept unless you add `--force`. The same bytes are left as they are.
 - `--sha256 <hex>` checks the one file before it takes its name.
 - Search words work, but go alone and in quotes: `fetchloom get "fashion mnist"`.
-- Supported archives are unpacked into the folder unless you pass `--no-extract`. A RAR stays packed, with a warning. With `-o`, an archive is saved as it came.
+- Supported archives are unpacked into the folder unless you pass `--no-extract`. A RAR stays packed, with a warning. With `-o`, an archive is saved as it came, under exactly the name you give. If that name doesn't say it's an archive, a warning says so: `-o uci` for `iris.zip` writes a zip called `uci`, and the warning suggests `--dir iris` to unpack it or `-o uci.zip` to keep the ending.
 - Python and R do this too: `fetchloom.get(...)` and `fetchloom::download(...)`, in [Python and R](../reference/python-and-r.md).
 
 ## Where next

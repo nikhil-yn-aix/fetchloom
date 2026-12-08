@@ -1096,13 +1096,25 @@ fn warn_packed(context: &Context, remote: &Remote, fetched: &Fetched, destinatio
         return;
     }
     let file = came.rsplit('/').next().unwrap_or(came);
+    let unpack = unpack_instead(file);
+    // a name with no type of its own, as `-o uci`, gives no hint that the file is a zip
+    let help = match file.strip_prefix(crate::name::folder_for(file).as_str()) {
+        Some(ending) if ending.starts_with('.') && !crate::name::has_file_type(&saved) => {
+            let named = format!("{}{ending}", destination.shown);
+            format!(
+                "{unpack}, or `-o {}` to save it with the archive's ending",
+                crate::suggested::shell_word(&named)
+            )
+        }
+        _ => unpack,
+    };
     context.output.warn_with(
         Warning::ArchivePacked,
         &format!(
             "{} holds the archive {file}, kept packed as it came",
             destination.shown
         ),
-        &unpack_instead(file),
+        &help,
     );
 }
 
