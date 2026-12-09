@@ -6,7 +6,6 @@ import http.server
 import io
 import os
 import platform
-import pty
 import re
 import shutil
 import socket
@@ -129,6 +128,9 @@ class LocalRelease(unittest.TestCase):
 
     def install_at_terminal(self, path=None):
         """the installer's exit code, stdout and what it showed on a terminal as its stderr."""
+        # pty needs termios, which windows has not, and this module loads there too
+        import pty
+
         terminal, stderr = pty.openpty()
         self.addCleanup(os.close, terminal)
         with subprocess.Popen(["sh", str(ROOT / "install.sh"), "0.1.0"], env=self.environment(path=path),
