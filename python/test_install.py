@@ -14,12 +14,15 @@ import sys
 import tarfile
 import tempfile
 import threading
+import tomllib
 import unittest
 import urllib.request
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# the version of a fetchloom.exe built here, which the installer checks it says it is
+BUILT = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 REFUSED = "FETCHLOOM_DOWNLOAD_URL must be https, or plain http to this machine (127.0.0.1, localhost or [::1])"
 # the programs install.sh runs. a test's PATH holds their folders and nothing else, so a
 # program named fl elsewhere on this machine cannot change what the installer sees
@@ -524,10 +527,10 @@ class PowerShellRelease(unittest.TestCase):
         self.programs = self.local / "Programs/fetchloom"
         self.url = serve(self, self.release)
 
-    def package(self, program=b"not a program\n", inside=None):
-        """a release archive whose fetchloom.exe is ``program``, kept at ``inside``, and the
-        SHA256SUMS line naming it; returns the archive's SHA-256."""
-        name = f"fetchloom-0.1.0-{self.TARGET}"
+    def package(self, program=b"not a program\n", inside=None, version="0.1.0"):
+        """a release ``version`` archive whose fetchloom.exe is ``program``, kept at ``inside``, and
+        the SHA256SUMS line naming it; returns the archive's SHA-256."""
+        name = f"fetchloom-{version}-{self.TARGET}"
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w") as packed:
             packed.writestr(inside or f"{name}/fetchloom.exe", program)
@@ -612,14 +615,14 @@ class PowerShellRelease(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32" and (ROOT / "target/debug/fetchloom.exe").is_file(),
                          "needs windows and a fetchloom.exe built here")
     def test_an_upgrade_waits_while_another_program_holds_fetchloom_exe(self):
-        self.package(program=(ROOT / "target/debug/fetchloom.exe").read_bytes())
-        result, said = self.install()
+        self.package(program=(ROOT / "target/debug/fetchloom.exe").read_bytes(), version=BUILT)
+        result, said = self.install(BUILT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # python opens a file without letting others delete it, as security software checking a
         # program may, so windows cannot replace fetchloom.exe until this lets go
         held = open(self.programs / "bin/fetchloom.exe", "rb")
         self.addCleanup(held.close)
-        command, env = self.installer()
+        command, env = self.installer(BUILT)
         lines = []
         with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) as upgrade:
@@ -631,14 +634,14 @@ class PowerShellRelease(unittest.TestCase):
         said = "".join(lines)
         self.assertTrue(held.closed, f"the installer never waited for fetchloom.exe:\n{said}")
         self.assertEqual(upgrade.returncode, 0, said)
-        self.assertIn("installed fetchloom 0.1.0", said)
+        self.assertIn(f"installed fetchloom {BUILT}", said)
         self.assertEqual(list(self.programs.glob("old-fetchloom-*.exe")), [])
 
     @unittest.skipUnless(sys.platform == "win32" and (ROOT / "target/debug/fetchloom.exe").is_file(),
                          "needs windows and a fetchloom.exe built here")
     def test_a_running_fl_exe_goes_aside_so_an_upgrade_makes_it_again(self):
-        self.package(program=(ROOT / "target/debug/fetchloom.exe").read_bytes())
-        result, said = self.install()
+        self.package(program=(ROOT / "target/debug/fetchloom.exe").read_bytes(), version=BUILT)
+        result, said = self.install(BUILT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         bin = self.programs / "bin"
         # a listener that never answers keeps fl.exe waiting on its download, running
@@ -654,7 +657,7 @@ class PowerShellRelease(unittest.TestCase):
             silent.settimeout(60)
             held, _ = silent.accept()
             with held:
-                result, said = self.install()
+                result, said = self.install(BUILT)
                 self.assertIsNone(running.poll())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("fl.exe was not made", said)
