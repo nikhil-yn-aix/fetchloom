@@ -125,7 +125,6 @@ Most use no credentials; the few that do skip and say so without them. `live.yml
     Every file but `SHA256SUMS` must verify. It has no attestation of its own, since the attestation names each file it lists.
 5. **Publish the draft.** Installers' `latest` URLs begin serving it. `publish.yml` and `pages.yml` start.
 6. **Verify.** In a clean environment, install with `pip install fetchloom==X.Y.Z`, `cargo install fetchloom`, and both installers, and run `--version`.
-7. **Winget.** Submit the Windows zips with `wingetcreate`.
 
 To rehearse without a tag, dispatch `release.yml` against a branch. Only the read-only artifact workflow runs.
 
