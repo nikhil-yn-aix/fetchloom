@@ -8,6 +8,7 @@ repo_url = "https://github.com/nikhil-yn-aix/fetchloom"
 repo_name = "nikhil-yn-aix/fetchloom"
 edit_uri = "edit/main/docs/"
 docs_dir = "docs"
+copyright = """Made by Nikhil Y N<br><a href="https://kairoslab.in/">kairoslab.in</a>"""
 site_dir = "site"
 use_directory_urls = true
 # the navigation, not a page
@@ -18,6 +19,8 @@ extra_css = ["assets/stylesheets/fetchloom.css"]
 
 [project.extra]
 generator = false
+# the landing page the header links to as "Website"; empty shows no link
+landing_url = "https://kairoslab.in/fetchloom"
 
 [project.plugins.literate-nav]
 nav_file = "SUMMARY.md"
@@ -38,15 +41,14 @@ features = [
   "search.highlight",
 ]
 
+# the first is what every reader starts with: light, as the landing page
 [[project.theme.palette]]
-media = "(prefers-color-scheme: light)"
 scheme = "default"
 primary = "custom"
 accent = "custom"
 toggle = { icon = "lucide/moon", name = "dark colors" }
 
 [[project.theme.palette]]
-media = "(prefers-color-scheme: dark)"
 scheme = "slate"
 primary = "custom"
 accent = "custom"

@@ -343,7 +343,7 @@ def purpose(root):
 def head(root, page, url):
     """the tags a page of the site adds to its head, given the page's address ``url`` under the site.
 
-    they hold its icons, the browser's color under each color scheme, and the card a link to it
+    they hold its icons, the browser's color in the light the site starts in, and the card a link to it
     shows.
     """
     colors = palette(root)
@@ -354,8 +354,7 @@ def head(root, page, url):
     tags = ['<link rel="icon" href="{0}assets/images/favicon.ico" sizes="32x32">',
             '<link rel="apple-touch-icon" href="{0}assets/images/apple-touch-icon.png">',
             '<link rel="manifest" href="{0}manifest.webmanifest">',
-            f'<meta name="theme-color" media="(prefers-color-scheme: light)" content="{colors["default"]["paper"]}">',
-            f'<meta name="theme-color" media="(prefers-color-scheme: dark)" content="{colors["slate"]["paper"]}">',
+            f'<meta name="theme-color" media="all" content="{colors["default"]["paper"]}">',
             '<meta property="og:type" content="website">',
             '<meta property="og:site_name" content="fetchloom">',
             f'<meta property="og:title" content="{title[1] if title else "fetchloom"}">',
@@ -366,7 +365,7 @@ def head(root, page, url):
             f'<meta property="og:image:alt" content="{alt}">',
             '<meta name="twitter:card" content="summary_large_image">']
     if description:
-        tags.insert(8, f'<meta property="og:description" content="{description[1]}">')
+        tags.insert(7, f'<meta property="og:description" content="{description[1]}">')
     # the 404 page answers at any depth, so it names the site's own folder
     up = urlsplit(SITE_URL).path if url == "404.html" else "../" * url.count("/")
     return "".join(tag.replace("{0}", up) for tag in tags)
@@ -482,11 +481,46 @@ def copy_commands(page):
     return TEXT_BLOCK.sub(block, page)
 
 
+# a code block's text between its tags
+CODE_BLOCK = re.compile(r"(<pre[^>]*>(?:<span></span>)?<code[^>]*>)(.*?)(</code></pre>)", re.S)
+LINK = re.compile(r"https?://[^\s<\"'&]+")
+
+
+def break_links(page):
+    """``page`` with a place to wrap after each "/" of a link's path in a code block.
+
+    a wbr adds no character, so what is copied stays as typed.
+    """
+    def link(match):
+        scheme, _, rest = match[0].partition("//")
+        return scheme + "//" + rest.replace("/", "/<wbr>")
+
+    def block(match):
+        parts = re.split(r"(<[^>]*>)", match[2])
+        parts[::2] = [LINK.sub(link, text) for text in parts[::2]]
+        return match[1] + "".join(parts) + match[3]
+    return CODE_BLOCK.sub(block, page)
+
+
+# a table's cell, and a code name in it
+CELL = re.compile(r"(<td[^>]*>)(.*?)(</td>)", re.S)
+NAME = re.compile(r"(<code[^>]*>)([^<]*)(</code>)")
+
+
+def break_names(page):
+    """``page`` with a place to wrap inside a long code name in a table, after a "_", "/" or ":",
+    so a table fits its column."""
+    def name(match):
+        return match[1] + re.sub(r"([_/:])(?=\w)", r"\1<wbr>", match[2]) + match[3]
+    return CELL.sub(lambda match: match[1] + NAME.sub(name, match[2]) + match[3], page)
+
+
 def mark_pages(site):
-    """every page with its text blocks marked for copying and its short inline code marked to stay whole."""
+    """every page with its text blocks marked for copying, its short inline code marked to stay whole
+    and the links of its code blocks and the names in its tables marked where they may wrap."""
     for page in site.rglob("*.html"):
         text = page.read_text(encoding="utf-8")
-        marked = SHORT_CODE.sub(r'<code class="fl-whole">\1</code>', copy_commands(text))
+        marked = break_names(break_links(SHORT_CODE.sub(r'<code class="fl-whole">\1</code>', copy_commands(text))))
         if marked != text:
             page.write_text(marked, encoding="utf-8")
 

@@ -16,7 +16,7 @@
 {% block scripts %}
   <script>
     // the theme keeps a color for the browser's own bar in step with the colors a reader picks; the
-    // two python/build_site.py writes for each system scheme serve only until it does
+    // light one python/build_site.py writes serves only until it does
     window.addEventListener("load", function () {
       document.querySelectorAll("meta[name='theme-color'][media]").forEach(function (meta) {
         meta.remove();
@@ -40,9 +40,9 @@
         });
       });
     }).observe(document.body, { childList: true });
-    // code or a table wider than its box scrolls in a box of its own: a keyboard reaches a table by
-    // tab, and the side with more to show fades out
-    var boxes = ".md-typeset__scrollwrap, .md-typeset pre > code";
+    // a table wider than its box scrolls in a box of its own: a keyboard reaches it by tab, and the
+    // side with more to show fades out
+    var boxes = ".md-typeset__scrollwrap";
     function edges(box) {
       var left = Math.abs(box.scrollLeft);
       var right = box.scrollWidth - box.clientWidth - left;
@@ -51,12 +51,10 @@
     }
     function scrollable() {
       document.querySelectorAll(boxes).forEach(function (box) {
-        if (box.classList.contains("md-typeset__scrollwrap")) {
-          if (box.scrollWidth > box.clientWidth) {
-            box.tabIndex = 0;
-          } else {
-            box.removeAttribute("tabindex");
-          }
+        if (box.scrollWidth > box.clientWidth) {
+          box.tabIndex = 0;
+        } else {
+          box.removeAttribute("tabindex");
         }
         edges(box);
       });

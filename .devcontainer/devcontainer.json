@@ -1,0 +1,19 @@
+{
+  "name": "fetchloom",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "vscode",
+  "remoteEnv": { "PATH": "/home/vscode/.local/bin:${containerEnv:PATH}" },
+  // the pinned toolchain and the crates, then the latest release to try: `fetchloom` is the release,
+  // `cargo run --` is the source you are editing. the installer's `fl` link goes, since the
+  // installer tests in python/ fail while another fl is on PATH
+  "postCreateCommand": "rustup toolchain install && cargo fetch --locked && sh install.sh && rm -f \"$HOME/.local/bin/fl\"",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "charliermarsh.ruff"
+      ]
+    }
+  }
+}

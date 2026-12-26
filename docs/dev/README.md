@@ -15,6 +15,8 @@ cargo run --locked -- --version
 
 `--locked` keeps `Cargo.lock` as committed, so you build what CI builds. The first build is slow, since it compiles the dependencies.
 
+To skip the setup, open the repository in a codespace or a dev container; `.devcontainer/` installs the compiler, `typos`, `ruff`, `uv`, ShellCheck, fish and GNU time.
+
 ## Run one test
 
 Start with the smallest test that shows your change. A name that matches nothing runs zero tests and still passes, so check the count in the summary line.
@@ -64,8 +66,9 @@ CI runs these checks too, plus what a laptop can't: Windows, macOS, extra filesy
 | `r/` | The R helper package. |
 | `skills/` | `fetchloom/SKILL.md`, the guide for coding agents. |
 | `.github/` | Workflows, issue and pull request templates, the security policy and the scripts the workflows call. |
+| `.devcontainer/` | The codespace and dev container: the Dockerfile and the settings VS Code reads. |
 | `.config/` | Settings for cargo-deny (`deny.toml` holds the allowed licenses), cargo-about and nextest. |
-| `.typos.toml`, `.clippy.toml`, `.gitattributes`, `.gitignore` | Settings for typos, clippy and git. |
+| `.typos.toml`, `.clippy.toml`, `.gitattributes`, `.gitignore`, `.coderabbit.yaml` | Settings for typos, clippy, git and the CodeRabbit review app. |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The crate, its pinned dependencies, the release profile and the pinned compiler. |
 | `build.rs` | Stamps the commit a build came from into `--version -v`. |
 | `pyproject.toml` | Builds the Python wheels with maturin, which ships the executable inside them. |

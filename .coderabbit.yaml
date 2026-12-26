@@ -1,0 +1,86 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# docs/dev/style.md, AGENTS.md and CONTRIBUTING.md own the rules; the instructions below point there
+language: en-US
+tone_instructions: Short, plain sentences. Say what is wrong and why. No praise, no filler. Flag real defects before style.
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  # docs/dev/style.md: fill in the pull request template and add nothing else, so the summary stays
+  # in coderabbit's own comment
+  high_level_summary: false
+  high_level_summary_in_walkthrough: true
+  sequence_diagrams: false
+  poem: false
+  in_progress_fortune: false
+  suggested_reviewers: false
+  auto_apply_labels: false
+  auto_review:
+    enabled: true
+    drafts: false
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    simplify:
+      enabled: false
+  pre_merge_checks:
+    title:
+      mode: warning
+      requirements: A plain statement of what changed, with no prefix such as "fix:" or "[feat]".
+  path_filters:
+    - "!tests/fixtures/**"
+    - "!Cargo.lock"
+    - "!**/uv.lock"
+    - "!**/package-lock.json"
+    - "!bench/fonts/**"
+    - "!docs-site/theme/assets/fonts/**"
+  path_instructions:
+    - path: "**"
+      instructions: |
+        Follow docs/dev/style.md. A change of behavior updates the page under docs/ that owns it.
+        A speed or memory claim needs an A/B measurement with build, machine, filesystem and run
+        count. No scratch files, reports or build output in the change.
+    - path: "src/**/*.rs"
+      instructions: |
+        unsafe is forbidden. Prefer whole-word names and name a module for what it owns, never utils
+        or manager. A comment gives a reason, a constraint or a trap, in lowercase, one or two lines,
+        with no banners or commented-out code. stdout carries the answer and stderr the story, all
+        through src/output.rs. Messages say what happened, then what to do, without internal words
+        such as owner, claim, record or mark. Only cli uses cli and output, and modules never use
+        one another in a circle. Check the trust rules in docs/dev/decisions.md: a key goes only to
+        its own host and port, links are never followed below a root, and names from a data site are
+        untrusted.
+    - path: "tests/**"
+      instructions: |
+        A fix comes with a test that fails on the old code, at the lowest layer that shows it. Tests
+        never call env::set_var and never assert wall-clock time. A changed snapshot under
+        tests/cli/snapshots must be explained by the change.
+    - path: "docs/**/*.md"
+      instructions: |
+        Written for a researcher or a new contributor, in short active sentences. No hype and no
+        words that judge difficulty, such as simply or easily. Examples are copied from real runs,
+        never invented. User pages say "data site"; developer pages and code say "source". A page
+        opens with one sentence on what it is for and ends with "Where next". Indent nested list
+        items four spaces.
+    - path: "README.md"
+      instructions: Links are absolute, since PyPI shows this page without the repository.
+    - path: ".github/workflows/*.yml"
+      instructions: |
+        Actions are pinned to a commit, tool versions sit once in env as PIN_ variables, jobs run on
+        named images and never -latest, and a job holding a secret runs as little repository code
+        as possible. python/test_workflows.py enforces these.
+
+  tools:
+    # docs/dev/style.md is the house style for prose, and these would argue with it
+    languagetool:
+      enabled: false
+    markdownlint:
+      enabled: false
+
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      - AGENTS.md
+      - CONTRIBUTING.md
+      - docs/dev/style.md
+      - docs/dev/decisions.md

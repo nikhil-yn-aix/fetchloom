@@ -2,6 +2,10 @@
 
 Thanks for helping. This page is the short version. The [developer guide](docs/dev/README.md) shows how to build fetchloom and run one test, maps the repository and holds the full gate.
 
+## A ready-made setup
+
+[Open a codespace](https://codespaces.new/nikhil-yn-aix/fetchloom), or run "Dev Containers: Reopen in Container" in VS Code on a clone. The container has the compiler, the gate's tools and the latest release, so `fetchloom` tries the released program and `cargo run --locked --` runs your change. GitHub bills a codespace to the account that opens it, after that account's free monthly hours.
+
 ## Before you start
 
 - **Questions:** ask in [Discussions](https://github.com/nikhil-yn-aix/fetchloom/discussions).

@@ -1,8 +1,8 @@
-/* fetchloom's site, set like a herbarium sheet: a dataset's data.lock entry is a specimen's label,
-   pinned to the sheet. the label is the one loud thing; everything else keeps to one scale of type
-   and one measure of space. */
+/* fetchloom's docs, set as its landing page is: sans to read, serif headings, one column width for
+   text, code and tables, and hairlines where something needs parting. the home page's data.lock
+   label is the one loud thing. */
 
-/* the source trio: source serif 4 to read, source sans 3 to find your way, and source code pro for
+/* the source trio: source serif 4 for headings, source sans 3 to read, and source code pro for
    what a person types and what fetchloom records. each is the latin subset its 5.3.1 package on
    npm publishes, unchanged: the roman serif with its optical sizes and weights from
    @fontsource-variable/source-serif-4, its one italic, a static 400 for the specimen's name, from
@@ -60,6 +60,8 @@
   --fl-paper: #fbfdfc;
   --fl-surface: #f7f9f8;
   --fl-band: #eef1f0;
+  --fl-code: #f1f4f2;
+  --fl-card: #fff;
   --fl-ink: #121613;
   --fl-muted: #4d5650;
   --fl-hair: #dfe2e0;
@@ -80,9 +82,12 @@
   --fl-paper: #121613;
   --fl-surface: #1b221d;
   --fl-band: #232c25;
+  --fl-code: #1b221d;
+  --fl-card: #1b221d;
   --fl-ink: #e4e9e4;
   --fl-muted: #9ba69e;
   --fl-hair: #283029;
+  --fl-line: #353f37;
   --fl-track: #1f2620;
   --fl-accent: #97cfa8;
   --fl-done: #a6cd6c;
@@ -95,25 +100,27 @@
   color-scheme: dark;
 }
 
-/* one scale, a major third apart, from the 18px of the text, with everything small on its lowest
-   step and code at .85 of the text it sits in; two weights, 400 and 600, in all three faces; one
-   measure of space, half a line of it. a phone takes the same steps, the largest one step down */
+/* the landing page's sizes, on a 20px rem: text 18px, small things 14px to 16px, code 14px */
 :root {
   --fl-text: "Source Serif 4", Georgia, "Times New Roman", serif;
   --fl-ui: "Source Sans 3", "Segoe UI", system-ui, sans-serif;
   --fl-mono: "Source Code Pro", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --fl-s-1: .72rem;
+  --fl-s-1: .75rem;
   --fl-s0: .9rem;
-  --fl-s1: 1.125rem;
-  --fl-s2: 1.406rem;
-  --fl-s3: 1.758rem;
-  --fl-s4: 2.197rem;
-  --fl-code-size: .765rem;
-  --fl-lh-display: 1.2;
+  --fl-s1: 1.1rem;
+  --fl-s2: 1.3rem;
+  --fl-s4: 2.2rem;
+  --fl-code-size: .7rem;
+  --fl-lh-display: 1.15;
   --fl-lh-small: 1.5;
-  --fl-lh-text: 1.6;
+  --fl-lh-text: 1.55;
   --fl-u: .72rem;
-  --fl-heading: 600;
+  --fl-gutter: 1.2rem;
+}
+
+/* the theme grows the rem on wide screens; the landing page does not */
+html {
+  font-size: 125%;
 }
 
 [data-md-color-scheme] {
@@ -141,9 +148,9 @@
   --md-typeset-table-color--light: transparent;
   --md-typeset-mark-color: var(--fl-band);
   --md-code-fg-color: var(--fl-ink);
-  --md-code-bg-color: var(--fl-surface);
-  --md-code-bg-color--light: var(--fl-surface);
-  --md-code-bg-color--lighter: var(--fl-surface);
+  --md-code-bg-color: var(--fl-code);
+  --md-code-bg-color--light: var(--fl-code);
+  --md-code-bg-color--lighter: var(--fl-code);
   --md-code-hl-color: var(--fl-band);
   --md-code-hl-color--light: var(--fl-band);
   --md-code-hl-number-color: currentColor;
@@ -195,13 +202,13 @@
 }
 
 body {
-  font-family: var(--fl-text);
+  font-family: var(--fl-ui);
   font-feature-settings: "kern";
   font-optical-sizing: auto;
 }
 
 /* no shadows, blur or gradients anywhere, but the fade where code or a table scrolls on; corners
-   round only where a panel holds something */
+   are square */
 *, *::before, *::after {
   box-shadow: none !important;
   text-shadow: none !important;
@@ -222,24 +229,34 @@ body[data-md-color-scheme="slate"] {
   outline-offset: 2px;
 }
 
-/* every page sits on one sheet, a little wider than the theme's, so the home page's label and
-   its two transcripts fit beside each other */
+/* every page sits on one sheet as wide as the landing page's, with its gutter */
 .md-grid {
-  max-width: 68rem;
+  max-width: 54rem;
+}
+.md-header__inner,
+.md-tabs > .md-grid,
+.md-main__inner,
+.md-footer__inner,
+.md-footer-meta__inner {
+  padding-inline: var(--fl-gutter);
 }
 
-/* the header: the pin and the name, then search and the repository. chrome is set in the sans,
-   the name in the serif, as the link card draws it */
+/* the header: the pin and the name, then search, the repository and the colour switch, as words.
+   chrome is set in the sans, the name in the serif, as the landing page sets them */
 .md-header {
   font-family: var(--fl-ui);
   background-color: var(--fl-paper);
   color: var(--fl-ink);
 }
+.md-header__inner {
+  padding-block: .5rem;
+}
 .md-header__title {
   font-family: var(--fl-text);
-  font-size: var(--fl-s0);
+  font-size: 1.15rem;
   font-weight: 600;
-  letter-spacing: 0;
+  letter-spacing: -.015em;
+  margin-left: 0;
 }
 .md-header__title .md-header__topic {
   font-weight: 600;
@@ -249,10 +266,10 @@ body[data-md-color-scheme="slate"] {
 .md-header__topic:first-child .md-ellipsis::before {
   content: "";
   display: inline-block;
-  width: 1.2em;
-  height: 1.2em;
-  margin-right: .4em;
-  vertical-align: -.3em;
+  width: 22px;
+  height: 22px;
+  margin-right: 9px;
+  vertical-align: -3px;
   background-color: var(--fl-accent);
   -webkit-mask: url("../images/pin.svg") center / contain no-repeat;
   mask: url("../images/pin.svg") center / contain no-repeat;
@@ -262,22 +279,56 @@ body[data-md-color-scheme="slate"] {
   display: none;
 }
 .md-header__button:not(.md-logo) {
-  color: var(--fl-muted);
+  color: var(--fl-ink);
 }
 .md-header__button:hover {
-  color: var(--fl-ink);
   opacity: 1;
+}
+.md-header__inner > .md-search,
+.md-header__inner > label[for="__search"] {
+  order: 1;
+}
+.md-header__source {
+  order: 2;
+  display: flex;
+  gap: 1.3rem;
+  width: auto;
+  max-width: none;
+  margin: 0 0 0 1.3rem;
+}
+.md-header__option {
+  order: 3;
+  margin-left: .8rem;
 }
 .md-source {
   font-family: var(--fl-ui);
-  font-size: var(--fl-s-1);
+  font-size: var(--fl-s0);
   line-height: var(--fl-lh-small);
-  color: var(--fl-muted);
-  padding: 0 var(--fl-u);
+  color: var(--fl-ink);
 }
 .md-source:hover {
-  color: var(--fl-accent);
   opacity: 1;
+  text-decoration: underline;
+}
+/* the colour switch says where it goes, as the landing page's does */
+.md-header__option .md-header__button {
+  margin: 0;
+  padding: 0;
+  min-width: 2.2rem;
+  font-size: var(--fl-s0);
+  line-height: var(--fl-lh-small);
+  text-decoration: underline;
+  text-decoration-color: var(--fl-line);
+  text-underline-offset: .25em;
+}
+.md-header__option .md-header__button svg {
+  display: none;
+}
+.md-header__option label[for="__palette_0"]::after {
+  content: "Light";
+}
+.md-header__option label[for="__palette_1"]::after {
+  content: "Dark";
 }
 .md-search__button,
 .md-search__button:focus,
@@ -286,9 +337,9 @@ body[data-md-color-scheme="slate"] {
   font-size: var(--fl-s-1);
   line-height: var(--fl-lh-small);
   color: var(--fl-muted);
-  background-color: var(--fl-surface);
+  background-color: var(--fl-code);
   border: 0;
-  border-radius: 6px;
+  border-radius: 0;
 }
 .md-search__button:hover {
   color: var(--fl-ink);
@@ -307,6 +358,15 @@ body[data-md-color-scheme="slate"] {
   font-family: var(--fl-ui);
   background-color: var(--fl-paper);
   color: var(--fl-muted);
+}
+.md-tabs__list {
+  margin: 0;
+}
+.md-tabs__item {
+  padding: 0 .6rem;
+}
+.md-tabs__item:first-child {
+  padding-left: 0;
 }
 .md-tabs__link {
   font-size: var(--fl-s-1);
@@ -338,9 +398,64 @@ body[data-md-color-scheme="slate"] {
   font-size: var(--fl-s-1);
   line-height: var(--fl-lh-small);
 }
-/* a phone's "on this page" button floats over the text, so it needs an edge of its own */
+/* the header keeps the name as the page scrolls, as the landing page's does */
+.md-header__topic + .md-header__topic {
+  display: none;
+}
+.md-header__title--active .md-header__topic:first-child {
+  opacity: 1;
+  transform: none;
+  z-index: 0;
+  pointer-events: auto;
+}
+/* a phone's "on this page" button floats over the text, so it needs a ground and an edge */
 .md-sidebar--secondary .md-sidebar-button {
-  border: 1px solid color-mix(in srgb, var(--fl-muted) 55%, transparent);
+  background-color: var(--fl-paper);
+  border: 1px solid var(--fl-line);
+}
+/* beside the text the sidebars start and end on the header's edges, every section's chevron in one
+   column */
+@media screen and (min-width: 76.25em) {
+  .md-sidebar--primary {
+    width: 11rem;
+  }
+  .md-sidebar--secondary {
+    width: 10rem;
+  }
+  .md-sidebar__scrollwrap {
+    margin: 0;
+  }
+  .md-sidebar__inner {
+    padding-right: 0 !important;
+  }
+  .md-nav--primary .md-nav__link {
+    margin-top: .4rem;
+    padding-inline: 0;
+  }
+  .md-nav--primary .md-nav__container {
+    padding: 0;
+  }
+  .md-nav--primary .md-nav__container > .md-nav__link {
+    margin: 0;
+    padding-block: .2rem;
+  }
+}
+/* the text starts and ends on the header's edges, with a gutter only toward a sidebar */
+.md-main .md-content > .md-content__inner {
+  margin-inline: 0 !important;
+}
+@media screen and (min-width: 60em) {
+  .md-main .md-sidebar--secondary:not([hidden]) ~ .md-content > .md-content__inner {
+    margin-right: var(--fl-gutter) !important;
+  }
+}
+@media screen and (min-width: 76.25em) {
+  .md-main .md-sidebar--primary:not([hidden]) ~ .md-content > .md-content__inner {
+    margin-left: var(--fl-gutter) !important;
+  }
+  .md-main:has(.fl-home) .md-main__inner .md-content > .md-content__inner {
+    margin-inline: 0 !important;
+  }
 }
 
 /* the contents wrap each heading in the text's class, which the theme sets at 14px */
@@ -353,6 +468,30 @@ body[data-md-color-scheme="slate"] {
 }
 .md-nav--secondary .md-nav__title {
   font-weight: 600;
+}
+/* every section's chevron in one column */
+.md-nav--primary .md-nav__item > label.md-nav__link,
+.md-nav--primary .md-nav__item > .md-nav__container,
+.md-nav--primary .md-nav__container > label.md-nav__link {
+  margin-right: 0 !important;
+  padding-right: 0 !important;
+}
+/* in a narrow screen's menu the chevrons stand in from the edge, as its rows do */
+@media screen and (max-width: 76.234375em) {
+  .md-nav--primary .md-nav__item > label.md-nav__link,
+  .md-nav--primary .md-nav__item > .md-nav__container {
+    padding-right: .6rem !important;
+  }
+}
+/* a phone's menu keeps the repository on the menu's own edge, and its "on this page" an edge */
+.md-nav__source .md-source {
+  display: block;
+  padding: .4rem .8rem;
+}
+@media screen and (max-width: 59.984375em) {
+  .md-sidebar--secondary .md-sidebar__scrollwrap:has(> #__toc:checked) > .md-sidebar__inner {
+    border: 1px solid var(--fl-line);
+  }
 }
 /* one left edge: a group's name where a page's name sits beside it, and its pages one step in */
 .md-nav__container > .md-nav__link {
@@ -386,11 +525,12 @@ body[data-md-color-scheme="slate"] {
   font-weight: 600;
 }
 
-/* the text: a serif for reading, about 66 characters a line, ragged and unhyphenated */
+/* the text: the landing page's sans, ragged and unhyphenated, and as wide as the code and tables
+   under it, so every block of a page shares one right edge */
 .md-typeset {
-  font-family: var(--fl-text);
+  font-family: var(--fl-ui);
   font-size: var(--fl-s0);
-  line-height: 1.6;
+  line-height: var(--fl-lh-text);
   letter-spacing: 0;
   color: var(--fl-ink);
   hyphens: manual;
@@ -398,43 +538,40 @@ body[data-md-color-scheme="slate"] {
   font-variant-numeric: lining-nums;
 }
 .md-typeset :is(p, ul, ol, dl, blockquote) {
-  margin: 0 0 calc(2 * var(--fl-u));
+  margin: 0 0 calc(1.5 * var(--fl-u));
 }
 .md-typeset :is(p, li) {
   text-wrap: pretty;
 }
 .md-typeset li {
-  margin-bottom: calc(.5 * var(--fl-u));
-}
-.md-content__inner > :is(p, ul, ol, dl, blockquote, h1, h2, h3, h4, h5, h6, hr) {
-  max-width: 34em;
+  margin-bottom: calc(.4 * var(--fl-u));
 }
 .md-typeset :is(h1, h2, h3, h4, h5, h6) {
   font-family: var(--fl-text);
-  font-weight: var(--fl-heading);
-  letter-spacing: 0;
+  font-weight: 600;
+  letter-spacing: -.015em;
   color: var(--fl-ink);
   text-wrap: balance;
 }
 .md-typeset h1 {
-  font-size: var(--fl-s3);
-  line-height: var(--fl-lh-display);
-  margin: var(--fl-u) 0 calc(2 * var(--fl-u));
+  font-size: clamp(34px, 5vw, 48px);
+  line-height: 1.1;
+  margin: 0 0 1rem;
 }
 .md-typeset h2 {
   font-size: var(--fl-s2);
   line-height: var(--fl-lh-display);
-  margin: calc(4 * var(--fl-u)) 0 var(--fl-u);
+  margin: 2rem 0 .8rem;
 }
 .md-typeset h3 {
   font-size: var(--fl-s1);
   line-height: 1.3;
-  margin: calc(3 * var(--fl-u)) 0 calc(.5 * var(--fl-u));
+  margin: 1.6rem 0 .5rem;
 }
 .md-typeset :is(h4, h5, h6) {
   font-size: var(--fl-s0);
   line-height: var(--fl-lh-text);
-  margin: calc(2 * var(--fl-u)) 0 calc(.5 * var(--fl-u));
+  margin: 1.2rem 0 .4rem;
 }
 .md-typeset .headerlink {
   font-family: var(--fl-text);
@@ -448,14 +585,10 @@ body[data-md-color-scheme="slate"] {
 .md-typeset a {
   color: var(--fl-accent);
   text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-underline-offset: .2em;
-  text-decoration-color: color-mix(in srgb, var(--fl-accent) 40%, transparent);
 }
 .md-typeset a:hover,
 .md-typeset a:focus {
-  color: var(--fl-accent);
-  text-decoration-color: var(--fl-accent);
+  color: var(--fl-ink);
 }
 .md-typeset strong {
   font-weight: 600;
@@ -465,7 +598,7 @@ body[data-md-color-scheme="slate"] {
   margin: calc(3 * var(--fl-u)) 0;
 }
 
-/* code and output: source code pro on the label paper */
+/* code and output: source code pro on a flat panel */
 .md-typeset code,
 .md-typeset kbd,
 .md-typeset pre {
@@ -474,9 +607,9 @@ body[data-md-color-scheme="slate"] {
 }
 .md-typeset code {
   font-size: .85em;
-  padding: .1em .15em;
-  border-radius: 3px;
-  background-color: var(--fl-surface);
+  padding: 0;
+  border-radius: 0;
+  background: none;
   color: var(--fl-ink);
 }
 .md-typeset a code {
@@ -486,49 +619,50 @@ body[data-md-color-scheme="slate"] {
 .md-typeset code.fl-whole {
   white-space: nowrap;
 }
-/* by day a panel's tone barely parts from the near-white sheet, so a thin line edges each panel,
-   and code in a sentence takes the band's deeper tone */
-[data-md-color-scheme="default"] :is(.md-typeset pre > code, .md-typeset table:not([class]),
-  .md-typeset figure.fl-label, .md-search__button) {
+[data-md-color-scheme="default"] :is(.md-typeset figure.fl-label, .md-search__button) {
   border: 1px solid var(--fl-line);
-}
-[data-md-color-scheme="default"] .md-typeset code {
-  background-color: var(--fl-band);
-}
-[data-md-color-scheme="default"] .md-typeset pre > code {
-  background-color: var(--fl-surface);
 }
 .md-typeset :is(h1, h2, h3, h4, h5, h6, .fl-step) code {
   font-size: .85em;
   font-weight: inherit;
 }
 .md-typeset pre {
-  margin: 0 0 calc(2 * var(--fl-u));
+  margin: 0 0 calc(1.5 * var(--fl-u));
 }
-/* a block or a transcript takes .85 of the text's 18px, the size of code in the sentence above it */
+/* a line too long for its box wraps between words, and a link after a "/" (python/build_site.py
+   marks the places), so nothing hides off to the side */
 .md-typeset pre > code {
   font-size: var(--fl-code-size);
-  line-height: var(--fl-lh-text);
-  padding: var(--fl-u);
-  border-radius: 6px;
-  background-color: var(--fl-surface);
-  scrollbar-color: var(--fl-hair) transparent;
+  line-height: 1.8;
+  padding: 1rem 1.1rem;
+  border-radius: 0;
+  background-color: var(--fl-code);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 .md-typeset .highlight {
   background: none;
 }
-/* code or a table wider than its box scrolls, and the side with more of it fades out (the theme's
+/* room under the last line for the copy button */
+.md-typeset .highlight:not(.fl-output) > pre > code {
+  padding-bottom: 2.3rem;
+}
+.md-typeset .fl-where .highlight > pre > code {
+  padding-bottom: 1rem;
+}
+/* a table wider than its box scrolls, and the side with more of it fades out (the theme's
    script of this page marks which) so the cut reads as "more this way" */
-.md-typeset :is(pre > code, .md-typeset__scrollwrap):is(.fl-more-left, .fl-more-right) {
+.md-typeset .md-typeset__scrollwrap:is(.fl-more-left, .fl-more-right) {
   --fl-fade-left: #000;
   --fl-fade-right: #000;
   -webkit-mask-image: linear-gradient(to right, var(--fl-fade-left), #000 2.5rem, #000 calc(100% - 2.5rem), var(--fl-fade-right));
   mask-image: linear-gradient(to right, var(--fl-fade-left), #000 2.5rem, #000 calc(100% - 2.5rem), var(--fl-fade-right));
 }
-.md-typeset :is(pre > code, .md-typeset__scrollwrap).fl-more-left {
+.md-typeset .md-typeset__scrollwrap.fl-more-left {
   --fl-fade-left: transparent;
 }
-.md-typeset :is(pre > code, .md-typeset__scrollwrap).fl-more-right {
+.md-typeset .md-typeset__scrollwrap.fl-more-right {
   --fl-fade-right: transparent;
 }
 /* what a person types: commands in the accent, as fetchloom's help shows its examples */
@@ -544,14 +678,32 @@ body[data-md-color-scheme="slate"] {
 .md-typeset .language-console code .go {
   color: var(--fl-ink);
 }
+/* "Copy" in words at the foot of a block, as the landing page has it */
 .md-code__nav,
 :hover > .md-code__nav {
-  background-color: var(--fl-surface);
-  border-radius: 6px;
+  top: auto;
+  bottom: .25rem;
+  right: .4rem;
+  background: none;
 }
 .md-code__button,
 :hover > * > .md-code__button {
-  color: var(--fl-muted);
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: .3rem .7rem;
+  font: 600 .75rem/1.4 var(--fl-ui);
+  color: var(--fl-accent);
+}
+.md-code__button[data-md-type]::after {
+  content: "Copy";
+  display: block;
+  position: static;
+  width: auto;
+  height: auto;
+  background: none;
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 /* a block of output alone has nothing to copy (python/build_site.py marks it) */
 .md-typeset .fl-output .md-code__nav {
@@ -559,7 +711,8 @@ body[data-md-color-scheme="slate"] {
 }
 .md-code__button:hover,
 .md-code__button.focus-visible {
-  color: var(--fl-accent);
+  color: var(--fl-ink);
+  text-decoration: underline;
 }
 
 /* transcripts in the colors fetchloom gives each line; its bold is the code face's 600 */
@@ -593,7 +746,7 @@ body[data-md-color-scheme="slate"] {
   color: var(--fl-muted);
 }
 
-/* tables: a band for the head and alternate rows on the label paper, no rules */
+/* tables: the column's full width, a hairline between rows */
 .md-typeset__scrollwrap {
   margin: 0 0 calc(2 * var(--fl-u));
   overflow-x: auto;
@@ -606,49 +759,51 @@ body[data-md-color-scheme="slate"] {
 }
 .md-typeset table:not([class]) {
   display: table;
-  width: auto;
+  width: 100%;
   max-width: none;
   min-width: 0;
   font-family: var(--fl-ui);
-  font-size: var(--fl-s-1);
-  line-height: var(--fl-lh-small);
+  font-size: .75rem;
+  line-height: 1.45;
   font-variant-numeric: tabular-nums lining-nums;
   background: none;
   border: 0;
-  border-collapse: separate;
-  border-spacing: 0;
-  border-radius: 6px;
-  overflow: hidden;
+  border-radius: 0;
+  border-collapse: collapse;
 }
 /* a number and its unit stay on one line, in the right-aligned columns that hold them */
 .md-typeset table:not([class]) td[style*="text-align: right"] {
   white-space: nowrap;
 }
-/* words and code names stay whole in a cell; a table too wide for them scrolls */
+/* words and code names stay whole in a cell, though a command may wrap between its words; a table
+   still too wide scrolls */
 .md-typeset table:not([class]) :is(code, kbd) {
   word-break: normal;
-  background: none;
-  padding: 0;
+  white-space: normal;
+}
+.md-typeset table:not([class]) :is(th, td) {
+  min-width: 0;
+  padding: .5rem;
+  border: 0;
+  vertical-align: top;
 }
 .md-typeset table:not([class]) th {
-  font-weight: 600;
+  font-weight: 700;
   text-align: left;
   vertical-align: bottom;
-  padding: calc(.6 * var(--fl-u)) var(--fl-u);
-  border: 0;
-  background-color: var(--fl-band);
-  min-width: 0;
 }
-.md-typeset table:not([class]) td {
-  vertical-align: top;
-  padding: calc(.6 * var(--fl-u)) var(--fl-u);
-  border: 0;
+.md-typeset table:not([class]) :is(th, td):first-child {
+  padding-left: 0;
 }
-.md-typeset table:not([class]) tbody tr:nth-child(even) {
-  background-color: var(--fl-surface);
+.md-typeset table:not([class]) :is(th, td):last-child {
+  padding-right: 0;
 }
-.md-typeset table:not([class]) tr:hover {
-  background-color: inherit;
+.md-typeset table:not([class]) tbody tr {
+  border-top: 1px solid var(--fl-hair);
+}
+.md-typeset table:not([class]) tbody tr:hover {
+  background: none;
+  box-shadow: none;
 }
 
 /* diagrams take the column's width, scrolling in their own box when they need more */
@@ -657,7 +812,7 @@ body[data-md-color-scheme="slate"] {
   margin: 0 0 calc(2 * var(--fl-u));
 }
 
-/* the footer: the page before and after, in words alone, with no rule above them */
+/* the footer: the page before and after, in words alone, then the credit under a hairline */
 .md-footer {
   font-family: var(--fl-ui);
   background-color: var(--fl-paper);
@@ -685,7 +840,6 @@ body[data-md-color-scheme="slate"] {
   color: var(--fl-accent);
 }
 .md-footer__direction,
-.md-copyright,
 .md-skip {
   font-size: var(--fl-s-1);
   line-height: var(--fl-lh-small);
@@ -697,16 +851,31 @@ body[data-md-color-scheme="slate"] {
 .md-footer-meta {
   background-color: var(--fl-paper);
 }
+.md-footer-meta__inner {
+  border-top: 1px solid var(--fl-hair);
+  padding-block: 1.4rem 2.4rem;
+}
+.md-copyright {
+  margin: 0;
+  padding: 0;
+  font-size: var(--fl-s0);
+  line-height: var(--fl-lh-text);
+  color: var(--fl-ink);
+}
+.md-copyright__highlight {
+  color: var(--fl-ink);
+}
+.md-copyright .md-copyright__highlight a {
+  color: var(--fl-accent);
+  text-decoration: underline;
+}
 
 /* the home page: what fetchloom does and how to start on the left, the label it pins on the
    right, then the same bytes landing on two machines, then where to read on */
 .md-content:has(.fl-home) .md-content__inner {
   padding-top: calc(2 * var(--fl-u));
 }
-.md-content:has(.fl-home) .md-content__inner > :is(p, h1) {
-  max-width: none;
-}
-.md-main:has(.fl-home) ~ .md-footer {
+.md-main:has(.fl-home) ~ .md-footer .md-footer__inner {
   display: none;
 }
 /* the home page leaves its sidebars to the other pages; a phone's menu still opens */
@@ -735,14 +904,15 @@ body[data-md-color-scheme="slate"] {
   grid-area: intro;
 }
 .md-typeset .fl-intro h1 {
-  max-width: 14em;
-  font-size: var(--fl-s3);
-  line-height: var(--fl-lh-display);
+  max-width: 12em;
+  font-size: clamp(34px, 5vw, 56px);
+  line-height: 1.04;
   margin: 0 0 var(--fl-u);
 }
 .md-typeset .fl-lede {
   max-width: 30em;
-  margin: 0 0 calc(3 * var(--fl-u));
+  font-size: 1.05rem;
+  margin: 0 0 calc(2.5 * var(--fl-u));
 }
 .md-typeset .fl-step {
   font-size: var(--fl-s0);
@@ -766,11 +936,6 @@ body[data-md-color-scheme="slate"] {
 }
 .md-typeset .fl-intro pre {
   margin-bottom: calc(2 * var(--fl-u));
-}
-/* the commands that start a project are read whole, so they wrap rather than scroll */
-.md-typeset .fl-intro pre > code {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 .md-typeset .fl-intro pre:last-child {
   margin-bottom: 0;
@@ -804,10 +969,10 @@ body[data-md-color-scheme="slate"] {
   text-align: left;
   width: auto;
   max-width: 30em;
-  margin: calc(2 * var(--fl-u)) 0 0;
+  margin: calc(.75 * var(--fl-u)) 0 0;
   padding: calc(2 * var(--fl-u)) calc(2.5 * var(--fl-u)) calc(2 * var(--fl-u));
-  background-color: var(--fl-surface);
-  border-radius: 2px;
+  background-color: var(--fl-card);
+  border-radius: 0;
   container-type: inline-size;
 }
 .md-typeset figure.fl-label::before {
@@ -938,36 +1103,62 @@ body[data-md-color-scheme="slate"] {
 }
 
 @media screen and (max-width: 44.984375em) {
-  .md-typeset h1,
-  .md-typeset .fl-intro h1 {
-    font-size: var(--fl-s2);
+  /* a phone's header fits the whole name beside its five controls */
+  .md-header__button.md-icon {
+    margin: 0;
+    padding: .25rem;
+  }
+  .md-header__title {
+    font-size: 1.05rem;
+  }
+  .md-header__title .md-header__ellipsis {
+    margin-left: 0;
+  }
+  .md-header__source {
+    gap: .7rem;
+    margin-left: .3rem;
+  }
+  .md-header__option {
+    margin-left: .7rem;
+  }
+  .md-source,
+  .md-header__option .md-header__button {
+    font-size: .8rem;
   }
   .md-typeset h2 {
-    font-size: var(--fl-s1);
+    font-size: 1.2rem;
   }
-  .md-typeset h3 {
-    font-size: var(--fl-s0);
+  .md-typeset pre > code {
+    font-size: .65rem;
+    padding: .8rem .7rem;
   }
-  /* a phone selects text to copy it, so code goes without its button there */
-  .md-code__nav {
-    display: none;
+  .md-typeset table:not([class]) {
+    font-size: .7rem;
   }
   .md-typeset .fl-label-name {
-    font-size: var(--fl-s3);
+    font-size: 1.7rem;
   }
   .md-typeset figure.fl-label {
     padding: calc(2 * var(--fl-u)) calc(1.25 * var(--fl-u)) calc(1.5 * var(--fl-u));
   }
-  /* a phone scrolls a transcript sideways, as a terminal does, rather than stack its lines */
+  /* a phone has no room to hang a line under its verb */
   .md-typeset .fl-run .fl-line {
-    white-space: pre;
-    padding-left: 0;
-    text-indent: 0;
+    padding-left: 2ch;
+    text-indent: -2ch;
   }
   .md-content__inner > pre,
   .md-content__inner > .highlight {
-    margin-left: 0;
-    margin-right: 0;
+    margin-inline: 0;
+  }
+  .md-typeset .highlight > pre > code {
+    border-radius: 0;
+  }
+}
+
+/* the narrowest phones keep the name whole and leave the repository to the menu */
+@media screen and (max-width: 22.4em) {
+  .md-header__source {
+    display: none;
   }
 }
 

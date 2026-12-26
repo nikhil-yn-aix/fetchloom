@@ -42,6 +42,17 @@ class WorkflowTests(unittest.TestCase):
         nextest = tomllib.loads((ROOT / ".config/nextest.toml").read_text(encoding="utf-8"))
         self.assertEqual(seen["PIN_NEXTEST"], "cargo-nextest@" + nextest["nextest-version"]["required"])
 
+    def test_the_dev_container_installs_the_tools_ci_pins(self):
+        text = (ROOT / ".devcontainer/Dockerfile").read_text(encoding="utf-8")
+        container = dict(re.findall(r"^ARG (PIN_\w+)=(\S+)$", text, re.MULTILINE))
+        ci = pins(ROOT / ".github/workflows/ci.yml")
+        quality = dict(part.split("@") for part in ci["PIN_QUALITY"].split(","))
+        for name, value in [("PIN_UV", ci["PIN_UV"]), ("PIN_UV_SHA256", ci["PIN_UV_SHA256"]),
+                            ("PIN_RUFF", ci["PIN_RUFF"]), ("PIN_RUFF_SHA256", ci["PIN_RUFF_SHA256"]),
+                            ("PIN_TYPOS", quality["typos-cli"]), ("PIN_SHELLCHECK", quality["shellcheck"])]:
+            with self.subTest(pin=name):
+                self.assertEqual(container[name], value)
+
     def test_steps_take_versions_from_the_pins(self):
         for path in WORKFLOWS:
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):

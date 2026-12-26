@@ -123,6 +123,17 @@ class Marks(Folder):
                          f'<p>use <code class="fl-whole">--strict</code> or <code>{long}</code></p>'
                          + self.BLOCK.format(extra=" fl-output", body="no prompt"))
 
+    def test_a_link_in_a_code_block_may_wrap_after_a_slash_and_copies_as_typed(self):
+        page = ('<p><a href="https://a.example/b">https://a.example/b</a></p><pre><span></span><code>'
+                '<span class="fl-typed">curl https://a.example/b/c | sh</span>\n</code></pre>')
+        self.assertEqual(build_site.break_links(page),
+                         page.replace("curl https://a.example/b/c", "curl https://a.example/<wbr>b/<wbr>c"))
+
+    def test_a_long_name_in_a_table_may_wrap_after_its_separators(self):
+        page = "<p><code>a_b</code></p><table><tr><td><code>FETCHLOOM_JOBS</code> and <code>hf:a/b</code></td></tr></table>"
+        self.assertEqual(build_site.break_names(page),
+                         page.replace("FETCHLOOM_JOBS", "FETCHLOOM_<wbr>JOBS").replace("hf:a/b", "hf:<wbr>a/<wbr>b"))
+
     def test_where_next_sections_leave_the_search_index(self):
         site = self.folder()
         items = [dict(location="user/sync/", title="Sync"), dict(location="user/sync/#where-next", title="Where next"),
@@ -243,8 +254,7 @@ class Pin(Folder):
         for tag in ('<link rel="icon" href="../../../assets/images/favicon.ico" sizes="32x32">',
                     '<link rel="apple-touch-icon" href="../../../assets/images/apple-touch-icon.png">',
                     '<link rel="manifest" href="../../../manifest.webmanifest">',
-                    '<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbfdfc">',
-                    '<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121613">',
+                    '<meta name="theme-color" media="all" content="#fbfdfc">',
                     '<meta property="og:title" content="add · fetchloom">',
                     '<meta property="og:description" content="exact data">',
                     f'<meta property="og:url" content="{PAGES}user/commands/add/">',
@@ -327,6 +337,7 @@ class Colors(unittest.TestCase):
         for scheme, colors in schemes().items():
             grounds = [("paper", name) for name in ("ink", "muted", "accent", "done", "warn", "fail")]
             grounds += [("surface", name) for name in ("ink", "muted", "accent", "done", "warn", "fail")]
+            grounds += [("code", name) for name in ("ink", "muted", "accent", "done", "warn", "fail")]
             grounds += [("band", "ink")]
             for ground, name in grounds:
                 with self.subTest(scheme=scheme, ground=ground, name=name):
